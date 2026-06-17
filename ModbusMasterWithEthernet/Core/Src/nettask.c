@@ -34,8 +34,7 @@
 
 // Provide broker either as hostname or dotted-IP string.
 // If both are set, hostname wins (DNS). Fill in with your values.
-static const char *MQTT_BROKER_HOST = "broker.hivemq.com";  // example; replace
-static const char *MQTT_BROKER_IP   = "18.195.64.39";       // optional fallback
+static const char *MQTT_BROKER_IP   = "18.195.64.39";       // broker IP (replace with your Mosquitto server)
 static const u16_t  MQTT_BROKER_PORT = 1883;                // 8883 for TLS
 static const char *MQTT_CLIENT_ID    = "stm32f303";
 static const char *MQTT_USERNAME     = NULL;                // or "user"
@@ -56,7 +55,7 @@ static EventGroupHandle_t gNetEvents;
 static mqtt_client_t *gMqtt = NULL;
 static ip_addr_t      gBrokerIp;
 
-struct PubMsg {
+typedef struct {
 	const char *topic;
 	char       *data;
 	u16_t       len;
@@ -177,7 +176,7 @@ static void NetTask(void *arg) {
 	tcpip_init(NULL, NULL);
 
 	// Add KSZ8851 netif
-	ip4_addr_t ipaddr = IP4_ADDR_ANY4, netmask = IP4_ADDR_ANY4, gw = IP4_ADDR_ANY4;
+	ip4_addr_t ipaddr = {0}, netmask = {0}, gw = {0};
 	netif_add(&gnetif, &ipaddr, &netmask, &gw, NULL, ethernetif_ksz8851_init, tcpip_input);
 	netif_set_default(&gnetif);
 	netif_set_link_callback(&gnetif, link_status_cb);

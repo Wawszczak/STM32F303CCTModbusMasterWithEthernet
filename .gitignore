@@ -5,3 +5,16 @@
 /.metadata
 /platformio
 /.vs
+
+# STM32CubeIDE build output
+**/Debug/
+**/Release/
+**/*.o
+**/*.d
+**/*.su
+**/*.elf
+**/*.hex
+**/*.bin
+**/*.map
+**/*.list
+**/*.size.stdout

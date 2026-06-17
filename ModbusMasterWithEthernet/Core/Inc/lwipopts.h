@@ -79,6 +79,8 @@
 #define LWIP_TFTP               		0
 
 #define LWIP_ETHERNET                   1
+#define LWIP_NETIF_LINK_CALLBACK        1
+#define LWIP_NETIF_STATUS_CALLBACK      1
 
 // --- If using the lwIP contrib MQTT client, you may want: ---
 #define MQTT_OUTPUT_RINGBUF_SIZE      512
