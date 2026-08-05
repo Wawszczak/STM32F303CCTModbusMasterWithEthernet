@@ -12,11 +12,12 @@
 #define NO_SYS                          0
 #define SYS_LIGHTWEIGHT_PROT            1
 
-// --- Memory and buffer settings (adjust as needed) ---
+// --- Memory and buffer settings ---
+// STM32F303CCT6 has 40 KB RAM; keep LwIP pools tight.
 #define MEM_ALIGNMENT                   4
-#define MEM_SIZE                        (10*1024)
-#define MEMP_NUM_PBUF                   16
-#define PBUF_POOL_SIZE                  16
+#define MEM_SIZE                        (3*1024)   // LwIP heap: 3 KB
+#define MEMP_NUM_PBUF                   8
+#define PBUF_POOL_SIZE                  6          // 6 × 1520 = 9120 bytes
 #define PBUF_POOL_BUFSIZE               1520
 
 // --- Protocols ---
@@ -50,9 +51,9 @@
 #define DEFAULT_TCP_RECVMBOX_SIZE       8
 #define DEFAULT_ACCEPTMBOX_SIZE         8
 
-#define TCPIP_THREAD_STACKSIZE          1024
+#define TCPIP_THREAD_STACKSIZE          4096   /* bytes → 1024 words in CMSIS-OS2 */
 #define TCPIP_THREAD_PRIO               24
-#define DEFAULT_THREAD_STACKSIZE        1024
+#define DEFAULT_THREAD_STACKSIZE        2048
 
 // --- Miscellaneous ---
 #define LWIP_STATS                      0
@@ -81,6 +82,17 @@
 #define LWIP_ETHERNET                   1
 #define LWIP_NETIF_LINK_CALLBACK        1
 #define LWIP_NETIF_STATUS_CALLBACK      1
+
+/* Capture DHCP options 66 (TFTP server) and 67 (bootfile name).
+ * The hook is called for every option lwIP doesn't handle internally.
+ * Use uint8_t/uint16_t here because u8_t/u16_t are not yet defined when
+ * lwipopts.h is first included by lwIP's own headers. */
+#include <stdint.h>
+struct netif; struct dhcp; struct dhcp_msg; struct pbuf;
+void dhcp_option_hook(struct netif *, struct dhcp *, uint8_t, struct dhcp_msg *,
+                      uint8_t, uint8_t, uint8_t, struct pbuf *, uint16_t);
+#define LWIP_HOOK_DHCP_PARSE_OPTION(netif, dhcp, state, msg, msg_type, option, len, pbuf, offset) \
+  dhcp_option_hook(netif, dhcp, state, msg, msg_type, option, len, pbuf, offset)
 
 // --- If using the lwIP contrib MQTT client, you may want: ---
 #define MQTT_OUTPUT_RINGBUF_SIZE      512

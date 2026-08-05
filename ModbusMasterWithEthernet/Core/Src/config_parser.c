@@ -1,0 +1,103 @@
+/*
+ * config_parser.c — parse a text config file fetched via TFTP
+ */
+#include "config_parser.h"
+#include <string.h>
+#include <stdlib.h>
+#include <stdio.h>
+
+/* Strip trailing whitespace in-place. */
+static void rtrim(char *s) {
+    int n = (int)strlen(s) - 1;
+    while (n >= 0 && (s[n] == ' ' || s[n] == '\t' || s[n] == '\r')) {
+        s[n--] = '\0';
+    }
+}
+
+/* Strip leading whitespace, returning pointer into s. */
+static const char *ltrim(const char *s) {
+    while (*s == ' ' || *s == '\t') s++;
+    return s;
+}
+
+int config_parse(const char *buf, uint16_t len, DeviceConfig *cfg) {
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->mqtt_port = 1883;  /* MQTT standard default */
+
+    char line[128];
+    uint16_t pos = 0;
+
+    while (pos < len) {
+        /* Extract one line */
+        uint16_t line_len = 0;
+        while ((pos + line_len) < len &&
+               buf[pos + line_len] != '\n' &&
+               buf[pos + line_len] != '\r') {
+            line_len++;
+        }
+
+        if (line_len > 0 && line_len < (uint16_t)sizeof(line)) {
+            memcpy(line, buf + pos, line_len);
+            line[line_len] = '\0';
+            rtrim(line);
+
+            const char *trimmed = ltrim(line);
+            if (trimmed[0] != '#' && trimmed[0] != '\0') {
+                /* Split on first '=' */
+                char *eq = strchr(line, '=');
+                if (eq) {
+                    *eq = '\0';
+                    const char *key = ltrim(line);
+                    const char *val = ltrim(eq + 1);
+
+                    if (strcmp(key, "mqtt_broker") == 0) {
+                        strncpy(cfg->mqtt_broker, val, sizeof(cfg->mqtt_broker) - 1u);
+
+                    } else if (strcmp(key, "mqtt_port") == 0) {
+                        int p = atoi(val);
+                        if (p > 0 && p <= 65535)
+                            cfg->mqtt_port = (uint16_t)p;
+
+                    } else if (strcmp(key, "mqtt_topic_prefix") == 0) {
+                        strncpy(cfg->mqtt_topic_prefix, val,
+                                sizeof(cfg->mqtt_topic_prefix) - 1u);
+
+                    } else if (strcmp(key, "slave") == 0 &&
+                               cfg->slave_count < MODBUS_MAX_SLAVES) {
+                        int id = 0, func = 0, start = 0, count = 0;
+                        if (sscanf(val, "%d,%d,%d,%d", &id, &func, &start, &count) == 4 &&
+                            id > 0 && id <= 247 &&
+                            count > 0 && count <= MODBUS_MAX_REGS) {
+                            ModbusSlaveConfig *sl = &cfg->slaves[cfg->slave_count];
+                            sl->id        = (uint8_t)id;
+                            sl->function  = (uint8_t)func;
+                            sl->start_reg = (uint16_t)start;
+                            sl->reg_count = (uint8_t)count;
+                            cfg->slave_count++;
+                        } else {
+                            printf("[CFG] Bad slave line: %s\n", val);
+                        }
+                    }
+                }
+            }
+        }
+
+        pos += line_len;
+        /* Skip line ending(s) */
+        while (pos < len && (buf[pos] == '\n' || buf[pos] == '\r')) pos++;
+    }
+
+    if (cfg->mqtt_broker[0] == '\0') {
+        printf("[CFG] Error: mqtt_broker missing\n");
+        return -1;
+    }
+    if (cfg->slave_count == 0) {
+        printf("[CFG] Error: no slaves configured\n");
+        return -1;
+    }
+
+    printf("[CFG] Loaded: broker=%s:%u, %u slaves, prefix=%s\n",
+           cfg->mqtt_broker, cfg->mqtt_port, cfg->slave_count,
+           cfg->mqtt_topic_prefix[0] ? cfg->mqtt_topic_prefix : "(none)");
+    return 0;
+}

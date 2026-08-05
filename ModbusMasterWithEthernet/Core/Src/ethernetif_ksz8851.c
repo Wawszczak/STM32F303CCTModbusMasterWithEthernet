@@ -12,6 +12,24 @@
 #include "lwip/etharp.h"
 #include "netif/ethernet.h"
 #include "cmsis_os2.h"
+#include <string.h>
+
+/* STM32F3xx unique device ID — 96 bits at fixed address, factory-programmed */
+#define STM32_UID_BASE  0x1FFFF7ACU
+
+static void mac_from_uid(uint8_t mac[6])
+{
+    uint32_t uid0 = *(volatile const uint32_t *) STM32_UID_BASE;
+    uint32_t uid1 = *(volatile const uint32_t *)(STM32_UID_BASE + 4U);
+    mac[0] = 0x02U;                        /* locally administered, unicast */
+    mac[1] = (uint8_t)(uid0 >>  0);
+    mac[2] = (uint8_t)(uid0 >>  8);
+    mac[3] = (uint8_t)(uid0 >> 16);
+    mac[4] = (uint8_t)(uid0 >> 24);
+    mac[5] = (uint8_t)(uid1 >>  0);
+}
+
+void ethernetif_get_mac(uint8_t mac[6]) { mac_from_uid(mac); }
 
 #define RX_TASK_STACK   1024
 #define RX_TASK_PRIO    osPriorityNormal
@@ -29,18 +47,24 @@ static void link_callback(bool up)
 static void rx_task(void *arg)
 {
   (void)arg;
-  // Simple loop: wait on IRQ semaphore, then drain RX
-  uint8_t buf[1600];
+  // Static: 1600 bytes would overflow the 1024-byte task stack
+  static uint8_t buf[1600];
 
   for (;;)
   {
     // If EXTI fired, drain; else poll occasionally to be safe
     osSemaphoreAcquire(s_rx_sem, 10);
 
+    // Process deferred ISR work (clear chip ISR register, handle link change)
+    // Must run from task context, not ISR, because it uses blocking SPI
+    ksz_process_isr();
+
     for (;;)
     {
       int len = ksz_rx_frame(buf, sizeof(buf));
       if (len <= 0) break;
+
+      printf("[ETH] RX %d B\r\n", len);
 
       struct pbuf *p = pbuf_alloc(PBUF_RAW, (u16_t)len, PBUF_POOL);
       if (p == NULL) continue;
@@ -59,12 +83,18 @@ static void rx_task(void *arg)
 static err_t low_level_output(struct netif *netif, struct pbuf *p)
 {
   (void)netif;
+  static uint32_t tx_count = 0;
   // Linearize (KSZ wants contiguous frame). You can optimize with pbuf_coalesce(PBUF_RAW)
   struct pbuf *q = pbuf_coalesce(p, PBUF_RAW);
   if (!q) return ERR_MEM;
 
   bool ok = ksz_tx_frame((const uint8_t*)q->payload, (uint16_t)q->len);
   if (q != p) pbuf_free(q);
+
+  if (tx_count < 5u || tx_count % 10u == 0u)
+    printf("[ETH] TX#%lu %u B %s\r\n", (unsigned long)tx_count, (unsigned)p->tot_len, ok ? "ok" : "FAIL");
+  tx_count++;
+
   return ok ? ERR_OK : ERR_IF;
 }
 
@@ -72,12 +102,13 @@ err_t ethernetif_ksz8851_init(struct netif *netif)
 {
   s_netif = netif;
 
-  // MAC (must match what we programmed in chip)
+  uint8_t mac[6];
+  mac_from_uid(mac);
+
   netif->hwaddr_len = ETH_HWADDR_LEN;
-  netif->hwaddr[0]=0x02; netif->hwaddr[1]=0x00; netif->hwaddr[2]=0x00;
-  netif->hwaddr[3]=0x00; netif->hwaddr[4]=0x00; netif->hwaddr[5]=0x01;
-  netif->mtu       = 1500;
-  netif->flags     = NETIF_FLAG_BROADCAST | NETIF_FLAG_ETHARP;
+  memcpy(netif->hwaddr, mac, 6);
+  netif->mtu   = 1500;
+  netif->flags = NETIF_FLAG_BROADCAST | NETIF_FLAG_ETHARP;
 
   // IRQ semaphore
   if (!s_rx_sem) {
@@ -85,8 +116,8 @@ err_t ethernetif_ksz8851_init(struct netif *netif)
     s_rx_sem = osSemaphoreNew(8, 0, &a);
   }
 
-  // Bring up the chip
-  if (!ksz_init(link_callback)) return ERR_IF;
+  // Bring up the chip and program the UID-derived MAC into its registers
+  if (!ksz_init(link_callback, mac)) return ERR_IF;
 
   // Create RX thread
   const osThreadAttr_t attr = {

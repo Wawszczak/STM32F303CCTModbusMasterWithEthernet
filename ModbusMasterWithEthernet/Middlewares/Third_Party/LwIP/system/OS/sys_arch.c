@@ -510,3 +510,9 @@ void sys_arch_unprotect(sys_prot_t pval)
 }
 
 #endif /* !NO_SYS */
+
+/* Required by LwIP timeouts when NO_SYS=0 */
+#include "stm32f3xx_hal.h"
+u32_t sys_now(void) {
+    return HAL_GetTick();
+}

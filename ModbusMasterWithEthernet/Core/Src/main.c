@@ -22,7 +22,11 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-
+#include "nettask.h"
+#include "FreeRTOS.h"
+#include "task.h"
+#include <stdio.h>
+#include <string.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -119,7 +123,41 @@ int main(void)
   MX_IWDG_Init();
   MX_CRC_Init();
   /* USER CODE BEGIN 2 */
+  /* EthInt EXTI disabled — NetTask not running during LED blink test */
+  HAL_NVIC_DisableIRQ(EXTI0_IRQn);
 
+  /* Full reset of USART2 then reinit as plain 115200 async (PA2=TX, PA3=RX).
+   * Required because MX_USART2_UART_Init() used HAL_RS485Ex_Init() which leaves
+   * DE-mode enabled; a peripheral reset clears that before we reconfigure. */
+  extern UART_HandleTypeDef huart2;
+  __HAL_RCC_USART2_FORCE_RESET();
+  HAL_Delay(1);
+  __HAL_RCC_USART2_RELEASE_RESET();
+  huart2.Instance        = USART2;
+  huart2.Init.BaudRate   = 115200;
+  huart2.Init.WordLength = UART_WORDLENGTH_8B;
+  huart2.Init.StopBits   = UART_STOPBITS_1;
+  huart2.Init.Parity     = UART_PARITY_NONE;
+  huart2.Init.Mode       = UART_MODE_TX_RX;
+  huart2.Init.HwFlowCtl  = UART_HWCONTROL_NONE;
+  huart2.Init.OverSampling = UART_OVERSAMPLING_16;
+  HAL_UART_Init(&huart2);
+
+  /* Print reset-cause flags from RCC_CSR, then clear them */
+  {
+    uint32_t csr = RCC->CSR;
+    RCC->CSR |= RCC_CSR_RMVF;   /* clear all reset flags */
+    char rbuf[80];
+    int rn = snprintf(rbuf, sizeof(rbuf),
+        "\r\n[BOOT] RST:%s%s%s%s%s%s\r\n",
+        (csr & RCC_CSR_IWDGRSTF)  ? " IWDG"  : "",
+        (csr & RCC_CSR_WWDGRSTF)  ? " WWDG"  : "",
+        (csr & RCC_CSR_SFTRSTF)   ? " SFT"   : "",
+        (csr & RCC_CSR_PORRSTF)   ? " POR"   : "",
+        (csr & RCC_CSR_PINRSTF)   ? " PIN"   : "",
+        (csr & RCC_CSR_OBLRSTF)   ? " OBL"   : "");
+    HAL_UART_Transmit(&huart2, (uint8_t *)rbuf, (uint16_t)rn, 1000);
+  }
   /* USER CODE END 2 */
 
   /* Init scheduler */
@@ -146,7 +184,7 @@ int main(void)
   defaultTaskHandle = osThreadNew(StartDefaultTask, NULL, &defaultTask_attributes);
 
   /* USER CODE BEGIN RTOS_THREADS */
-  /* add threads, ... */
+  NetTask_Start();
   /* USER CODE END RTOS_THREADS */
 
   /* USER CODE BEGIN RTOS_EVENTS */
@@ -297,10 +335,10 @@ static void MX_SPI2_Init(void)
   hspi2.Init.Mode = SPI_MODE_MASTER;
   hspi2.Init.Direction = SPI_DIRECTION_2LINES;
   hspi2.Init.DataSize = SPI_DATASIZE_8BIT;
-  hspi2.Init.CLKPolarity = SPI_POLARITY_LOW;
+  hspi2.Init.CLKPolarity = SPI_POLARITY_LOW;   /* Mode 0 — SCK idles LOW */
   hspi2.Init.CLKPhase = SPI_PHASE_1EDGE;
   hspi2.Init.NSS = SPI_NSS_SOFT;
-  hspi2.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_2;
+  hspi2.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_256; /* ~140 kHz — rules out timing issues */
   hspi2.Init.FirstBit = SPI_FIRSTBIT_MSB;
   hspi2.Init.TIMode = SPI_TIMODE_DISABLE;
   hspi2.Init.CRCCalculation = SPI_CRCCALCULATION_DISABLE;
@@ -416,7 +454,6 @@ static void MX_GPIO_Init(void)
 {
   GPIO_InitTypeDef GPIO_InitStruct = {0};
   /* USER CODE BEGIN MX_GPIO_Init_1 */
-
   /* USER CODE END MX_GPIO_Init_1 */
 
   /* GPIO Ports Clock Enable */
@@ -428,7 +465,8 @@ static void MX_GPIO_Init(void)
   HAL_GPIO_WritePin(GreenLed_GPIO_Port, GreenLed_Pin, GPIO_PIN_RESET);
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOB, ETH_CS_Pin|ResetEthernet_Pin, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOB, ETH_CS_Pin, GPIO_PIN_SET);     /* CS starts HIGH (deasserted) */
+  HAL_GPIO_WritePin(GPIOB, ResetEthernet_Pin, GPIO_PIN_RESET); /* RST starts LOW (chip in reset until ksz_init) */
 
   /*Configure GPIO pin : GreenLed_Pin */
   GPIO_InitStruct.Pin = GreenLed_Pin;
@@ -437,16 +475,23 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GreenLed_GPIO_Port, &GPIO_InitStruct);
 
-  /*Configure GPIO pin : EthInt_Pin */
+  /*Configure GPIO pin : EthInt_Pin — KSZ8851 INT is active LOW, fire on assertion */
   GPIO_InitStruct.Pin = EthInt_Pin;
-  GPIO_InitStruct.Mode = GPIO_MODE_IT_RISING;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Mode = GPIO_MODE_IT_FALLING;
+  GPIO_InitStruct.Pull = GPIO_PULLUP;
   HAL_GPIO_Init(EthInt_GPIO_Port, &GPIO_InitStruct);
 
-  /*Configure GPIO pins : ETH_CS_Pin ResetEthernet_Pin */
-  GPIO_InitStruct.Pin = ETH_CS_Pin|ResetEthernet_Pin;
+  /*Configure GPIO pin : ResetEthernet_Pin */
+  GPIO_InitStruct.Pin = ResetEthernet_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+
+  /*Configure GPIO pin : ETH_CS_Pin — pull-up matches original F030 SPI2_NSS config */
+  GPIO_InitStruct.Pin = ETH_CS_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_PULLUP;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
@@ -461,12 +506,46 @@ static void MX_GPIO_Init(void)
   HAL_NVIC_EnableIRQ(EXTI0_IRQn);
 
   /* USER CODE BEGIN MX_GPIO_Init_2 */
+  /* PB5 = WDI input of SP706TE supervisor. GPIOB clock is now enabled above. */
+  GPIO_InitStruct.Pin   = WDI_Pin;
+  GPIO_InitStruct.Mode  = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull  = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(WDI_GPIO_Port, &GPIO_InitStruct);
+  HAL_GPIO_WritePin(WDI_GPIO_Port, WDI_Pin, GPIO_PIN_RESET);
 
+  /* PA12 = USART1_DE (RS-485 Driver Enable) — drive LOW (receive mode) at startup. */
+  GPIO_InitStruct.Pin   = GPIO_PIN_12;
+  GPIO_InitStruct.Mode  = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull  = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_12, GPIO_PIN_RESET);
   /* USER CODE END MX_GPIO_Init_2 */
 }
 
 /* USER CODE BEGIN 4 */
 
+/* FreeRTOS assert hook — prints file+line via polling UART then resets.
+ * HAL_UART_Transmit is safe here (polling, no RTOS dependency). */
+void vAssertCalled(const char *pcFile, uint32_t ulLine)
+{
+  char buf[80];
+  int n = snprintf(buf, sizeof(buf), "\r\n[ASSERT] %s:%lu\r\n", pcFile, (unsigned long)ulLine);
+  HAL_UART_Transmit(&huart2, (uint8_t *)buf, (uint16_t)n, 2000);
+  portDISABLE_INTERRUPTS();
+  for (;;) {}
+}
+
+/* FreeRTOS stack overflow hook — called when configCHECK_FOR_STACK_OVERFLOW = 2 detects overflow. */
+void vApplicationStackOverflowHook(TaskHandle_t xTask, char *pcTaskName)
+{
+  (void)xTask;
+  char buf[64];
+  int n = snprintf(buf, sizeof(buf), "\r\n[OVERFLOW] Task: %s\r\n", pcTaskName);
+  HAL_UART_Transmit(&huart2, (uint8_t *)buf, (uint16_t)n, 2000);
+  NVIC_SystemReset();
+}
 
 void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
 {
@@ -490,34 +569,29 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
 void StartDefaultTask(void *argument)
 {
   /* USER CODE BEGIN 5 */
-  /* Infinite loop */
+  extern IWDG_HandleTypeDef hiwdg;
+  uint32_t tick = 0;
   for(;;)
   {
-    osDelay(1);
+    HAL_IWDG_Refresh(&hiwdg);
+
+    HAL_GPIO_TogglePin(WDI_GPIO_Port, WDI_Pin);   /* edge every 100 ms — well inside SP706 1.6 s WDT */
+
+    if (tick % 5 == 0)
+      HAL_GPIO_TogglePin(GreenLed_GPIO_Port, GreenLed_Pin);  /* LED 500 ms */
+
+    osDelay(100);
+    tick++;
   }
   /* USER CODE END 5 */
 }
 
-/**
-  * @brief  Period elapsed callback in non blocking mode
-  * @note   This function is called  when TIM2 interrupt took place, inside
-  * HAL_TIM_IRQHandler(). It makes a direct call to HAL_IncTick() to increment
-  * a global variable "uwTick" used as application time base.
-  * @param  htim : TIM handle
-  * @retval None
-  */
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
-  /* USER CODE BEGIN Callback 0 */
-
-  /* USER CODE END Callback 0 */
   if (htim->Instance == TIM2)
   {
     HAL_IncTick();
   }
-  /* USER CODE BEGIN Callback 1 */
-
-  /* USER CODE END Callback 1 */
 }
 
 /**
@@ -527,11 +601,10 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 void Error_Handler(void)
 {
   /* USER CODE BEGIN Error_Handler_Debug */
-  /* User can add his own implementation to report the HAL error return state */
-  __disable_irq();
-  while (1)
-  {
-  }
+  static const uint8_t err_msg[] = "\r\n[ERROR] Error_Handler called — resetting\r\n";
+  HAL_UART_Transmit(&huart2, (uint8_t *)err_msg, sizeof(err_msg) - 1u, 2000);
+  NVIC_SystemReset();
+  while (1) {}
   /* USER CODE END Error_Handler_Debug */
 }
 #ifdef USE_FULL_ASSERT

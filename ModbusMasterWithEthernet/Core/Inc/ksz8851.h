@@ -24,13 +24,13 @@ extern SPI_HandleTypeDef hspi2;
 #define LED_GPIO_Port                  GPIOA   // PA7 GreenLed
 #define LED_Pin                        GPIO_PIN_7
 
-// ---- SPI opcodes / command header (datasheet §SPI, step-by-step guide) ----
-// Byte0: OPCODE | reg[15:6]  ; Byte1: reg[5:0]<<2 | BYTE_ENABLE
+// ---- SPI opcodes ----
+// 16-bit command word: [15:14]=opcode, [13:10]=byte_enables, [9:2]=reg_addr[7:0], [1:0]=DC
+// FIFO commands use only 1 byte (the opcode byte itself), no address/BE fields.
 #define KSZ_OP_REG_READ                0x00
 #define KSZ_OP_REG_WRITE               0x40
 #define KSZ_OP_FIFO_READ               0x80
 #define KSZ_OP_FIFO_WRITE              0xC0
-#define KSZ_BYTE_ENABLE_BOTH           0x03
 
 // ---- Registers (addresses from datasheet / public drivers) ----
 #define KSZ_REG_TXCR                   0x0070  // Transmit Control
@@ -39,7 +39,7 @@ extern SPI_HandleTypeDef hspi2;
 #define KSZ_REG_RXCR2                  0x0076  // Receive Control 2
 #define KSZ_REG_TXMIR                  0x0078  // TX memory info
 #define KSZ_REG_RXFHSR                 0x007C  // RX Frame Header Status
-#define KSZ_REG_RXFHBCR                0x007E  // RX Frame Byte Count
+#define KSZ_REG_RXFHBCR                0x007E  // RX Frame Byte Count (low 12 bits = length)
 #define KSZ_REG_TXQCR                  0x0080  // TX Queue Control
 #define KSZ_REG_RXQCR                  0x0082  // RX Queue Control
 #define KSZ_REG_TXFDPR                 0x0084  // TX FD pointer
@@ -48,14 +48,19 @@ extern SPI_HandleTypeDef hspi2;
 #define KSZ_REG_RXDBCTR                0x008E  // RX byte count threshold
 #define KSZ_REG_IER                    0x0090  // Interrupt Enable
 #define KSZ_REG_ISR                    0x0092  // Interrupt Status
-#define KSZ_REG_RXFCTR                 0x009C  // RX frame count
+#define KSZ_REG_RXFCTR                 0x009C  // RX frame count / threshold
 #define KSZ_REG_TXNTFSR                0x009E  // TX not-full status
+#define KSZ_REG_FCLWR                  0x00B0  // RX Flow Control Low Watermark
+#define KSZ_REG_FCHWR                  0x00B2  // RX Flow Control High Watermark
 #define KSZ_REG_CIDER                  0x00C0  // Chip ID
 #define KSZ_REG_GRR                    0x0026  // Global reset
 #define KSZ_REG_MARL                   0x0010
 #define KSZ_REG_MARM                   0x0012
 #define KSZ_REG_MARH                   0x0014
-#define KSZ_REG_P1MBSR                 0x00E6  // PHY basic status
+#define KSZ_REG_P1MBCR                 0x00E4  // PHY Basic Control (P1MBCR)
+#define KSZ_REG_P1MBSR                 0x00E6  // PHY basic status  (P1MBSR)
+#define KSZ_REG_P1CR                   0x00F6  // Port 1 Control    (P1CR)
+#define KSZ_REG_P1SR                   0x00F8  // Port 1 Status     (P1SR — KSZ-specific)
 
 // ---- Bit masks (from “Step-by-Step Guide” and Silicon Labs kit driver) ----
 // Adjust if your KSZ8851 revision differs (A2/A3—ID differs only in low nibble).
@@ -76,23 +81,70 @@ extern SPI_HandleTypeDef hspi2;
 #define KSZ_INT_SPI_ERR                0x0002
 #define KSZ_INT_ALL_CLEAR              0xFFFF
 
-// RX/TX enable (QMU controls) — verify against DS00002381C §3
-#define KSZ_TXCR_TXE                   0x0001  // TX enable
-#define KSZ_RXCR1_RXE                  0x0001  // RX enable
-// RX filter examples: accept unicast/broadcast CRC good, etc.
-#define KSZ_RXCR1_FLT_BCAST            0x0002
-#define KSZ_RXCR1_FLT_MCAST            0x0004
+// ---- TXCR bits (DS00002381C §3.3.1) ----
+#define KSZ_TXCR_ICMP_CHKSUM           0x0100  // Generate ICMP checksum
+#define KSZ_TXCR_UDP_CHKSUM            0x0080  // Generate UDP checksum
+#define KSZ_TXCR_TCP_CHKSUM            0x0040  // Generate TCP checksum
+#define KSZ_TXCR_IP_CHKSUM             0x0020  // Generate IP checksum
+#define KSZ_TXCR_FLOW_EN               0x0008  // TX flow control
+#define KSZ_TXCR_PAD_EN                0x0004  // Pad short frames to 64 bytes
+#define KSZ_TXCR_CRC_EN                0x0002  // Append CRC
+#define KSZ_TXCR_TXE                   0x0001  // TX enable (set last)
 
-// RXQCR bits (queue engine)
-#define KSZ_RXQCR_RXFQEN               0x0001  // Enable RX frame queue
-#define KSZ_RXQCR_SDAUTO               0x0010  // Auto-dequeue
-// TXQCR manual enqueue bit
+// ---- RXCR1 bits (DS00002381C §3.3.3) ----
+#define KSZ_RXCR1_UDP_CHKSUM           0x4000  // Verify UDP checksum
+#define KSZ_RXCR1_TCP_CHKSUM           0x2000  // Verify TCP checksum
+#define KSZ_RXCR1_IP_CHKSUM           0x1000  // Verify IP checksum
+#define KSZ_RXCR1_MAC_FILTER           0x0800  // Accept frames passing MAC filter
+#define KSZ_RXCR1_FLOW_EN              0x0400  // RX flow control
+#define KSZ_RXCR1_FLT_BCAST           0x0080  // Accept all broadcast
+#define KSZ_RXCR1_FLT_MCAST_ALL       0x0040  // Accept all multicast
+#define KSZ_RXCR1_FLT_UNICAST         0x0020  // Accept unicast matching MAC
+#define KSZ_RXCR1_RXE                  0x0001  // RX enable (set last)
+
+// ---- RXCR2 bits (DS00002381C §3.3.4) ----
+#define KSZ_RXCR2_IPV6_UDP_NOCHKSUM   0x0010  // Pass IPv6 UDP fragments without checksum
+#define KSZ_RXCR2_UDP_LITE_CHKSUM     0x0004  // UDP Lite checksum
+#define KSZ_RXCR2_ICMP_CHKSUM         0x0002  // Verify ICMP checksum
+#define KSZ_RXCR2_BURST_FRAME         0x0080  // SPI burst = full frame
+
+// ---- RXQCR bits (DS00002381C §3.3.5) ----
+#define KSZ_RXQCR_TWOBYTE             0x0200  // 2-byte IP-header alignment offset
+#define KSZ_RXQCR_FRAME_INT           0x0020  // Interrupt on frame count threshold
+#define KSZ_RXQCR_SDAUTO              0x0010  // Auto-dequeue after read
+#define KSZ_RXQCR_START               0x0008  // Start QMU DMA transfer
+#define KSZ_RXQCR_RELEASE             0x0001  // Release error/oversized frame from RXQ
+
+// ---- TXQCR bits ----
 #define KSZ_TXQCR_TXQE                 0x0001  // Manual enqueue trigger
+
+// ---- TXFDPR / RXFDPR ----
+#define KSZ_FDPR_AUTO_INC              0x4000  // Frame data pointer auto-increment
+
+// ---- P1CR bits (DS00002381C §3.5.2) ----
+#define KSZ_P1CR_AUTO_NEG_RESTART      0x2000  // Restart PHY auto-negotiation
+
+// ---- P1SR bits ----
+#define KSZ_P1SR_LINK_GOOD             0x0020  // Link good (same as PORT_STATUS_LINK_GOOD in original driver)
+
+// ---- RX frame byte count mask ----
+#define KSZ_RXFHBCR_LEN_MASK           0x0FFF
+
+// ---- Watermarks ----
+#define KSZ_WATERMARK_6KB              0x0600  // Low watermark  6 KB
+#define KSZ_WATERMARK_4KB              0x0400  // High watermark 4 KB
 
 // API for upper layers
 typedef void (*ksz_link_state_cb_t)(bool link_up);
 
-bool     ksz_init(ksz_link_state_cb_t linkcb);
+/* Phase 1 — hardware only, no FreeRTOS primitives.
+ * Call BEFORE tcpip_init() so no tcpip thread is running during the 3-second
+ * auto-neg wait.  Leaves EXTI0 disabled; ksz_init() enables it. */
+bool     ksz_hw_preinit(const uint8_t mac[6]);
+
+/* Phase 2 — RTOS setup (semaphore, link callback, EXTI enable).
+ * Calls ksz_hw_preinit() internally if it was not called first (fallback). */
+bool     ksz_init(ksz_link_state_cb_t linkcb, const uint8_t mac[6]);
 void     ksz_hw_reset(void);
 
 // Register access (blocking, short)
@@ -107,8 +159,11 @@ bool     ksz_fifo_write_dma(const uint8_t* src, uint16_t length);
 bool     ksz_tx_frame(const uint8_t* frame, uint16_t len);
 int      ksz_rx_frame(uint8_t* dst, uint16_t maxlen); // returns length or 0 if none
 
-// Interrupt hook (call from HAL_GPIO_EXTI_Callback)
+// Interrupt hook (call from HAL_GPIO_EXTI_Callback — ISR context, sets flag only)
 void     ksz_exti_isr(void);
+
+// Process pending KSZ interrupt — call from TASK context (not ISR) after ksz_exti_isr fires
+void     ksz_process_isr(void);
 
 // Helpers to check link
 bool     ksz_link_is_up(void);

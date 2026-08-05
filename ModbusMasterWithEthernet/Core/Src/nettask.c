@@ -1,8 +1,13 @@
 /*
- * nettask.c
+ * nettask.c — LwIP network task: DHCP → TFTP config → Modbus + MQTT
  *
- *  Created on: Dec 26, 2025
- *      Author: stanislaw.wawszczak
+ * Boot sequence:
+ *   1. DHCP — get IP from Unifi UCG Ultra
+ *   2. TFTP — fetch per-device config file named <MAC>.cfg
+ *   3. Parse config into DeviceConfig (broker IP, slaves list)
+ *   4. Start ModbusTask with loaded config
+ *   5. Connect MQTT broker (from config)
+ *   6. Loop: drain ModbusChangeQueue → publish to MQTT topics
  */
 
 #include "FreeRTOS.h"
@@ -18,239 +23,364 @@
 #include "netif/ethernet.h"
 #include "lwip/prot/ethernet.h"
 #include "lwip/etharp.h"
-#include "lwip/timeouts.h"
 
-#include "ethernetif_ksz8851.h"   // your KSZ8851 <-> LwIP glue (prototypes below)
+#include "ethernetif_ksz8851.h"
+#include "ksz8851.h"
 #include "stm32f3xx_hal.h"
+#include "device_config.h"
+#include "dhcp_options.h"
+#include "tftp_client.h"
+#include "config_parser.h"
+#include "ModbusTask.h"
 #include <string.h>
 #include <stdio.h>
+#include <stdbool.h>
 
-// ---------------- Configuration ----------------
-#define NET_TASK_STACK          (1024U)
-#define NET_TASK_PRIO           (tskIDLE_PRIORITY + 3)
+extern IWDG_HandleTypeDef hiwdg;
 
-#define MQTT_HEARTBEAT_PERIOD_MS  5000
-#define MQTT_QOS                   1
+/* -------------------------------------------------------------------------- */
+/* Configuration                                                               */
+/* -------------------------------------------------------------------------- */
+#define NET_TASK_STACK          1024u
+#define NET_TASK_PRIO           (tskIDLE_PRIORITY + 3u)
 
-// Provide broker either as hostname or dotted-IP string.
-// If both are set, hostname wins (DNS). Fill in with your values.
-static const char *MQTT_BROKER_IP   = "18.195.64.39";       // broker IP (replace with your Mosquitto server)
-static const u16_t  MQTT_BROKER_PORT = 1883;                // 8883 for TLS
-static const char *MQTT_CLIENT_ID    = "stm32f303";
-static const char *MQTT_USERNAME     = NULL;                // or "user"
-static const char *MQTT_PASSWORD     = NULL;                // or "pass"
-static const char *MQTT_SUB_TOPIC    = "demo/stm32f303/sub";
-static const char *MQTT_PUB_TOPIC    = "demo/stm32f303/heartbeat";
+#define TFTP_FETCH_TIMEOUT_MS   5000u   /* per attempt */
+#define TFTP_MAX_RETRIES        3u
+#define TFTP_RETRY_DELAY_MS     2000u
 
-// If you need TLS later: enable ALTCP + mbedTLS in lwipopts.h and switch to altcp TLS layer.
+#define MQTT_QOS                1
+#define MQTT_RECONNECT_MS       5000u   /* minimum time between reconnect attempts */
+#define CHANGE_QUEUE_CHECK_MS   100u    /* how often the loop drains the queue */
 
-// ---------------- State & handles ----------------
-static struct netif gnetif;
+/* MQTT payload topic buffer */
+#define MQTT_TOPIC_BUFLEN       128u
+
+/* -------------------------------------------------------------------------- */
+/* Types                                                                       */
+/* -------------------------------------------------------------------------- */
+typedef struct {
+    char   topic[MQTT_TOPIC_BUFLEN];
+    char  *data;      /* heap-allocated payload */
+    u16_t  len;
+} PubMsg;
+
+/* -------------------------------------------------------------------------- */
+/* Module-level state                                                          */
+/* -------------------------------------------------------------------------- */
+static struct netif       gnetif;
 static EventGroupHandle_t gNetEvents;
+static mqtt_client_t     *gMqtt;
+static ip_addr_t          gBrokerIp;
+static DeviceConfig       gConfig;
+static char               gMqttClientId[32];
 
-#define EVT_NETIF_UP     (1U << 0)
+/* Persistent MQTT connect info — filled after config load */
+static struct mqtt_connect_client_info_t gMqttCi;
+
 #define EVT_DHCP_BOUND   (1U << 1)
 #define EVT_MQTT_CONN    (1U << 2)
 
-static mqtt_client_t *gMqtt = NULL;
-static ip_addr_t      gBrokerIp;
-
-typedef struct {
-	const char *topic;
-	char       *data;
-	u16_t       len;
-} PubMsg;
-
+/* -------------------------------------------------------------------------- */
+/* Internal helpers                                                            */
+/* -------------------------------------------------------------------------- */
 static void print_ip(const char *tag, const ip_addr_t *ip) {
-	printf("[%s] %s\n", tag, ipaddr_ntoa(ip));
+    printf("[%s] %s\r\n", tag, ipaddr_ntoa(ip));
 }
 
-// ---------------- Link & status callbacks ----------------
+/* -------------------------------------------------------------------------- */
+/* Link / status callbacks (run in tcpip thread)                              */
+/* -------------------------------------------------------------------------- */
 static void link_status_cb(struct netif *netif) {
-	if (netif_is_link_up(netif)) {
-		printf("[NET] Link UP\n");
-		netif_set_up(netif);
-	} else {
-		printf("[NET] Link DOWN\n");
-		netif_set_down(netif);
-		xEventGroupClearBits(gNetEvents, EVT_DHCP_BOUND | EVT_MQTT_CONN);
-	}
+    if (netif_is_link_up(netif)) {
+        printf("[NET] Link UP\r\n");
+        netif_set_up(netif);
+    } else {
+        printf("[NET] Link DOWN\r\n");
+        netif_set_down(netif);
+        xEventGroupClearBits(gNetEvents, EVT_DHCP_BOUND | EVT_MQTT_CONN);
+    }
 }
 
 static void status_cb(struct netif *netif) {
-	if (!ip4_addr_isany_val(*netif_ip4_addr(netif))) {
-		print_ip("IP", netif_ip_addr4(netif));
-		print_ip("MASK", netif_ip_netmask4(netif));
-		print_ip("GW", netif_ip_gw4(netif));
-		xEventGroupSetBits(gNetEvents, EVT_DHCP_BOUND);
-	}
+    if (!ip4_addr_isany_val(*netif_ip4_addr(netif))) {
+        print_ip("IP",   netif_ip_addr4(netif));
+        print_ip("MASK", netif_ip_netmask4(netif));
+        print_ip("GW",   netif_ip_gw4(netif));
+        xEventGroupSetBits(gNetEvents, EVT_DHCP_BOUND);
+    }
 }
 
-// ---------------- MQTT incoming data ----------------
+/* -------------------------------------------------------------------------- */
+/* MQTT callbacks                                                              */
+/* -------------------------------------------------------------------------- */
 static void mqtt_incoming_data_cb(void *arg, const u8_t *data, u16_t len, u8_t flags) {
-	(void)arg; (void)flags;
-	printf("[MQTT] RX %u bytes: ", len);
-	for (u16_t i = 0; i < len; ++i) putchar(data[i]);
-	putchar('\n');
+    (void)arg; (void)data; (void)len; (void)flags;
+    /* RX data not used in monitoring-only mode */
 }
 
 static void mqtt_incoming_publish_cb(void *arg, const char *topic, u32_t tot_len) {
-	(void)arg;
-	printf("[MQTT] PUBLISH on <%s>, len=%lu\n", topic, (unsigned long)tot_len);
-}
-
-// ---------------- MQTT subscription & publish callbacks ----------------
-static void mqtt_sub_cb(void *arg, err_t result) {
-	(void)arg;
-	printf("[MQTT] SUB result: %d\n", result);
+    (void)arg; (void)topic; (void)tot_len;
 }
 
 static void mqtt_pub_cb(void *arg, err_t result) {
-	(void)arg;
-	printf("[MQTT] PUB result: %d\n", result);
+    (void)arg;
+    if (result != ERR_OK) printf("[MQTT] PUB err %d\r\n", result);
 }
 
-// ---------------- MQTT connection callback ----------------
 static void mqtt_conn_cb(mqtt_client_t *client, void *arg, mqtt_connection_status_t status) {
-	(void)arg;
-	if (status == MQTT_CONNECT_ACCEPTED) {
-		printf("[MQTT] Connected\n");
-		xEventGroupSetBits(gNetEvents, EVT_MQTT_CONN);
-
-		mqtt_set_inpub_callback(client, mqtt_incoming_publish_cb, mqtt_incoming_data_cb, NULL);
-
-		// Subscribe
-		err_t e = mqtt_subscribe(client, MQTT_SUB_TOPIC, MQTT_QOS, mqtt_sub_cb, NULL);
-		printf("[MQTT] subscribe(%s) -> %d\n", MQTT_SUB_TOPIC, e);
-	} else {
-		printf("[MQTT] Connection failed: %d\n", status);
-		xEventGroupClearBits(gNetEvents, EVT_MQTT_CONN);
-	}
+    (void)arg;
+    if (status == MQTT_CONNECT_ACCEPTED) {
+        printf("[MQTT] Connected to %s:%u\r\n",
+               gConfig.mqtt_broker, gConfig.mqtt_port);
+        mqtt_set_inpub_callback(client, mqtt_incoming_publish_cb,
+                                mqtt_incoming_data_cb, NULL);
+        xEventGroupSetBits(gNetEvents, EVT_MQTT_CONN);
+    } else {
+        printf("[MQTT] Disconnected (status %d)\r\n", status);
+        xEventGroupClearBits(gNetEvents, EVT_MQTT_CONN);
+    }
 }
 
-// ---------------- Resolve broker (DNS or literal IP) ----------------
-static err_t resolve_broker(ip_addr_t *out) {
-	if (MQTT_BROKER_IP && ipaddr_aton(MQTT_BROKER_IP, out)) {
-		print_ip("IP(broker)", out);
-		return ERR_OK;
-	}
-	return ERR_ARG;
-}
-
-// ---------------- Start MQTT (must run in tcpip thread context) ----------------
-static void do_mqtt_connect(void *ctx) {
-	(void)ctx;
-	if (gMqtt == NULL) gMqtt = mqtt_client_new();
-	if (gMqtt == NULL) {
-		printf("[MQTT] client_new failed\n");
-		return;
-	}
-
-	struct mqtt_connect_client_info_t ci;
-	memset(&ci, 0, sizeof(ci));
-	ci.client_id   = MQTT_CLIENT_ID;
-	ci.keep_alive  = 60;
-	ci.client_user = MQTT_USERNAME;
-	ci.client_pass = MQTT_PASSWORD;
-
-	err_t e = mqtt_client_connect(gMqtt, &gBrokerIp, MQTT_BROKER_PORT, mqtt_conn_cb, NULL, &ci);
-	printf("[MQTT] connect -> %d\n", e);
-}
-
+/* -------------------------------------------------------------------------- */
+/* MQTT publish — must run in tcpip thread                                     */
+/* -------------------------------------------------------------------------- */
 static void do_mqtt_publish(void *ctx) {
-	PubMsg *p = (PubMsg*)ctx;
-	if (gMqtt) {
-		mqtt_publish(gMqtt, p->topic,
-				p->data, p->len,
-				MQTT_QOS, 0, mqtt_pub_cb, NULL);
-	}
-	vPortFree(p->data);
-	vPortFree(p);
+    PubMsg *p = (PubMsg *)ctx;
+    if (gMqtt && mqtt_client_is_connected(gMqtt)) {
+        mqtt_publish(gMqtt, p->topic, p->data, p->len,
+                     MQTT_QOS, 0, mqtt_pub_cb, NULL);
+    }
+    vPortFree(p->data);
+    vPortFree(p);
 }
 
-// ---------------- Net task ----------------
+/* -------------------------------------------------------------------------- */
+/* MQTT connect — must run in tcpip thread                                     */
+/* -------------------------------------------------------------------------- */
+static void do_mqtt_connect(void *ctx) {
+    (void)ctx;
+    if (gMqtt == NULL) gMqtt = mqtt_client_new();
+    if (gMqtt == NULL) { printf("[MQTT] client_new failed\r\n"); return; }
+
+    err_t e = mqtt_client_connect(gMqtt, &gBrokerIp, gConfig.mqtt_port,
+                                  mqtt_conn_cb, NULL, &gMqttCi);
+    printf("[MQTT] connect() -> %d\r\n", e);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Schedule an MQTT publish from a FreeRTOS task                              */
+/* -------------------------------------------------------------------------- */
+static void schedule_publish(const char *topic, const char *payload, u16_t payload_len) {
+    PubMsg *pub = pvPortMalloc(sizeof(PubMsg));
+    if (!pub) return;
+
+    strncpy(pub->topic, topic, sizeof(pub->topic) - 1u);
+    pub->topic[sizeof(pub->topic) - 1u] = '\0';
+    pub->len  = payload_len;
+    pub->data = pvPortMalloc(payload_len);
+    if (!pub->data) { vPortFree(pub); return; }
+
+    memcpy(pub->data, payload, payload_len);
+    tcpip_callback_with_block(do_mqtt_publish, pub, 0);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Main network task                                                           */
+/* -------------------------------------------------------------------------- */
 static void NetTask(void *arg) {
-	(void)arg;
-	gNetEvents = xEventGroupCreate();
+    (void)arg;
+    gNetEvents = xEventGroupCreate();
 
-	tcpip_init(NULL, NULL);
+    /* Phase 1: init KSZ8851 hardware BEFORE starting the tcpip thread.
+     * The 3-second auto-neg wait uses HAL_Delay, which requires TIM2 to tick.
+     * The tcpip thread (priority 24) can preempt this task (priority 3), fire
+     * a configASSERT, call taskDISABLE_INTERRUPTS, freeze TIM2, and make
+     * HAL_Delay hang forever — then IWDG fires ~410 ms later. */
+    uint8_t dev_mac[6];
+    ethernetif_get_mac(dev_mac);
+    HAL_IWDG_Refresh(&hiwdg);
+    printf("[NET] KSZ8851 hw preinit...\r\n");
+    if (!ksz_hw_preinit(dev_mac)) {
+        printf("[NET] KSZ8851 hw preinit failed -- check SPI/chip. Halting.\r\n");
+        for (;;) { HAL_IWDG_Refresh(&hiwdg); vTaskDelay(pdMS_TO_TICKS(200)); }
+    }
 
-	// Add KSZ8851 netif
-	ip4_addr_t ipaddr = {0}, netmask = {0}, gw = {0};
-	netif_add(&gnetif, &ipaddr, &netmask, &gw, NULL, ethernetif_ksz8851_init, tcpip_input);
-	netif_set_default(&gnetif);
-	netif_set_link_callback(&gnetif, link_status_cb);
-	netif_set_status_callback(&gnetif, status_cb);
+    HAL_IWDG_Refresh(&hiwdg);
+    printf("[NET] tcpip_init...\r\n");
+    tcpip_init(NULL, NULL);
+    HAL_IWDG_Refresh(&hiwdg);
+    printf("[NET] tcpip ready, adding netif...\r\n");
 
-	// Bring interface up and start DHCP
-	netif_set_up(&gnetif);
-	dhcp_start(&gnetif);
-	printf("[NET] DHCP started...\n");
+    /* Bring up KSZ8851 netif */
+    ip4_addr_t ipaddr = {0}, netmask = {0}, gw = {0};
+    struct netif *added = netif_add(&gnetif, &ipaddr, &netmask, &gw, NULL,
+                                    ethernetif_ksz8851_init, tcpip_input);
+    if (added == NULL) {
+        printf("[NET] KSZ8851 init failed — check SPI/chip. Halting.\r\n");
+        for (;;) { HAL_IWDG_Refresh(&hiwdg); vTaskDelay(pdMS_TO_TICKS(200)); }
+    }
+    netif_set_default(&gnetif);
+    netif_set_link_callback(&gnetif, link_status_cb);
+    netif_set_status_callback(&gnetif, status_cb);
+    netif_set_up(&gnetif);
 
-	// Wait for DHCP bound
-	EventBits_t bits;
-	do {
-		bits = xEventGroupWaitBits(gNetEvents, EVT_DHCP_BOUND, pdFALSE, pdFALSE, pdMS_TO_TICKS(50));
-		sys_check_timeouts(); // drive lwIP timers from our task
-	} while ((bits & EVT_DHCP_BOUND) == 0);
+    dhcp_start(&gnetif);
+    printf("[NET] DHCP started...\r\n");
 
-	printf("[NET] DHCP bound.\n");
-	print_ip("IP", netif_ip_addr4(&gnetif));
-	print_ip("GW", netif_ip_gw4(&gnetif));
+    /* ---- Wait for DHCP, refreshing IWDG to avoid reset during boot ---- */
+    {
+        uint32_t dhcp_elapsed = 0;
+        while ((xEventGroupGetBits(gNetEvents) & EVT_DHCP_BOUND) == 0) {
+            HAL_IWDG_Refresh(&hiwdg);
+            vTaskDelay(pdMS_TO_TICKS(200));
+            dhcp_elapsed += 200u;
+            if (dhcp_elapsed % 5000u == 0u) {
+                printf("[NET] DHCP wait %lus link=%s\r\n",
+                       (unsigned long)(dhcp_elapsed / 1000u),
+                       netif_is_link_up(&gnetif) ? "UP" : "DOWN");
+            }
+            if (dhcp_elapsed >= 60000u) {
+                printf("[NET] DHCP timeout after 60s, resetting\r\n");
+                NVIC_SystemReset();
+            }
+        }
+    }
+    printf("[NET] DHCP bound\r\n");
 
-	// Resolve broker
-	if (resolve_broker(&gBrokerIp) != ERR_OK) {
-		printf("[MQTT] Broker resolve failed\n");
-		// keep going; we’ll retry later
-	} else {
-		// Initiate connect on LwIP (tcpip) thread
-		tcpip_callback(do_mqtt_connect, NULL);
-	}
+    uint8_t *mac = gnetif.hwaddr;
 
-	TickType_t last = xTaskGetTickCount();
-	for (;;) {
-		// Periodic heartbeat publish if connected
-		if ((xEventGroupGetBits(gNetEvents) & EVT_MQTT_CONN) != 0) {
-			char payload[64];
-			ip_addr_t myip = *netif_ip_addr4(&gnetif);
-			snprintf(payload, sizeof(payload), "{\"ip\":\"%s\",\"uptime_ms\":%lu}",
-					ipaddr_ntoa(&myip), (unsigned long)xTaskGetTickCount());
+    /* ---- Config filename: DHCP option 67 (bootfile), else MAC-derived ---- */
+    char cfg_filename[64];
+    const char *opt67 = dhcp_get_bootfile();
+    if (opt67 && opt67[0]) {
+        strncpy(cfg_filename, opt67, sizeof(cfg_filename) - 1u);
+        cfg_filename[sizeof(cfg_filename) - 1u] = '\0';
+        printf("[NET] Config file from DHCP opt67: %s\r\n", cfg_filename);
+    } else {
+        snprintf(cfg_filename, sizeof(cfg_filename),
+                 "%02X-%02X-%02X-%02X-%02X-%02X.cfg",
+                 mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    }
 
-			// Publish must run in tcpip thread; schedule via callback
-			PubMsg *pub = pvPortMalloc(sizeof(PubMsg));
-			if (pub) {
-				pub->topic = MQTT_PUB_TOPIC;
-				pub->len   = (u16_t)strlen(payload);
-				pub->data  = pvPortMalloc(pub->len);
-				if (pub->data) {
-					memcpy(pub->data, payload, pub->len);
-					tcpip_callback_with_block(do_mqtt_publish, pub, 0);
-				} else {
-					vPortFree(pub);
-				}
-			}
-		}
+    /* ---- Generate MQTT client ID from MAC ---- */
+    snprintf(gMqttClientId, sizeof(gMqttClientId),
+             "stm32-%02X%02X%02X%02X%02X%02X",
+             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 
-		// Reconnect logic if link/IP/MQTT dropped
-		if (!netif_is_link_up(&gnetif)) {
-			xEventGroupClearBits(gNetEvents, EVT_MQTT_CONN);
-		} else if ((xEventGroupGetBits(gNetEvents) & EVT_DHCP_BOUND) == 0) {
-			// If DHCP lost, restart it
-			dhcp_start(&gnetif);
-		} else if ((xEventGroupGetBits(gNetEvents) & EVT_MQTT_CONN) == 0) {
-			if (!ip_addr_isany(&gBrokerIp)) {
-				tcpip_callback(do_mqtt_connect, NULL);
-			}
-		}
+    /* ---- TFTP server: DHCP option 66 (server name), else compile-time default ---- */
+    ip_addr_t tftp_server;
+    const char *opt66 = dhcp_get_tftp_server();
+    const char *tftp_server_str = (opt66 && ipaddr_aton(opt66, &tftp_server)) ?
+                                   opt66 : NULL;
+    if (!tftp_server_str) {
+        if (!ipaddr_aton(DEFAULT_TFTP_SERVER_IP, &tftp_server)) {
+            printf("[NET] No valid TFTP server from DHCP opt66 or DEFAULT_TFTP_SERVER_IP\r\n");
+            NVIC_SystemReset();
+        }
+        tftp_server_str = DEFAULT_TFTP_SERVER_IP;
+    }
+    printf("[NET] TFTP server: %s\r\n", tftp_server_str);
 
-		vTaskDelayUntil(&last, pdMS_TO_TICKS(MQTT_HEARTBEAT_PERIOD_MS));
-		sys_check_timeouts();
-	}
+    /* ---- Fetch config via TFTP, retry up to TFTP_MAX_RETRIES times ---- */
+    static uint8_t cfg_buf[1024];
+    int cfg_len = 0;
+    for (uint8_t attempt = 0; attempt < TFTP_MAX_RETRIES; attempt++) {
+        HAL_IWDG_Refresh(&hiwdg);
+        printf("[NET] TFTP fetch %s from %s (attempt %u/%u)\r\n",
+               cfg_filename, tftp_server_str,
+               (unsigned)(attempt + 1u), (unsigned)TFTP_MAX_RETRIES);
+
+        cfg_len = tftp_client_fetch(&tftp_server, cfg_filename,
+                                    cfg_buf, sizeof(cfg_buf),
+                                    TFTP_FETCH_TIMEOUT_MS);
+        if (cfg_len > 0) break;
+
+        if (attempt + 1u < TFTP_MAX_RETRIES) {
+            for (uint32_t t = 0; t < (TFTP_RETRY_DELAY_MS / 200u); t++) {
+                HAL_IWDG_Refresh(&hiwdg);
+                vTaskDelay(pdMS_TO_TICKS(200));
+            }
+        }
+    }
+
+    if (cfg_len <= 0) {
+        printf("[NET] Config fetch failed after %u attempts, resetting\r\n",
+               (unsigned)TFTP_MAX_RETRIES);
+        NVIC_SystemReset();
+    }
+
+    /* ---- Parse config ---- */
+    HAL_IWDG_Refresh(&hiwdg);
+    if (config_parse((const char *)cfg_buf, (uint16_t)cfg_len, &gConfig) != 0) {
+        printf("[NET] Config parse failed, resetting\r\n");
+        NVIC_SystemReset();
+    }
+
+    /* Fallback for missing topic prefix: use device MAC */
+    if (gConfig.mqtt_topic_prefix[0] == '\0') {
+        snprintf(gConfig.mqtt_topic_prefix, sizeof(gConfig.mqtt_topic_prefix),
+                 "stm32/%02X%02X%02X%02X%02X%02X",
+                 mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    }
+
+    /* ---- Start Modbus polling task ---- */
+    ModbusTask_Start(&gConfig);
+
+    /* ---- Set up MQTT connect info from config ---- */
+    memset(&gMqttCi, 0, sizeof(gMqttCi));
+    gMqttCi.client_id  = gMqttClientId;
+    gMqttCi.keep_alive = 60;
+
+    if (!ipaddr_aton(gConfig.mqtt_broker, &gBrokerIp)) {
+        printf("[MQTT] Invalid broker IP '%s', resetting\r\n", gConfig.mqtt_broker);
+        NVIC_SystemReset();
+    }
+    print_ip("Broker", &gBrokerIp);
+
+    tcpip_callback(do_mqtt_connect, NULL);
+
+    /* ---- Main loop: drain change queue, reconnect as needed ---- */
+    TickType_t last_reconnect = xTaskGetTickCount();
+
+    for (;;) {
+        EventBits_t bits = xEventGroupGetBits(gNetEvents);
+        bool mqtt_connected = (bits & EVT_MQTT_CONN) != 0;
+
+        /* Drain Modbus change events */
+        if (mqtt_connected) {
+            ModbusChangeEvent ev;
+            while (xQueueReceive(xModbusChangeQueue, &ev, 0) == pdTRUE) {
+                char topic[MQTT_TOPIC_BUFLEN];
+                snprintf(topic, sizeof(topic), "%s/%u/%u",
+                         gConfig.mqtt_topic_prefix,
+                         (unsigned)ev.slave_id,
+                         (unsigned)ev.reg_addr);
+
+                char payload[8];
+                int plen = snprintf(payload, sizeof(payload), "%u",
+                                    (unsigned)ev.value);
+                schedule_publish(topic, payload, (u16_t)plen);
+            }
+        }
+
+        /* Reconnect if link is up but MQTT is disconnected */
+        if (!netif_is_link_up(&gnetif)) {
+            xEventGroupClearBits(gNetEvents, EVT_MQTT_CONN);
+        } else if (!mqtt_connected) {
+            TickType_t now = xTaskGetTickCount();
+            if ((now - last_reconnect) > pdMS_TO_TICKS(MQTT_RECONNECT_MS)) {
+                last_reconnect = now;
+                tcpip_callback(do_mqtt_connect, NULL);
+            }
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(CHANGE_QUEUE_CHECK_MS));
+    }
 }
 
-// -------------- Public API to create the task --------------
+/* -------------------------------------------------------------------------- */
+/* Public API                                                                  */
+/* -------------------------------------------------------------------------- */
 void NetTask_Start(void) {
-	xTaskCreate(NetTask, "net", NET_TASK_STACK, NULL, NET_TASK_PRIO, NULL);
+    xTaskCreate(NetTask, "net", NET_TASK_STACK, NULL, NET_TASK_PRIO, NULL);
 }
-
-

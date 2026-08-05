@@ -57,6 +57,8 @@ void Error_Handler(void);
 /* USER CODE END EFP */
 
 /* Private defines -----------------------------------------------------------*/
+#define WDI_Pin GPIO_PIN_5          /* SP706TE watchdog kick — must toggle < 1.6 s */
+#define WDI_GPIO_Port GPIOB
 #define GreenLed_Pin GPIO_PIN_7
 #define GreenLed_GPIO_Port GPIOA
 #define EthInt_Pin GPIO_PIN_0

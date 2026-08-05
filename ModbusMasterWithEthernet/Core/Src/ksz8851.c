@@ -9,7 +9,11 @@
 
 #include "ksz8851.h"
 #include "cmsis_os2.h"
+#include "FreeRTOS.h"
+#include "task.h"
 #include "lwip/def.h"
+#include <stdio.h>
+#include <string.h>
 
 // ----------------- Local state -----------------
 static ksz_link_state_cb_t s_linkcb = NULL;
@@ -18,22 +22,39 @@ static volatile bool s_rx_irq_flag = false;
 // DMA completion sync
 static osSemaphoreId_t s_spi_dma_sem;
 
+/* SPI bus mutex — serialises concurrent access from tcpip thread (TX) and
+ * rx_task (ISR processing, RX).  Acquired for the duration of each
+ * transaction so DMA + blocking-SPI cannot interleave. */
+static osMutexId_t s_spi_mutex;
+
 // ---- Short helpers ----
 static inline void CS_LOW(void)  { HAL_GPIO_WritePin(KSZ_CS_GPIO_Port, KSZ_CS_Pin, GPIO_PIN_RESET); }
 static inline void CS_HIGH(void) { HAL_GPIO_WritePin(KSZ_CS_GPIO_Port, KSZ_CS_Pin, GPIO_PIN_SET); }
 
 static void build_cmd(uint8_t *h, uint16_t reg, uint8_t opcode)
 {
-  h[0] = (uint8_t)(opcode | ((reg >> 6) & 0x3F));
-  h[1] = (uint8_t)(((reg << 2) & 0xFC) | KSZ_BYTE_ENABLE_BOTH);
+  /* KSZ8851SNL SPI register command (16-bit):
+   *   [15:14] = opcode  (0=read, 1=write)
+   *   [13:10] = byte enables  (0b0011 even-word regs, 0b1100 odd-word regs)
+   *   [9:2]   = register byte address [7:0]  (= reg << 2, DWORD-aligned)
+   *   [1:0]   = don't care
+   * Matches original F030 driver formula exactly. */
+  uint16_t cmd = (uint16_t)opcode << 8;
+  cmd |= (uint16_t)((reg << 2) & 0x3F0u);
+  cmd |= (reg & 2u) ? (uint16_t)(0xC << 10) : (uint16_t)(0x3 << 10);
+  h[0] = (uint8_t)(cmd >> 8);
+  h[1] = (uint8_t)(cmd & 0xFF);
+  h[2] = 0x00;
+  h[3] = 0x00;
 }
 
 void ksz_hw_reset(void)
 {
+  CS_HIGH();  /* deassert before toggling reset — CS was LOW since MX_GPIO_Init */
   HAL_GPIO_WritePin(KSZ_RST_GPIO_Port, KSZ_RST_Pin, GPIO_PIN_RESET);
   HAL_Delay(2);
   HAL_GPIO_WritePin(KSZ_RST_GPIO_Port, KSZ_RST_Pin, GPIO_PIN_SET);
-  HAL_Delay(5);
+  HAL_Delay(10);  /* KSZ8851 needs 5ms min after reset; 10ms for margin */
 }
 
 uint16_t ksz_read_reg(uint16_t reg)
@@ -46,7 +67,7 @@ uint16_t ksz_read_reg(uint16_t reg)
   HAL_SPI_TransmitReceive(&KSZ_SPI, tx, rx, sizeof(tx), HAL_MAX_DELAY);
   CS_HIGH();
 
-  return (uint16_t)((rx[3] << 8) | rx[2]);
+  return (uint16_t)((rx[3] << 8) | rx[2]);  /* chip sends low byte in rx[2], high byte in rx[3] */
 }
 
 void ksz_write_reg(uint16_t reg, uint16_t val)
@@ -82,23 +103,15 @@ void HAL_SPI_RxCpltCallback(SPI_HandleTypeDef *hspi)
 }
 
 // Read RX FIFO payload using DMA (single CS window)
+// KSZ8851 FIFO commands use a single command byte (0x80/0xC0), not the 2-byte register frame.
 bool ksz_fifo_read_dma(uint8_t* dst, uint16_t length)
 {
-  uint8_t hdr[2];
-  build_cmd(hdr, 0, KSZ_OP_FIFO_READ);   // FIFO read uses the opcode; address bits ignored
+  uint8_t cmd = KSZ_OP_FIFO_READ;   /* 0x80 */
+  static uint8_t dummy = 0xFF;
 
   CS_LOW();
-  // phase 1: send header
-  if (HAL_SPI_Transmit(&KSZ_SPI, hdr, sizeof(hdr), HAL_MAX_DELAY) != HAL_OK) { CS_HIGH(); return false; }
-
-  // phase 2: clock in payload with dummy TX (DMA)
-  // Reuse TX DMA as dummy: HAL will send 0xFF if tx buffer is NULL -> not allowed,
-  // so we use a static dummy byte.
-  static uint8_t dummy = 0xFF;
-  // Start RX DMA: TransmitReceive DMA lets us provide a dummy stream
+  if (HAL_SPI_Transmit(&KSZ_SPI, &cmd, 1, HAL_MAX_DELAY) != HAL_OK) { CS_HIGH(); return false; }
   if (HAL_SPI_TransmitReceive_DMA(&KSZ_SPI, &dummy, dst, length) != HAL_OK) { CS_HIGH(); return false; }
-
-  // wait
   osSemaphoreAcquire(s_spi_dma_sem, osWaitForever);
   CS_HIGH();
   return true;
@@ -107,153 +120,333 @@ bool ksz_fifo_read_dma(uint8_t* dst, uint16_t length)
 // Write TX FIFO payload using DMA (single CS window)
 bool ksz_fifo_write_dma(const uint8_t* src, uint16_t length)
 {
-  uint8_t hdr[2];
-  build_cmd(hdr, 0, KSZ_OP_FIFO_WRITE);
+  uint8_t cmd = KSZ_OP_FIFO_WRITE;  /* 0xC0 */
 
   CS_LOW();
-  if (HAL_SPI_Transmit(&KSZ_SPI, hdr, sizeof(hdr), HAL_MAX_DELAY) != HAL_OK) { CS_HIGH(); return false; }
-
+  if (HAL_SPI_Transmit(&KSZ_SPI, &cmd, 1, HAL_MAX_DELAY) != HAL_OK) { CS_HIGH(); return false; }
   if (HAL_SPI_Transmit_DMA(&KSZ_SPI, (uint8_t*)src, length) != HAL_OK) { CS_HIGH(); return false; }
   osSemaphoreAcquire(s_spi_dma_sem, osWaitForever);
   CS_HIGH();
   return true;
 }
 
-static void enable_rx_tx_queues(void)
+static void configure_queues(void)
 {
-  // Clear pending
-  ksz_write_reg(KSZ_REG_ISR, KSZ_INT_ALL_CLEAR);
+  /* TX frame data pointer: auto-increment on every FIFO write */
+  ksz_write_reg(KSZ_REG_TXFDPR, KSZ_FDPR_AUTO_INC);
 
-  // Enable RX Queue engine + auto dequeue for convenience
-  uint16_t rxq = ksz_read_reg(KSZ_REG_RXQCR);
-  rxq |= (KSZ_RXQCR_RXFQEN | KSZ_RXQCR_SDAUTO);
-  ksz_write_reg(KSZ_REG_RXQCR, rxq);
+  /* TXCR: checksums + padding + CRC + flow — TX not yet enabled */
+  ksz_write_reg(KSZ_REG_TXCR,
+      KSZ_TXCR_ICMP_CHKSUM | KSZ_TXCR_UDP_CHKSUM |
+      KSZ_TXCR_TCP_CHKSUM  | KSZ_TXCR_IP_CHKSUM  |
+      KSZ_TXCR_FLOW_EN     | KSZ_TXCR_PAD_EN      | KSZ_TXCR_CRC_EN);
 
-  // Enable RX/TX engines
-  uint16_t rxcr1 = ksz_read_reg(KSZ_REG_RXCR1);
-  rxcr1 |= (KSZ_RXCR1_RXE | KSZ_RXCR1_FLT_BCAST);
-  ksz_write_reg(KSZ_REG_RXCR1, rxcr1);
+  /* RX frame data pointer: auto-increment */
+  ksz_write_reg(KSZ_REG_RXFDPR, KSZ_FDPR_AUTO_INC);
 
-  uint16_t txcr = ksz_read_reg(KSZ_REG_TXCR);
-  txcr |= KSZ_TXCR_TXE;
-  ksz_write_reg(KSZ_REG_TXCR, txcr);
+  /* One frame per interrupt */
+  ksz_write_reg(KSZ_REG_RXFCTR, 1);
+
+  /* RXCR1: checksums + filter + flow + accept bcast/mcast/unicast — RX not yet enabled */
+  ksz_write_reg(KSZ_REG_RXCR1,
+      KSZ_RXCR1_UDP_CHKSUM | KSZ_RXCR1_TCP_CHKSUM | KSZ_RXCR1_IP_CHKSUM |
+      KSZ_RXCR1_MAC_FILTER | KSZ_RXCR1_FLOW_EN     |
+      KSZ_RXCR1_FLT_BCAST  | KSZ_RXCR1_FLT_MCAST_ALL | KSZ_RXCR1_FLT_UNICAST);
+
+  /* RXCR2: ICMP checksum + UDP Lite + burst=frame */
+  ksz_write_reg(KSZ_REG_RXCR2,
+      KSZ_RXCR2_IPV6_UDP_NOCHKSUM | KSZ_RXCR2_UDP_LITE_CHKSUM |
+      KSZ_RXCR2_ICMP_CHKSUM       | KSZ_RXCR2_BURST_FRAME);
+
+  /* RXQCR: interrupt on frame count only.
+   * SDAUTO (bit 4, auto-dequeue when START clears) is intentionally NOT set.
+   * START is a shared bit used by both RX DMA reads and TX DMA writes.  With
+   * SDAUTO enabled, every TX completion (which also clears START) silently
+   * discards the current RX head frame — corrupting the receive queue.
+   * ksz_rx_frame uses explicit RELEASE instead (the documented alternative).
+   * RXQCR_TWOBYTE is also omitted: it adds 2 alignment bytes that RXFHBCR
+   * counts in the length, causing a 2-byte offset that garbles every frame. */
+  ksz_write_reg(KSZ_REG_RXQCR, KSZ_RXQCR_FRAME_INT);
+
+  /* Flow control watermarks */
+  ksz_write_reg(KSZ_REG_FCLWR, KSZ_WATERMARK_6KB);
+  ksz_write_reg(KSZ_REG_FCHWR, KSZ_WATERMARK_4KB);
 }
 
-bool ksz_init(ksz_link_state_cb_t linkcb)
+
+static bool s_hw_preinit_done = false;
+
+bool ksz_hw_preinit(const uint8_t mac[6])
 {
-  // Create DMA semaphore once
+  /* Hardware-only init — no FreeRTOS primitives.
+   * Call BEFORE tcpip_init() so the 3-second auto-neg wait runs with no
+   * tcpip thread alive.  The tcpip thread fires LwIP timers that can trigger
+   * configASSERT -> taskDISABLE_INTERRUPTS -> TIM2 stops -> HAL_Delay hangs.
+   * EXTI0 is left disabled; ksz_init() enables it after the RX task is up. */
+  HAL_NVIC_DisableIRQ(EXTI0_IRQn);
+
+  ksz_hw_reset();
+  HAL_Delay(50);
+
+  uint16_t cider = ksz_read_reg(KSZ_REG_CIDER);
+  printf("[KSZ] CIDER=0x%04X (expect 0x887x)\r\n", cider);
+  if ((cider & KSZ_CIDER_EXPECT_MASK) != KSZ_CIDER_EXPECT) {
+    printf("[KSZ] CIDER mismatch -- SPI wiring problem\r\n");
+    return false;
+  }
+
+  ksz_write_reg(KSZ_REG_MARH, ((uint16_t)mac[0] << 8) | mac[1]);
+  ksz_write_reg(KSZ_REG_MARM, ((uint16_t)mac[2] << 8) | mac[3]);
+  ksz_write_reg(KSZ_REG_MARL, ((uint16_t)mac[4] << 8) | mac[5]);
+
+  configure_queues();
+
+  uint16_t p1cr_default = ksz_read_reg(KSZ_REG_P1CR);
+  printf("[KSZ] P1CR default=0x%04X\r\n", p1cr_default);
+  ksz_write_reg(KSZ_REG_P1CR, p1cr_default | KSZ_P1CR_AUTO_NEG_RESTART);
+
+  /* Keep IER = 0 here. Enabling interrupts before the auto-neg wait is done
+   * allows KSZ8851 to assert INT (open-drain, active LOW) as soon as the link
+   * comes up — which on some boards can pull nRST low and reset the MCU.
+   * ISR is cleared so any stale flags don't fire the instant we enable IER later. */
+  ksz_write_reg(KSZ_REG_IER, 0);
+  ksz_write_reg(KSZ_REG_ISR, KSZ_INT_ALL_CLEAR);
+
+  ksz_write_reg(KSZ_REG_TXCR,  ksz_read_reg(KSZ_REG_TXCR)  | KSZ_TXCR_TXE);
+  ksz_write_reg(KSZ_REG_RXCR1, ksz_read_reg(KSZ_REG_RXCR1) | KSZ_RXCR1_RXE);
+
+  /* Wait 3 s for auto-neg.
+   * Use vTaskDelay (FreeRTOS SysTick) instead of HAL_Delay (TIM2) — the
+   * scheduler is running so SysTick is authoritative.  TIM2 can mis-fire if
+   * its NVIC priority is masked by FreeRTOS BASEPRI during the first few ticks. */
+  extern IWDG_HandleTypeDef hiwdg;
+  printf("[KSZ] Waiting 3s for auto-neg...\r\n");
+  for (uint32_t i = 0; i < 30u; i++) {
+    HAL_IWDG_Refresh(&hiwdg);
+    vTaskDelay(pdMS_TO_TICKS(100));
+    HAL_IWDG_Refresh(&hiwdg);
+  }
+
+  printf("[KSZ] P1CR=0x%04X P1SR=0x%04X P1MBSR=0x%04X\r\n",
+         ksz_read_reg(KSZ_REG_P1CR),
+         ksz_read_reg(KSZ_REG_P1SR),
+         ksz_read_reg(KSZ_REG_P1MBSR));
+
+  s_hw_preinit_done = true;
+  return true;
+}
+
+bool ksz_init(ksz_link_state_cb_t linkcb, const uint8_t mac[6])
+{
+  /* RTOS setup only.  Hardware must already be done by ksz_hw_preinit().
+   * Falls back to calling ksz_hw_preinit() inline if it was skipped. */
+  HAL_NVIC_DisableIRQ(EXTI0_IRQn);
+
   if (!s_spi_dma_sem) {
     const osSemaphoreAttr_t a = { .name = "spi_sem" };
     s_spi_dma_sem = osSemaphoreNew(1, 0, &a);
   }
 
-  s_linkcb = linkcb;
-
-  ksz_hw_reset();
-
-  // Verify CIDER (0xC0) upper nibble 0x887
-  uint16_t cider = ksz_read_reg(KSZ_REG_CIDER);
-  if ((cider & KSZ_CIDER_EXPECT_MASK) != KSZ_CIDER_EXPECT) {
-    // visible error blink
-    for (int i=0;i<6;i++){ HAL_GPIO_TogglePin(LED_GPIO_Port, LED_Pin); HAL_Delay(80); }
-    return false;
+  if (!s_spi_mutex) {
+    const osMutexAttr_t ma = { .name = "spi_mtx" };
+    s_spi_mutex = osMutexNew(&ma);
   }
 
-  // Global soft reset
-  ksz_write_reg(KSZ_REG_GRR, 0x0001);
-  HAL_Delay(2);
+  s_linkcb = linkcb;
 
-  // Program MAC if no EEPROM (sample addr 02:00:00:00:00:01)
-  ksz_write_reg(KSZ_REG_MARL, 0x0001);
-  ksz_write_reg(KSZ_REG_MARM, 0x0000);
-  ksz_write_reg(KSZ_REG_MARH, 0x0002);
+  if (!s_hw_preinit_done) {
+    if (!ksz_hw_preinit(mac)) {
+      HAL_NVIC_EnableIRQ(EXTI0_IRQn);
+      return false;
+    }
+  }
 
-  // Enable queue engines and RX/TX
-  enable_rx_tx_queues();
+  /* Now it is safe to arm KSZ8851 interrupts: preinit is done, the EXTI0
+   * handler is in place, and we are about to enable EXTI0_IRQn.  Clear any
+   * events that accumulated during the auto-neg wait before unmasking. */
+  ksz_write_reg(KSZ_REG_ISR, KSZ_INT_ALL_CLEAR);
+  ksz_write_reg(KSZ_REG_IER,
+      KSZ_INT_LINK_CHANGE | KSZ_INT_RX_DONE | KSZ_INT_TX_DONE |
+      KSZ_INT_RX_STOPPED  | KSZ_INT_TX_STOPPED | KSZ_INT_SPI_ERR);
 
-  // Unmask useful interrupts: LINK_CHANGE, RX_DONE, TX_DONE
-  ksz_write_reg(KSZ_REG_IER, (KSZ_INT_LINK_CHANGE | KSZ_INT_RX_DONE | KSZ_INT_TX_DONE));
-
+  HAL_NVIC_EnableIRQ(EXTI0_IRQn);
   return true;
 }
 
 bool ksz_link_is_up(void)
 {
-  uint16_t bs = ksz_read_reg(KSZ_REG_P1MBSR);
-  // Basic status register: link up reflected here; exact bit depends on silicon.
-  return (bs & 0x0004) != 0; // conservative: treat non-zero as up if your board toggles a specific bit.
+  /* Use P1SR (KSZ-specific status) — same register the original F030 driver uses.
+   * PORT_STATUS_LINK_GOOD = 0x0020 (bit 5). */
+  uint16_t p1sr = ksz_read_reg(KSZ_REG_P1SR);
+  return (p1sr & KSZ_P1SR_LINK_GOOD) != 0;
 }
 
 // ----- Frame TX path -----
-// Writes frame into TX FIFO, then triggers manual enqueue
+// KSZ8851 TX procedure (per datasheet §3.9 "Transmit Procedure"):
+//   1. Write TXFDPR with auto-increment to reset the TX FIFO pointer.
+//   2. Set RXQCR bit 3 (KSZ_RXQCR_START) to enable QMU DMA transfer.
+//      This shared bit gates FIFO access for BOTH TX and RX; without it
+//      the chip ignores the 0xC0 FIFO-write command and the TX FIFO stays
+//      at its power-on value (0x55), producing all-0x55 frames on the wire.
+//   3. In ONE CS window: send 0xC0 opcode + 4-byte TX header + frame + DWORD pad.
+//   4. Clear RXQCR bit 3 to end DMA mode.
+//   5. Set TXQCR bit 0 (TXQE) to kick the transmitter; wait for it to self-clear.
+//
+// Blocking HAL_SPI_Transmit is used (not DMA) because HAL_SPI_Transmit_DMA
+// (TX-only) leaves the RX FIFO drained only by the DMA, which does not read
+// the RX shift register, causing OVR after a few bytes and aborting the DMA.
 bool ksz_tx_frame(const uint8_t* frame, uint16_t len)
 {
   if (len < 14 || len > 1536) return false;
 
-  // (1) Point TX data pointer to start (auto inc)
-  ksz_write_reg(KSZ_REG_TXFDPR, 0x0000);
+  osMutexAcquire(s_spi_mutex, osWaitForever);
 
-  // (2) QMU requires 4 bytes of control/len header before payload (see app note)
-  // Many drivers push two extra bytes for alignment. Simplest: 2-byte length twice (low, high)
-  uint8_t hdr[4];
-  hdr[0] = (uint8_t)len;
-  hdr[1] = (uint8_t)(len >> 8);
-  hdr[2] = hdr[0];
-  hdr[3] = hdr[1];
+  ksz_write_reg(KSZ_REG_TXFDPR, KSZ_FDPR_AUTO_INC);
 
-  if (!ksz_fifo_write_dma(hdr, sizeof(hdr))) return false;
-  if (!ksz_fifo_write_dma(frame, len))       return false;
+  /* Step 2: enable QMU DMA transfer before the FIFO write */
+  uint16_t rxqcr = ksz_read_reg(KSZ_REG_RXQCR);
+  ksz_write_reg(KSZ_REG_RXQCR, rxqcr | KSZ_RXQCR_START);
 
-  // (3) Manual enqueue: set TXQCR.TXQE = 1 (then it auto-clears)
-  uint16_t txq = ksz_read_reg(KSZ_REG_TXQCR);
-  txq |= KSZ_TXQCR_TXQE;
-  ksz_write_reg(KSZ_REG_TXQCR, txq);
+  /* [opcode(1)] [ctrl_low(1)] [ctrl_high(1)] [byte_cnt_lo(1)] [byte_cnt_hi(1)] */
+  uint8_t cmd_hdr[5] = {
+    KSZ_OP_FIFO_WRITE,
+    0x00,               /* TX ctrl low:  no TXIC, frame ID = 0 */
+    0x00,               /* TX ctrl high: reserved              */
+    (uint8_t)len,       /* byte count low                      */
+    (uint8_t)(len >> 8) /* byte count high                     */
+  };
+  static const uint8_t s_pad[3] = {0, 0, 0};
+  uint8_t pad_len = (uint8_t)((4u - ((uint32_t)len & 3u)) & 3u);
 
-  return true;
+  bool ok = false;
+  CS_LOW();
+  if (HAL_SPI_Transmit(&KSZ_SPI, cmd_hdr, sizeof(cmd_hdr), HAL_MAX_DELAY) != HAL_OK) goto done;
+  if (HAL_SPI_Transmit(&KSZ_SPI, (uint8_t*)frame, len, HAL_MAX_DELAY) != HAL_OK) goto done;
+  if (pad_len && HAL_SPI_Transmit(&KSZ_SPI, (uint8_t*)s_pad, pad_len, HAL_MAX_DELAY) != HAL_OK) goto done;
+  ok = true;
+done:
+  CS_HIGH();
+
+  /* Step 4: disable QMU DMA transfer */
+  ksz_write_reg(KSZ_REG_RXQCR, rxqcr);   /* restore original RXQCR (clears START bit) */
+
+  if (ok) {
+    /* Step 5: kick the transmitter and wait for it to complete */
+    ksz_write_reg(KSZ_REG_TXQCR, ksz_read_reg(KSZ_REG_TXQCR) | KSZ_TXQCR_TXQE);
+    while (ksz_read_reg(KSZ_REG_TXQCR) & KSZ_TXQCR_TXQE) {}
+  }
+
+  osMutexRelease(s_spi_mutex);
+  return ok;
 }
 
 // ----- Frame RX path -----
-// Returns frame length and copies into dst (<= maxlen); 0 if no frame
+// Returns Ethernet frame length (>= 14) copied into dst, or 0 if none.
+//
+// FIFO layout after 0x80 command:
+//   [4 dummy] [2 status] [2 byte-count] [frame data, DWORD-aligned]
+//
+// KSZ8851 receive procedure (matches original reference driver):
+//   Phase A — done once when the software frame counter runs out:
+//     1. Clear ISR[RX] → chip updates RXFCTR with the new interrupt count
+//     2. Read RXFCTR → chip updates RXFHSR/RXFHBCR to the head frame
+//     3. Store high-byte of RXFCTR as software pending count N
+//   Phase B — done for each of the N frames:
+//     4. Read RXFHSR (valid because of step 2 / previous RELEASE)
+//     5. Check RXFV (bit 15); if bad, set RELEASE and retry Phase B
+//     6. Set RXQCR_START, DMA-read FIFO, clear RXQCR_START
+//     7. Set RXQCR_RELEASE — explicitly dequeues frame and advances
+//        RXFHSR/RXFHBCR to the next one.  SDAUTO is NOT used (see
+//        configure_queues); RELEASE is the sole dequeue mechanism.
+//     8. Decrement N; return frame.
+//
+// The static counter avoids re-reading RXFCTR inside the inner loop,
+// which would give a stale snapshot and cause the same frame to be
+// delivered repeatedly until the queue empties by some other means.
+#define KSZ_FIFO_RX_HDR 8u  /* 4 dummy + 2 status + 2 byte-count */
+
+static uint8_t s_rx_pending = 0;  /* frames left from last RXFCTR snapshot */
+
 int ksz_rx_frame(uint8_t* dst, uint16_t maxlen)
 {
-  // Check if any frame is pending
-  uint16_t fhsr = ksz_read_reg(KSZ_REG_RXFHSR);
-  uint16_t fbcr = ksz_read_reg(KSZ_REG_RXFHBCR);
-  uint16_t len  = fbcr;
+  osMutexAcquire(s_spi_mutex, osWaitForever);
 
-  if ((fhsr == 0) || (len < 14)) return 0;
-  if (len > maxlen) { // drop frame (read and toss)
-    uint8_t dump[64];
-    ksz_write_reg(KSZ_REG_RXFDPR, 0x0000);
-    while (len) {
-      uint16_t chunk = (len > sizeof(dump)) ? sizeof(dump) : len;
-      (void)ksz_fifo_read_dma(dump, chunk);
-      len -= chunk;
+retry:
+  /* Phase A: refresh the hardware snapshot when our software counter is exhausted */
+  if (s_rx_pending == 0) {
+    uint16_t isr = ksz_read_reg(KSZ_REG_ISR);
+    if (isr & KSZ_INT_RX_DONE) {
+      ksz_write_reg(KSZ_REG_ISR, KSZ_INT_RX_DONE);   /* clears bit → chip updates RXFCTR */
     }
+    uint16_t rxfctr = ksz_read_reg(KSZ_REG_RXFCTR);  /* reading → chip updates RXFHSR/RXFHBCR */
+    s_rx_pending = (uint8_t)(rxfctr >> 8);
+    if (s_rx_pending == 0) {
+      osMutexRelease(s_spi_mutex);
+      return 0;
+    }
+  }
+
+  /* Phase B: consume the head frame */
+  uint16_t fhsr = ksz_read_reg(KSZ_REG_RXFHSR);
+  uint16_t len  = ksz_read_reg(KSZ_REG_RXFHBCR) & KSZ_RXFHBCR_LEN_MASK;
+  s_rx_pending--;
+
+  uint16_t len_dw = (uint16_t)(((uint32_t)len + 3u) & ~3u);
+  uint16_t total  = len_dw + KSZ_FIFO_RX_HDR;
+
+  if (!(fhsr & 0x8000u) || (len < 14u) || (total > maxlen)) {
+    /* Bad / oversized frame — release it (advances queue to next frame) */
+    ksz_write_reg(KSZ_REG_RXQCR, ksz_read_reg(KSZ_REG_RXQCR) | KSZ_RXQCR_RELEASE);
+    while (ksz_read_reg(KSZ_REG_RXQCR) & KSZ_RXQCR_RELEASE) {}
+    goto retry;   /* try the next frame in this batch */
+  }
+
+  /* Step 6: DMA-read the FIFO */
+  ksz_write_reg(KSZ_REG_RXFDPR, KSZ_FDPR_AUTO_INC);
+  ksz_write_reg(KSZ_REG_RXQCR, ksz_read_reg(KSZ_REG_RXQCR) | KSZ_RXQCR_START);
+
+  if (!ksz_fifo_read_dma(dst, total)) {
+    ksz_write_reg(KSZ_REG_RXQCR, ksz_read_reg(KSZ_REG_RXQCR) & ~KSZ_RXQCR_START);
+    ksz_write_reg(KSZ_REG_RXQCR, ksz_read_reg(KSZ_REG_RXQCR) | KSZ_RXQCR_RELEASE);
+    while (ksz_read_reg(KSZ_REG_RXQCR) & KSZ_RXQCR_RELEASE) {}
+    osMutexRelease(s_spi_mutex);
     return 0;
   }
 
-  // Move RX FD pointer to start of this frame
-  ksz_write_reg(KSZ_REG_RXFDPR, 0x0000);
+  /* Step 7: end DMA, then release (explicit dequeue) */
+  ksz_write_reg(KSZ_REG_RXQCR, ksz_read_reg(KSZ_REG_RXQCR) & ~KSZ_RXQCR_START);
+  ksz_write_reg(KSZ_REG_RXQCR, ksz_read_reg(KSZ_REG_RXQCR) | KSZ_RXQCR_RELEASE);
+  while (ksz_read_reg(KSZ_REG_RXQCR) & KSZ_RXQCR_RELEASE) {}
 
-  // Read payload
-  if (!ksz_fifo_read_dma(dst, len)) return 0;
+  osMutexRelease(s_spi_mutex);
 
-  // Auto-dequeue is set (SDAUTO), so HW pops frame after read.
-  return (int)fbcr;
+  memmove(dst, dst + KSZ_FIFO_RX_HDR, len);
+  return (int)len;
 }
 
 // ---- EXTI ISR entry point ----
+// Called from HAL_GPIO_EXTI_Callback (ISR context).
+// MUST NOT touch SPI here — blocking SPI from ISR races with DMA in rx_task.
+// Just set the flag; ksz_process_isr() does the real work from task context.
 void ksz_exti_isr(void)
 {
   s_rx_irq_flag = true;
+}
 
-  // Read & clear ISR
+// ---- Deferred ISR processing (call from task context, never from ISR) ----
+void ksz_process_isr(void)
+{
+  if (!s_rx_irq_flag) return;
+  s_rx_irq_flag = false;
+
+  osMutexAcquire(s_spi_mutex, osWaitForever);
   uint16_t isr = ksz_read_reg(KSZ_REG_ISR);
   ksz_write_reg(KSZ_REG_ISR, isr);
+  bool link_change = (isr & KSZ_INT_LINK_CHANGE) != 0;
+  bool link_up = link_change ? ksz_link_is_up() : false;
+  osMutexRelease(s_spi_mutex);
 
-  // Link change?
-  if ((isr & KSZ_INT_LINK_CHANGE) && s_linkcb) {
-    s_linkcb(ksz_link_is_up());
+  if (link_change && s_linkcb) {
+    s_linkcb(link_up);
   }
 }

@@ -7,6 +7,9 @@
 extern "C" {
 #endif
 
+/* Derive and return the UID-based MAC before tcpip_init() is called */
+void ethernetif_get_mac(uint8_t mac[6]);
+
 // Called by netif_add()
 err_t ethernetif_ksz8851_init(struct netif *netif);
 
