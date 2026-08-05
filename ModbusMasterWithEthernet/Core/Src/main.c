@@ -338,15 +338,13 @@ static void MX_SPI2_Init(void)
   hspi2.Init.CLKPolarity = SPI_POLARITY_LOW;   /* Mode 0 — SCK idles LOW */
   hspi2.Init.CLKPhase = SPI_PHASE_1EDGE;
   hspi2.Init.NSS = SPI_NSS_SOFT;
-  /* PCLK1=36MHz (72MHz SYSCLK / APB1 div2). REVERTED from /8 (4.5 MHz):
-   * that speed produced RXFHSR reads of 0x5555 (classic SPI signal-integrity
-   * garbage -- an undriven/misaligned MISO line, not a real register value)
-   * repeating forever, immune to software recovery, ending in a hard IWDG
-   * reset (2026-08-05). That's a genuine signal-integrity limit on this
-   * board's wiring, not a logic bug. Back to /256 (~140 kHz) -- the
-   * originally-tested-safe speed -- until this board's SPI2 traces/wiring
-   * are verified (scope check) to tolerate something faster. */
-  hspi2.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_256; /* ~140 kHz */
+  /* PCLK1=36MHz (72MHz SYSCLK / APB1 div2). The 0x5555 RXFHSR corruption seen
+   * during debugging occurred identically at /256 (~140 kHz) and /8 (4.5 MHz),
+   * ruling out SPI clock speed as its cause -- it was self-inflicted by a
+   * diagnostic FIFO dump routine (since removed), not a signal-integrity
+   * limit. /256 was far too slow for TFTP-sized (600-900B) frames, so back
+   * to /8. */
+  hspi2.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_8; /* PCLK1=36MHz / 8 = 4.5 MHz */
   hspi2.Init.FirstBit = SPI_FIRSTBIT_MSB;
   hspi2.Init.TIMode = SPI_TIMODE_DISABLE;
   hspi2.Init.CRCCalculation = SPI_CRCCALCULATION_DISABLE;

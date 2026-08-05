@@ -64,7 +64,7 @@ static void rx_task(void *arg)
       int len = ksz_rx_frame(buf, sizeof(buf));
       if (len <= 0) break;
 
-      printf("[ETH] RX %d B\r\n", len);
+      printf("[ETH] t=%lums RX %d B\r\n", (unsigned long)osKernelGetTickCount(), len);
 
       struct pbuf *p = pbuf_alloc(PBUF_RAW, (u16_t)len, PBUF_POOL);
       if (p == NULL) continue;
@@ -92,7 +92,7 @@ static err_t low_level_output(struct netif *netif, struct pbuf *p)
   if (q != p) pbuf_free(q);
 
   if (tx_count < 5u || tx_count % 10u == 0u)
-    printf("[ETH] TX#%lu %u B %s\r\n", (unsigned long)tx_count, (unsigned)p->tot_len, ok ? "ok" : "FAIL");
+    printf("[ETH] t=%lums TX#%lu %u B %s\r\n", (unsigned long)osKernelGetTickCount(), (unsigned long)tx_count, (unsigned)p->tot_len, ok ? "ok" : "FAIL");
   tx_count++;
 
   return ok ? ERR_OK : ERR_IF;

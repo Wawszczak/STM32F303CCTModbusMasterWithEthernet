@@ -101,6 +101,34 @@ void HAL_SPI_RxCpltCallback(SPI_HandleTypeDef *hspi)
     osSemaphoreRelease(s_spi_dma_sem);
   }
 }
+// A real SPI/DMA error (overrun, framing, mode fault) otherwise leaves
+// s_spi_dma_sem un-posted forever, since only the complete callbacks above
+// release it -- this is the escape hatch for that case.
+void HAL_SPI_ErrorCallback(SPI_HandleTypeDef *hspi)
+{
+  if (hspi == &KSZ_SPI) {
+    osSemaphoreRelease(s_spi_dma_sem);
+  }
+}
+
+#define KSZ_SPI_DMA_TIMEOUT_MS   50u  /* generous for a <=1600B transfer at >=4.5MHz */
+#define KSZ_BIT_POLL_TIMEOUT_MS  20u  /* TXQE/RELEASE self-clear almost immediately */
+
+// Bounded replacement for "while (reg & bit) {}" -- returns false and logs
+// once if the bit never clears, instead of spinning forever while holding
+// s_spi_mutex (which would also starve the other side of the bus).
+static bool ksz_wait_bit_clear(uint16_t reg, uint16_t bit, const char *what)
+{
+  uint32_t start = osKernelGetTickCount();
+  while (ksz_read_reg(reg) & bit) {
+    if ((osKernelGetTickCount() - start) > KSZ_BIT_POLL_TIMEOUT_MS) {
+      printf("[KSZ] %s: bit 0x%04X in reg 0x%04X did not clear within %ums\r\n",
+             what, (unsigned)bit, (unsigned)reg, KSZ_BIT_POLL_TIMEOUT_MS);
+      return false;
+    }
+  }
+  return true;
+}
 
 // Read RX FIFO payload using DMA (single CS window)
 // KSZ8851 FIFO commands use a single command byte (0x80/0xC0), not the 2-byte register frame.
@@ -112,7 +140,12 @@ bool ksz_fifo_read_dma(uint8_t* dst, uint16_t length)
   CS_LOW();
   if (HAL_SPI_Transmit(&KSZ_SPI, &cmd, 1, HAL_MAX_DELAY) != HAL_OK) { CS_HIGH(); return false; }
   if (HAL_SPI_TransmitReceive_DMA(&KSZ_SPI, &dummy, dst, length) != HAL_OK) { CS_HIGH(); return false; }
-  osSemaphoreAcquire(s_spi_dma_sem, osWaitForever);
+  if (osSemaphoreAcquire(s_spi_dma_sem, KSZ_SPI_DMA_TIMEOUT_MS) != osOK) {
+    printf("[KSZ] fifo_read_dma: DMA timeout after %ums (len=%u)\r\n", KSZ_SPI_DMA_TIMEOUT_MS, length);
+    HAL_SPI_DMAStop(&KSZ_SPI);
+    CS_HIGH();
+    return false;
+  }
   CS_HIGH();
   return true;
 }
@@ -125,7 +158,12 @@ bool ksz_fifo_write_dma(const uint8_t* src, uint16_t length)
   CS_LOW();
   if (HAL_SPI_Transmit(&KSZ_SPI, &cmd, 1, HAL_MAX_DELAY) != HAL_OK) { CS_HIGH(); return false; }
   if (HAL_SPI_Transmit_DMA(&KSZ_SPI, (uint8_t*)src, length) != HAL_OK) { CS_HIGH(); return false; }
-  osSemaphoreAcquire(s_spi_dma_sem, osWaitForever);
+  if (osSemaphoreAcquire(s_spi_dma_sem, KSZ_SPI_DMA_TIMEOUT_MS) != osOK) {
+    printf("[KSZ] fifo_write_dma: DMA timeout after %ums (len=%u)\r\n", KSZ_SPI_DMA_TIMEOUT_MS, length);
+    HAL_SPI_DMAStop(&KSZ_SPI);
+    CS_HIGH();
+    return false;
+  }
   CS_HIGH();
   return true;
 }
@@ -333,7 +371,7 @@ done:
   if (ok) {
     /* Step 5: kick the transmitter and wait for it to complete */
     ksz_write_reg(KSZ_REG_TXQCR, ksz_read_reg(KSZ_REG_TXQCR) | KSZ_TXQCR_TXQE);
-    while (ksz_read_reg(KSZ_REG_TXQCR) & KSZ_TXQCR_TXQE) {}
+    ksz_wait_bit_clear(KSZ_REG_TXQCR, KSZ_TXQCR_TXQE, "tx_frame TXQE");
   }
 
   osMutexRelease(s_spi_mutex);
@@ -397,7 +435,7 @@ retry:
   if (!(fhsr & 0x8000u) || (len < 14u) || (total > maxlen)) {
     /* Bad / oversized frame — release it (advances queue to next frame) */
     ksz_write_reg(KSZ_REG_RXQCR, ksz_read_reg(KSZ_REG_RXQCR) | KSZ_RXQCR_RELEASE);
-    while (ksz_read_reg(KSZ_REG_RXQCR) & KSZ_RXQCR_RELEASE) {}
+    ksz_wait_bit_clear(KSZ_REG_RXQCR, KSZ_RXQCR_RELEASE, "rx_frame RELEASE(bad)");
     goto retry;   /* try the next frame in this batch */
   }
 
@@ -408,7 +446,7 @@ retry:
   if (!ksz_fifo_read_dma(dst, total)) {
     ksz_write_reg(KSZ_REG_RXQCR, ksz_read_reg(KSZ_REG_RXQCR) & ~KSZ_RXQCR_START);
     ksz_write_reg(KSZ_REG_RXQCR, ksz_read_reg(KSZ_REG_RXQCR) | KSZ_RXQCR_RELEASE);
-    while (ksz_read_reg(KSZ_REG_RXQCR) & KSZ_RXQCR_RELEASE) {}
+    ksz_wait_bit_clear(KSZ_REG_RXQCR, KSZ_RXQCR_RELEASE, "rx_frame RELEASE(dma-fail)");
     osMutexRelease(s_spi_mutex);
     return 0;
   }
@@ -416,7 +454,7 @@ retry:
   /* Step 7: end DMA, then release (explicit dequeue) */
   ksz_write_reg(KSZ_REG_RXQCR, ksz_read_reg(KSZ_REG_RXQCR) & ~KSZ_RXQCR_START);
   ksz_write_reg(KSZ_REG_RXQCR, ksz_read_reg(KSZ_REG_RXQCR) | KSZ_RXQCR_RELEASE);
-  while (ksz_read_reg(KSZ_REG_RXQCR) & KSZ_RXQCR_RELEASE) {}
+  ksz_wait_bit_clear(KSZ_REG_RXQCR, KSZ_RXQCR_RELEASE, "rx_frame RELEASE(ok)");
 
   osMutexRelease(s_spi_mutex);
 
