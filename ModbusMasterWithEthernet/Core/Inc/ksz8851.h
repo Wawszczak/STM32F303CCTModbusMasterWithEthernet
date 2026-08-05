@@ -33,6 +33,7 @@ extern SPI_HandleTypeDef hspi2;
 #define KSZ_OP_FIFO_WRITE              0xC0
 
 // ---- Registers (addresses from datasheet / public drivers) ----
+#define KSZ_REG_ADDR_MASK         		0x3F0		/* Register address mask */
 #define KSZ_REG_TXCR                   0x0070  // Transmit Control
 #define KSZ_REG_TXSR                   0x0072  // Transmit Status
 #define KSZ_REG_RXCR1                  0x0074  // Receive Control 1

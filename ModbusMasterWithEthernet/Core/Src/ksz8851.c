@@ -40,7 +40,7 @@ static void build_cmd(uint8_t *h, uint16_t reg, uint8_t opcode)
    *   [1:0]   = don't care
    * Matches original F030 driver formula exactly. */
   uint16_t cmd = (uint16_t)opcode << 8;
-  cmd |= (uint16_t)((reg << 2) & 0x3F0u);
+  cmd |= (uint16_t)((reg << 2) & KSZ_REG_ADDR_MASK);
   cmd |= (reg & 2u) ? (uint16_t)(0xC << 10) : (uint16_t)(0x3 << 10);
   h[0] = (uint8_t)(cmd >> 8);
   h[1] = (uint8_t)(cmd & 0xFF);
@@ -456,10 +456,15 @@ retry:
     return 0;
   }
 
-  /* Step 7: end DMA, then release (explicit dequeue) */
+  /* Step 7: end DMA. Per Micrel's KSZ8851SNL Step-by-Step Programmer's Guide
+   * (section 5.1/5.2), reading out exactly the declared byte count while
+   * RXQCR_START is set is itself what dequeues a good frame -- RELEASE is
+   * reserved exclusively for discarding a bad/oversized frame *without*
+   * reading its payload (see the bad-frame branch above). Issuing RELEASE
+   * here too, as this code previously did, dequeues whatever frame the
+   * queue has already auto-advanced to -- i.e. the *next*, unread frame --
+   * silently dropping it. */
   ksz_write_reg(KSZ_REG_RXQCR, ksz_read_reg(KSZ_REG_RXQCR) & ~KSZ_RXQCR_START);
-  ksz_write_reg(KSZ_REG_RXQCR, ksz_read_reg(KSZ_REG_RXQCR) | KSZ_RXQCR_RELEASE);
-  ksz_wait_bit_clear(KSZ_REG_RXQCR, KSZ_RXQCR_RELEASE, "rx_frame RELEASE(ok)");
 
   osMutexRelease(s_spi_mutex);
 
