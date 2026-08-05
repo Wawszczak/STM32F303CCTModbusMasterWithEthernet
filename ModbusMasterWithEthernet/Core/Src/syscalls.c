@@ -41,7 +41,11 @@ extern int __io_getchar(void) __attribute__((weak));
  * debug_uart_reinit() called from main() before the scheduler starts. */
 extern UART_HandleTypeDef huart2;
 int __io_putchar(int ch) {
-    HAL_UART_Transmit(&huart2, (uint8_t *)&ch, 1, HAL_MAX_DELAY);
+    /* Bounded, not HAL_MAX_DELAY: if huart2's HAL state is ever wedged (e.g. a
+     * race with Modbus RTU traffic on the same peripheral), an unbounded wait
+     * here would hang whatever task is printing -- forever, with no way to
+     * even log that it happened. Drop the byte instead of blocking forever. */
+    HAL_UART_Transmit(&huart2, (uint8_t *)&ch, 1, 20);
     return ch;
 }
 

@@ -163,7 +163,12 @@ u8_t  dhcp_rx_options_given[DHCP_OPTION_IDX_MAX];
 static u8_t dhcp_discover_request_options[] = {
   DHCP_OPTION_SUBNET_MASK,
   DHCP_OPTION_ROUTER,
-  DHCP_OPTION_BROADCAST
+  DHCP_OPTION_BROADCAST,
+  /* dnsmasq (used by Unifi gateways, among others) only includes optional
+   * options like 66/67 in its reply if the client asked for them here in
+   * the Parameter Request List, even when they're configured in its GUI. */
+  DHCP_OPTION_TFTP_SERVERNAME,
+  DHCP_OPTION_BOOTFILE
 #if LWIP_DHCP_PROVIDE_DNS_SERVERS
   , DHCP_OPTION_DNS_SERVER
 #endif /* LWIP_DHCP_PROVIDE_DNS_SERVERS */

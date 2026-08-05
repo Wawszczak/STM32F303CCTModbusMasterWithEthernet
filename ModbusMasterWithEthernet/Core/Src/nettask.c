@@ -73,6 +73,14 @@ static mqtt_client_t     *gMqtt;
 static ip_addr_t          gBrokerIp;
 static DeviceConfig       gConfig;
 static char               gMqttClientId[32];
+/* Guards against firing mqtt_client_connect() again while a previous attempt
+ * is still outstanding. Only touched from tcpip-thread context (do_mqtt_connect
+ * and mqtt_conn_cb both run there), so no extra locking is needed.
+ * Without this, the 5 s reconnect loop kept calling mqtt_client_connect() on a
+ * client still in TCP_CONNECTING state -> ERR_ISCONN every cycle, forever,
+ * which was observed to eventually exhaust the MEMP_SYS_TIMEOUT pool and
+ * trigger a hard lwIP assertion (2026-08-05). */
+static bool               gMqttConnecting;
 
 /* Persistent MQTT connect info — filled after config load */
 static struct mqtt_connect_client_info_t gMqttCi;
@@ -129,6 +137,9 @@ static void mqtt_pub_cb(void *arg, err_t result) {
 
 static void mqtt_conn_cb(mqtt_client_t *client, void *arg, mqtt_connection_status_t status) {
     (void)arg;
+    /* Any terminal status (accepted or not) means the in-flight attempt this
+     * callback belongs to has concluded -- safe to allow another connect(). */
+    gMqttConnecting = false;
     if (status == MQTT_CONNECT_ACCEPTED) {
         printf("[MQTT] Connected to %s:%u\r\n",
                gConfig.mqtt_broker, gConfig.mqtt_port);
@@ -159,12 +170,25 @@ static void do_mqtt_publish(void *ctx) {
 /* -------------------------------------------------------------------------- */
 static void do_mqtt_connect(void *ctx) {
     (void)ctx;
+    if (gMqttConnecting) {
+        /* Previous attempt hasn't concluded (mqtt_conn_cb not yet called) --
+         * calling mqtt_client_connect() again here would just get ERR_ISCONN
+         * from lwIP every 5s forever without ever giving the first attempt a
+         * chance to time out on its own. Skip this cycle instead. */
+        return;
+    }
     if (gMqtt == NULL) gMqtt = mqtt_client_new();
     if (gMqtt == NULL) { printf("[MQTT] client_new failed\r\n"); return; }
 
+    gMqttConnecting = true;
     err_t e = mqtt_client_connect(gMqtt, &gBrokerIp, gConfig.mqtt_port,
                                   mqtt_conn_cb, NULL, &gMqttCi);
     printf("[MQTT] connect() -> %d\r\n", e);
+    if (e != ERR_OK) {
+        /* Connect couldn't even be issued (e.g. ERR_MEM) -- no callback will
+         * ever fire for it, so clear the flag now instead of waiting forever. */
+        gMqttConnecting = false;
+    }
 }
 
 /* -------------------------------------------------------------------------- */
@@ -267,19 +291,38 @@ static void NetTask(void *arg) {
              "stm32-%02X%02X%02X%02X%02X%02X",
              mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 
-    /* ---- TFTP server: DHCP option 66 (server name), else compile-time default ---- */
+    /* ---- TFTP server: DHCP option 66, now explicitly requested via the PRL
+     * (see dhcp_discover_request_options[] in dhcp.c) and confirmed to work
+     * on this network, else compile-time default.
+     *
+     * A BOOTP siaddr fallback (LWIP_DHCP_BOOTP_FILE) was tried here but
+     * disabled again — see the comment in lwipopts.h. ---- */
     ip_addr_t tftp_server;
+    char tftp_server_str[16];
     const char *opt66 = dhcp_get_tftp_server();
-    const char *tftp_server_str = (opt66 && ipaddr_aton(opt66, &tftp_server)) ?
-                                   opt66 : NULL;
-    if (!tftp_server_str) {
-        if (!ipaddr_aton(DEFAULT_TFTP_SERVER_IP, &tftp_server)) {
-            printf("[NET] No valid TFTP server from DHCP opt66 or DEFAULT_TFTP_SERVER_IP\r\n");
-            NVIC_SystemReset();
+    const char *src = (opt66 && ipaddr_aton(opt66, &tftp_server)) ? opt66 : NULL;
+    if (src) {
+        printf("[NET] TFTP server from DHCP opt66: %s\r\n", src);
+    } else {
+#if LWIP_DHCP_BOOTP_FILE
+        struct dhcp *dhcp = netif_dhcp_data(&gnetif);
+        if (dhcp && !ip4_addr_isany_val(dhcp->offered_si_addr)) {
+            ip_addr_copy_from_ip4(tftp_server, dhcp->offered_si_addr);
+            src = ip4addr_ntoa(&dhcp->offered_si_addr);
+            printf("[NET] TFTP server from DHCP siaddr: %s\r\n", src);
+        } else
+#endif
+        {
+            if (!ipaddr_aton(DEFAULT_TFTP_SERVER_IP, &tftp_server)) {
+                printf("[NET] No valid TFTP server from opt66 or DEFAULT_TFTP_SERVER_IP\r\n");
+                NVIC_SystemReset();
+            }
+            src = DEFAULT_TFTP_SERVER_IP;
+            printf("[NET] TFTP server (default): %s\r\n", src);
         }
-        tftp_server_str = DEFAULT_TFTP_SERVER_IP;
     }
-    printf("[NET] TFTP server: %s\r\n", tftp_server_str);
+    strncpy(tftp_server_str, src, sizeof(tftp_server_str) - 1u);
+    tftp_server_str[sizeof(tftp_server_str) - 1u] = '\0';
 
     /* ---- Fetch config via TFTP, retry up to TFTP_MAX_RETRIES times ---- */
     static uint8_t cfg_buf[1024];

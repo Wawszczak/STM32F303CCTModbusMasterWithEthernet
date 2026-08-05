@@ -17,7 +17,13 @@
 #define MODBUS_TURNAROUND   2u      /* ms — DE pin release to RX start */
 #define MODBUS_POLL_DELAY   10u     /* ms — between consecutive slave polls */
 
-extern UART_HandleTypeDef huart2;
+/* RS-485 transceiver DE (Driver Enable), PA12 — see main.c MX_GPIO_Init_2.
+ * USART1 is set up with HAL_MultiProcessor_Init (no hardware auto-DE), so DE
+ * must be toggled manually around each transmit. */
+#define MODBUS_DE_GPIO_Port GPIOA
+#define MODBUS_DE_Pin       GPIO_PIN_12
+
+extern UART_HandleTypeDef huart1;
 extern IWDG_HandleTypeDef hiwdg;
 
 QueueHandle_t xModbusChangeQueue;
@@ -62,13 +68,17 @@ static void modbus_task(void *arg) {
         uint8_t rx_len = response_len(sl->function, sl->reg_count);
 
         /* Clear any stale overrun flag before RX */
-        __HAL_UART_CLEAR_OREFLAG(&huart2);
+        __HAL_UART_CLEAR_OREFLAG(&huart1);
 
-        if (HAL_UART_Transmit(&huart2, tx_frame, tx_len, 100) == HAL_OK) {
+        HAL_GPIO_WritePin(MODBUS_DE_GPIO_Port, MODBUS_DE_Pin, GPIO_PIN_SET);   /* drive: assert DE */
+        HAL_StatusTypeDef tx_status = HAL_UART_Transmit(&huart1, tx_frame, tx_len, 100);
+        HAL_GPIO_WritePin(MODBUS_DE_GPIO_Port, MODBUS_DE_Pin, GPIO_PIN_RESET); /* release: back to listen */
+
+        if (tx_status == HAL_OK) {
             vTaskDelay(pdMS_TO_TICKS(MODBUS_TURNAROUND));
 
             uint16_t regs[MODBUS_MAX_REGS] = {0};
-            if (HAL_UART_Receive(&huart2, rx_frame, rx_len, MODBUS_RX_TIMEOUT) == HAL_OK) {
+            if (HAL_UART_Receive(&huart1, rx_frame, rx_len, MODBUS_RX_TIMEOUT) == HAL_OK) {
                 modbus_processReply(rx_frame, rx_len, &pkt, regs);
 
                 if (pkt.successful_requests > 0u) {

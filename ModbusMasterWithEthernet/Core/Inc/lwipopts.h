@@ -20,6 +20,15 @@
 #define PBUF_POOL_SIZE                  6          // 6 × 1520 = 9120 bytes
 #define PBUF_POOL_BUFSIZE               1520
 
+/* Default MEMP_NUM_SYS_TIMEOUT == LWIP_NUM_SYS_TIMEOUT_INTERNAL, i.e. exactly
+ * lwIP's own internal timers (ARP/DHCP/TCP/...) with ZERO headroom for
+ * application-level sys_timeout() users -- the MQTT client schedules its own
+ * cyclic/keepalive timer this way. Hit "pool MEMP_SYS_TIMEOUT is empty" in
+ * testing (2026-08-05) once MQTT was in the picture. +4 matches lwIP's own
+ * documented guidance for apps using sys_timeout beyond the stack itself
+ * (see Middlewares/Third_Party/LwIP/test/unit/lwipopts.h, which uses +8). */
+#define MEMP_NUM_SYS_TIMEOUT            (LWIP_NUM_SYS_TIMEOUT_INTERNAL + 4)
+
 // --- Protocols ---
 #define LWIP_IPV4                       1
 #define LWIP_IPV6                       0
@@ -93,6 +102,14 @@ void dhcp_option_hook(struct netif *, struct dhcp *, uint8_t, struct dhcp_msg *,
                       uint8_t, uint8_t, uint8_t, struct pbuf *, uint16_t);
 #define LWIP_HOOK_DHCP_PARSE_OPTION(netif, dhcp, state, msg, msg_type, option, len, pbuf, offset) \
   dhcp_option_hook(netif, dhcp, state, msg, msg_type, option, len, pbuf, offset)
+
+/* LWIP_DHCP_BOOTP_FILE (siaddr/"file" legacy BOOTP fields) is intentionally
+ * left OFF: enabling it activates a rarely-exercised branch in lwIP's
+ * dhcp_parse_reply() that we saw correlate with DHCP never reaching the
+ * bound state on this network (2026-08-05), even though the ACK on the wire
+ * was well-formed. Since dhcp_discover_request_options[] (dhcp.c) now
+ * explicitly requests options 66/67 via the Parameter Request List and the
+ * server honors that, we don't need the siaddr fallback for this network. */
 
 // --- If using the lwIP contrib MQTT client, you may want: ---
 #define MQTT_OUTPUT_RINGBUF_SIZE      512
