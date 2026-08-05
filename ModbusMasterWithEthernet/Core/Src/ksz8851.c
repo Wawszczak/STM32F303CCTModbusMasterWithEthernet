@@ -135,11 +135,16 @@ static bool ksz_wait_bit_clear(uint16_t reg, uint16_t bit, const char *what)
 bool ksz_fifo_read_dma(uint8_t* dst, uint16_t length)
 {
   uint8_t cmd = KSZ_OP_FIFO_READ;   /* 0x80 */
-  static uint8_t dummy = 0xFF;
+  /* hdma_spi2_tx has MemInc enabled (stm32f3xx_hal_msp.c), so
+   * HAL_SPI_TransmitReceive_DMA reads `length` bytes starting at this
+   * pointer as MOSI filler -- a single static byte here means the DMA walks
+   * off the end of it into whatever RAM follows for any length > 1. Content
+   * is a don't-care to the chip during a FIFO read; only the size matters. */
+  static uint8_t dummy_tx[1600];
 
   CS_LOW();
   if (HAL_SPI_Transmit(&KSZ_SPI, &cmd, 1, HAL_MAX_DELAY) != HAL_OK) { CS_HIGH(); return false; }
-  if (HAL_SPI_TransmitReceive_DMA(&KSZ_SPI, &dummy, dst, length) != HAL_OK) { CS_HIGH(); return false; }
+  if (HAL_SPI_TransmitReceive_DMA(&KSZ_SPI, dummy_tx, dst, length) != HAL_OK) { CS_HIGH(); return false; }
   if (osSemaphoreAcquire(s_spi_dma_sem, KSZ_SPI_DMA_TIMEOUT_MS) != osOK) {
     printf("[KSZ] fifo_read_dma: DMA timeout after %ums (len=%u)\r\n", KSZ_SPI_DMA_TIMEOUT_MS, length);
     HAL_SPI_DMAStop(&KSZ_SPI);
