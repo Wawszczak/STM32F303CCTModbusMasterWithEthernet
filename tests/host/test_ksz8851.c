@@ -232,6 +232,48 @@ static void irq_mask_unmask(void)
     CHECK(mock_reg(KSZ_REG_IER) & KSZ_INT_LINK_CHANGE);
 }
 
+/* ---- SPI clock self-test: boot at 4.5 MHz, step up while the self-test passes ---- */
+static void spi_clock_boot_selftest(uint32_t board_max_hz, uint32_t expect_hz, uint32_t expect_presc)
+{
+    mock_reset();
+    mock_spi_max_ok_hz = board_max_hz;
+    CHECK(ksz_hw_preinit(MAC));
+    CHECK_EQ(ksz_spi_hz(), expect_hz);
+    CHECK_EQ(mock_spi_hz, expect_hz);                      /* what the bus really runs at */
+    CHECK_EQ(hspi2.Init.BaudRatePrescaler, expect_presc);
+    CHECK_EQ(mock_reg(KSZ_REG_MARL), 0x0001);              /* self-test pattern replaced by the MAC */
+    CHECK(mock_reg(KSZ_REG_RXCR1) & KSZ_RXCR1_RXE);        /* init completed after the fallback */
+}
+
+static void spi_clock_raised_to_18mhz_on_good_board(void)
+{
+    spi_clock_boot_selftest(18000000u, 18000000u, SPI_BAUDRATEPRESCALER_2);
+    CHECK_EQ(mock_stats.spi_corrupted_reads, 0);
+}
+
+static void spi_clock_stays_at_9mhz_when_18mhz_garbles(void)
+{
+    spi_clock_boot_selftest(9000000u, 9000000u, SPI_BAUDRATEPRESCALER_4);
+    CHECK(mock_stats.spi_corrupted_reads > 0);             /* the 18 MHz attempt was caught */
+}
+
+static void spi_clock_stays_at_boot_value_when_9mhz_garbles(void)
+{
+    spi_clock_boot_selftest(4500000u, 4500000u, SPI_BAUDRATEPRESCALER_8);
+    CHECK(mock_stats.spi_corrupted_reads > 0);
+}
+
+static void spi_errors_flagged_by_chip_are_counted_and_acked(void)
+{
+    bring_up();
+    CHECK_EQ(ksz_spi_error_count(), 0);
+    mock_set_reg(KSZ_REG_ISR, KSZ_INT_SPI_ERR);
+    ksz_exti_isr();
+    ksz_process_isr();
+    CHECK_EQ(ksz_spi_error_count(), 1);
+    CHECK_EQ(mock_reg(KSZ_REG_ISR) & KSZ_INT_SPI_ERR, 0);
+}
+
 int main(void)
 {
     RUN(init_programs_registers_per_guide);
@@ -246,5 +288,9 @@ int main(void)
     RUN(tx_frame_header_and_payload);
     RUN(dma_failure_discards_frame_and_recovers);
     RUN(irq_mask_unmask);
+    RUN(spi_clock_raised_to_18mhz_on_good_board);
+    RUN(spi_clock_stays_at_9mhz_when_18mhz_garbles);
+    RUN(spi_clock_stays_at_boot_value_when_9mhz_garbles);
+    RUN(spi_errors_flagged_by_chip_are_counted_and_acked);
     TEST_MAIN_END();
 }

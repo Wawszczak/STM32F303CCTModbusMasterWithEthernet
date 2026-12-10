@@ -20,7 +20,7 @@
 #pragma once
 #include <stdint.h>
 
-#define MOCK_MAX_FRAMES 32
+#define MOCK_MAX_FRAMES 256
 #define MOCK_FRAME_MAX  1600
 
 typedef struct {
@@ -43,10 +43,35 @@ typedef struct {
     int auto_dequeues;
     int start_cleared_partial_read;  /* START cleared mid-frame */
     int spi_transactions;            /* CS low->high cycles */
+    int rx_overflow;                 /* frames dropped: RXQ (12 KB) full */
+    int rx_accepted;                 /* frames stored in RXQ */
+    int spi_corrupted_reads;         /* register reads garbled by the SI model */
+    uint32_t rxq_peak_bytes;
+    uint64_t dma_ns;                 /* total time spent in SPI DMA */
 } MockStats;
 
+/* ---- simulated time (used by the timing simulation in netsim.c) ----
+ * Every SPI byte costs 8 / mock_spi_hz, every CS window mock_cs_overhead_ns
+ * (HAL call + GPIO). The unit tests ignore time; netsim drives it. */
+extern uint64_t mock_now_ns;
+extern uint32_t mock_spi_hz;             /* default 4.5 MHz = PCLK1 36 MHz / 8 */
+extern uint32_t mock_cs_overhead_ns;     /* default 2 us */
+extern uint32_t mock_rxq_capacity;       /* default 12288 B (KSZ8851SNL RXQ) */
+/* Board signal-integrity model: above mock_spi_max_ok_hz every
+ * mock_spi_err_period-th register read returns a flipped bit (MISO glitch).
+ * Defaults: 18 MHz (no errors at any SPI2 clock), period 37. */
+extern uint32_t mock_spi_max_ok_hz;
+extern uint32_t mock_spi_err_period;
+/* called at the start of every SPI transaction: lets the network side
+ * push frames whose arrival time has passed into the RXQ */
+extern void (*mock_time_hook)(void);
+/* called for every frame the driver transmits */
+extern void (*mock_tx_hook)(const MockTxFrame *f);
+int      mock_irq_pending(void);         /* INTRN asserted: ISR & IER != 0 */
+uint32_t mock_rxq_bytes(void);
+
 void     mock_reset(void);
-void     mock_inject_rx(const uint8_t *payload, uint16_t len, uint16_t status);
+int      mock_inject_rx(const uint8_t *payload, uint16_t len, uint16_t status); /* 0 = RXQ full */
 int      mock_rxq_count(void);
 uint16_t mock_reg(uint16_t reg);
 void     mock_set_reg(uint16_t reg, uint16_t val);

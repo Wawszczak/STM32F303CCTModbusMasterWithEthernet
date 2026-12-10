@@ -151,6 +151,33 @@ Błędy wykryte przez testy i poprawione (wszystkie **do potwierdzenia na sprzę
 | `Modbus.c` | `Packet.data` 8-bitowe | FC05 „ON” wysyłane jako OFF, FC06 obcinał wartości > 255 (ścieżka zapisu jeszcze nieużywana) |
 | `Modbus.c` | liczba bajtów dla 9–15 cewek (FC01/02/15) | błędna ramka/odrzucona odpowiedź (obecnie poza limitem 8 rejestrów) |
 
+### Symulacja czasowa sieci (`tests/host/netsim.c`)
+
+Prawdziwy kod: sterownik KSZ8851 (na modelu układu), lwIP 2.1.2 z `Middlewares/` (z Twoimi zmianami w `dhcp.c`), `dhcp_options.c` i `lwipopts.h` firmware'u (PBUF_POOL_SIZE 6, TCPIP_MBOX_SIZE 8). Odwzorowane: rx_task/low_level_output z `ethernetif_ksz8851.c`, wątek tcpip, szeregowanie FreeRTOS (rx_task, tcpip i defaultTask mają priorytet 24, NetTask 3, ModbusTask 2).
+
+Założenia czasowe: SPI 4,5 MHz, 2 µs na okno CS, RXQ 12 KB, opóźnienie IRQ 10 µs, poll rx_task co 10 ms, koszt tcpip 30 µs + 20 ns/B na pakiet, linia `printf` 2,17 ms (115200 Bd).
+
+| Scenariusz | Wynik |
+|---|---|
+| DHCP, szybki serwer | adres po 1,0 s (DISCOVER→ACK ok. 10 ms + kontrola ARP lwIP 500 ms, zaokrąglona do 500-ms timera) |
+| serwer odpowiada po 1,5 s | 2,5 s, bez retransmisji |
+| serwer wolniejszy niż retransmisja (2,6 s) | 3,5 s, 2× DISCOVER |
+| 2 zgubione DISCOVER | 7,0 s (backoff lwIP 2 s + 4 s) |
+| zgubiony OFFER | 3,0 s |
+| konflikt IP (ktoś odpowiada na sondę ARP) | DECLINE, po 10 s nowy adres .51, razem 11 s |
+| szum 100 ramek/s (ARP, GARP, STP, LLDP, IPv6, SSDP, NetBIOS, VLAN, obce unicasty, błędy CRC/runt) | 0 strat, odpowiedź ARP średnio 0,6 ms, maks. 10 ms |
+| szum 1000 ramek/s | 0 strat, ARP maks. 7 ms, rx_task zajęty maks. 16 ms |
+| burza 8000 ARP/s przez 3 s przy starcie | DHCP i tak po 1,0 s; RXQ gubi nadmiar; NetTask/ModbusTask stoją przez czas burzy |
+| przepustowość odbioru (małe ramki) | ok. 4 600 ramek/s przy SPI 4,5 MHz; ok. 12 000 ramek/s przy 18 MHz |
+
+Znalezione i poprawione:
+- **`printf` przy każdej odebranej ramce** (2,2 ms aktywnego czekania na UART) ograniczał odbiór do ok. 450 ramek/s. Przy 1000 ramkach/s rx_task nie zwalniał CPU przez cały test (10 s), więc **NetTask i ModbusTask stały całkowicie**, a odpowiedzi ARP dochodziły do 6,6 s. Log RX jest teraz ograniczony jak TX (pierwsze 5 i co setna ramka). Stary wariant zostaje jako scenariusz raportowy.
+
+**Dobór zegara SPI przy starcie** (`ksz8851.c`, `spi_select_clock()`): SPI2 startuje na bezpiecznych 4,5 MHz (/8). Po sprawdzeniu CIDER sterownik robi samotest: 256 razy odczyt CIDER i zapis z odczytem kontrolnym MARL wzorcami bitowymi. Potem podnosi zegar krokami 9 → 18 MHz, każdy krok z samotestem. Przy pierwszym błędzie wraca do ostatniego dobrego zegara. Log: `[KSZ] SPI clock … Hz`. Bity SPI_ERR zgłaszane przez KSZ w ISR są liczone (`ksz_spi_error_count()`) i logowane (pierwsze 5 i co setny). Górny limit ustawia `KSZ_SPI_FASTEST_PRESCALER`. Testy hosta modelują płytkę, która przekłamuje odczyty powyżej danej częstotliwości, i sprawdzają wybór 18, 9 i 4,5 MHz. Na sprzęcie samotest wykrywa tylko błędy, które pojawiają się dość często. Rzadkie przekłamania pokaże dopiero licznik SPI_ERR i długi test HIL.
+
+Otwarte, do decyzji:
+- Przy burzy powyżej ok. 4 600 ramek/s rx_task (priorytet 24) nie blokuje się, więc zadania o priorytecie 2–3 (Modbus, MQTT) stoją przez czas burzy. Watchdogi są bezpieczne, bo defaultTask ma ten sam priorytet. Możliwe środki: szybsze SPI (preskaler 2 → 18 MHz, ok. 2,6× większa przepustowość), budżet ramek na jedno obudzenie rx_task z `osDelay(1)`, albo podniesienie priorytetów NetTask/ModbusTask.
+
 Uwagi otwarte (nie poprawione):
 - `device_config.h`: `DEFAULT_TFTP_SERVER_IP "192.0.2.10"` to adres zaszyty w firmware jako fallback, gdy brak opcji 66 DHCP. Jest to sprzeczne z zasadą „cała konfiguracja z TFTP/DHCP”. Do decyzji: usunąć fallback czy zostawić.
 - `ModbusTask.c`: odpowiedź wyjątku (5 B) jest raportowana jako timeout, bo `HAL_UART_Receive` czeka na pełną długość.

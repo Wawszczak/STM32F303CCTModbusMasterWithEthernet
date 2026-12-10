@@ -7,7 +7,16 @@
 typedef enum { HAL_OK = 0, HAL_ERROR, HAL_BUSY, HAL_TIMEOUT } HAL_StatusTypeDef;
 typedef enum { GPIO_PIN_RESET = 0, GPIO_PIN_SET } GPIO_PinState;
 typedef struct { int id; } GPIO_TypeDef;
-typedef struct { int id; } SPI_HandleTypeDef;
+typedef struct { uint32_t BaudRatePrescaler; } SPI_InitTypeDef;
+typedef struct { int id; SPI_InitTypeDef Init; } SPI_HandleTypeDef;
+#define SPI_BAUDRATEPRESCALER_2   0x00u
+#define SPI_BAUDRATEPRESCALER_4   0x08u
+#define SPI_BAUDRATEPRESCALER_8   0x10u
+#define SPI_BAUDRATEPRESCALER_16  0x18u
+#define SPI_BAUDRATEPRESCALER_32  0x20u
+#define SPI_BAUDRATEPRESCALER_64  0x28u
+#define SPI_BAUDRATEPRESCALER_128 0x30u
+#define SPI_BAUDRATEPRESCALER_256 0x38u
 typedef struct { int id; } IWDG_HandleTypeDef;
 typedef enum { EXTI0_IRQn = 6 } IRQn_Type;
 
@@ -25,6 +34,8 @@ void HAL_Delay(uint32_t ms);
 void HAL_NVIC_EnableIRQ(IRQn_Type irq);
 void HAL_NVIC_DisableIRQ(IRQn_Type irq);
 HAL_StatusTypeDef HAL_IWDG_Refresh(IWDG_HandleTypeDef *h);
+HAL_StatusTypeDef HAL_SPI_Init(SPI_HandleTypeDef *h);   /* sets mock_spi_hz from the prescaler */
+uint32_t HAL_RCC_GetPCLK1Freq(void);                   /* 36 MHz */
 HAL_StatusTypeDef HAL_SPI_Transmit(SPI_HandleTypeDef *h, uint8_t *tx, uint16_t n, uint32_t to);
 HAL_StatusTypeDef HAL_SPI_TransmitReceive(SPI_HandleTypeDef *h, uint8_t *tx, uint8_t *rx, uint16_t n, uint32_t to);
 HAL_StatusTypeDef HAL_SPI_TransmitReceive_DMA(SPI_HandleTypeDef *h, uint8_t *tx, uint8_t *rx, uint16_t n);

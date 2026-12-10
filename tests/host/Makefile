@@ -1,16 +1,24 @@
-# Host-side unit tests (Linux/WSL gcc). Run from Windows: tools\test.ps1
+# Host-side tests (Linux/WSL gcc). Run from Windows: tools\test.ps1
 # Binaries run under "setarch -R" (no ASLR): gcc-9 ASan otherwise spins in an
 # endless "AddressSanitizer:DEADLYSIGNAL" loop on current WSL kernels.
 SRC  := ../../ModbusMasterWithEthernet/Core/Src
 INC  := ../../ModbusMasterWithEthernet/Core/Inc
+LWIP := ../../ModbusMasterWithEthernet/Middlewares/Third_Party/LwIP/src
 OUT  := build
 CC   ?= gcc
-# stubs/ first so the HAL/RTOS/lwIP stand-ins win over vendor headers
-CFLAGS := -std=gnu11 -g -O1 -Wall -Wextra -Wno-unused-parameter \
-          -fsanitize=address,undefined -fno-omit-frame-pointer \
-          -Istubs -I. -I$(INC)
+SAN  := -fsanitize=address,undefined -fno-omit-frame-pointer
+# stubs/ first so the HAL/RTOS stand-ins win over vendor headers
+CFLAGS := -std=gnu11 -g -O1 -Wall -Wextra -Wno-unused-parameter $(SAN) -Istubs -I. -I$(INC)
 
-TESTS := test_config_parser test_modbus test_dhcp_options test_ksz8851
+# timing simulation: real lwIP (project lwipopts.h, NO_SYS=1) + real driver
+LWIP_SRC := $(addprefix $(LWIP)/core/, init.c def.c inet_chksum.c ip.c mem.c memp.c netif.c \
+              pbuf.c raw.c stats.c sys.c timeouts.c udp.c tcp.c tcp_in.c tcp_out.c) \
+            $(addprefix $(LWIP)/core/ipv4/, dhcp.c etharp.c icmp.c ip4.c ip4_addr.c ip4_frag.c) \
+            $(LWIP)/netif/ethernet.c
+NETSIM_CFLAGS := -std=gnu11 -g -O1 -Wall -Wno-unused-parameter -Wno-address $(SAN) -DT_TIMEOUT_S=120 \
+                 -Inetsim -Istubs -I. -I$(LWIP)/include -I$(INC)
+
+TESTS := test_config_parser test_modbus test_dhcp_options test_ksz8851 netsim
 
 all: run
 
@@ -22,19 +30,25 @@ $(OUT)/test_config_parser: test_config_parser.c $(SRC)/config_parser.c test.h | 
 $(OUT)/test_modbus: test_modbus.c $(SRC)/Modbus.c test.h | $(OUT)
 	$(CC) $(CFLAGS) -o $@ test_modbus.c $(SRC)/Modbus.c
 $(OUT)/test_dhcp_options: test_dhcp_options.c $(SRC)/dhcp_options.c test.h | $(OUT)
-	$(CC) $(CFLAGS) -o $@ test_dhcp_options.c $(SRC)/dhcp_options.c
+	$(CC) $(CFLAGS) -Istubs/lwipstub -o $@ test_dhcp_options.c $(SRC)/dhcp_options.c
 $(OUT)/test_ksz8851: test_ksz8851.c ksz_mock.c ksz_mock.h $(SRC)/ksz8851.c $(INC)/ksz8851.h test.h | $(OUT)
-	$(CC) $(CFLAGS) -o $@ test_ksz8851.c ksz_mock.c $(SRC)/ksz8851.c
+	$(CC) $(CFLAGS) -Istubs/lwipstub -o $@ test_ksz8851.c ksz_mock.c $(SRC)/ksz8851.c
+$(OUT)/netsim: netsim.c ksz_mock.c ksz_mock.h netsim/lwipopts.h $(SRC)/ksz8851.c $(SRC)/dhcp_options.c $(INC)/lwipopts.h test.h | $(OUT)
+	$(CC) $(NETSIM_CFLAGS) -o $@ netsim.c ksz_mock.c $(SRC)/ksz8851.c $(SRC)/dhcp_options.c $(LWIP_SRC) -lm
 
 run: $(addprefix $(OUT)/,$(TESTS))
 	@rc=0; for t in $^; do echo "### $$t"; \
-	  timeout 60 setarch $$(uname -m) -R $$t > $$t.log 2>&1; r=$$?; \
-	  [ $$r -eq 124 ] && echo "FAIL $$t: whole binary timed out (60 s)"; \
+	  timeout 600 setarch $$(uname -m) -R $$t > $$t.log 2>&1; r=$$?; \
+	  [ $$r -eq 124 ] && echo "FAIL $$t: whole binary timed out (600 s)"; \
 	  grep -E '^(PASS|FAIL|==|    )' $$t.log; \
 	  [ $$r -ne 0 ] && rc=1; done; \
 	  echo; [ $$rc -eq 0 ] && echo "ALL HOST TESTS PASSED" || echo "HOST TESTS FAILED (full logs: $(OUT)/*.log)"; exit $$rc
 
+# only the timing simulation
+netsim: $(OUT)/netsim
+	@setarch $$(uname -m) -R $(OUT)/netsim | grep -E '^(PASS|FAIL|==|    )'
+
 clean:
 	rm -rf $(OUT)
 
-.PHONY: all run clean
+.PHONY: all run netsim clean

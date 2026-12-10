@@ -66,7 +66,14 @@ static void rx_task(void *arg)
       int len = ksz_rx_frame(buf, sizeof(buf));
       if (len <= 0) break;
 
-      printf("[ETH] t=%lums RX %d B\r\n", (unsigned long)osKernelGetTickCount(), len);
+      // Rate-limited like the TX log. Each line is ~25 chars = 2.2 ms of busy-wait
+      // on the 115200 Bd UART; logging every frame capped RX at ~450 frames/s
+      // and, above that, kept rx_task (prio 24) from ever blocking, starving
+      // NetTask (3) and ModbusTask (2) -- see tests/host/netsim.c.
+      static uint32_t rx_count = 0;
+      if (rx_count < 5u || rx_count % 100u == 0u)
+        printf("[ETH] t=%lums RX#%lu %d B\r\n", (unsigned long)osKernelGetTickCount(), (unsigned long)rx_count, len);
+      rx_count++;
 
       struct pbuf *p = pbuf_alloc(PBUF_RAW, (u16_t)len, PBUF_POOL);
       if (p == NULL) continue;

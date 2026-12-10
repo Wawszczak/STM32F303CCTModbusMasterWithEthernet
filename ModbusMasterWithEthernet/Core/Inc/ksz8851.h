@@ -169,6 +169,11 @@ void     ksz_process_isr(void);
 // Helpers to check link
 bool     ksz_link_is_up(void);
 
+/* SPI clock chosen by the boot self-test in ksz_hw_preinit() and the number
+ * of SPI errors the chip has flagged since (ISR.SPIBEIS). */
+uint32_t ksz_spi_hz(void);
+uint32_t ksz_spi_error_count(void);
+
 // Mask/unmask KSZ8851 interrupt generation (IER register). Call ksz_irq_mask()
 // as the first thing done when starting to service an interrupt, and
 // ksz_irq_unmask() only after the RX drain loop is fully empty -- matches

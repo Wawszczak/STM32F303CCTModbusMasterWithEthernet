@@ -223,6 +223,83 @@ static void configure_queues(void)
 
 static bool s_hw_preinit_done = false;
 
+// ---- SPI clock selection ----
+// main.c starts SPI2 at a known-safe 4.5 MHz (PCLK1 36 MHz / 8). At boot the
+// clock is raised one step at a time (9 MHz, then 18 MHz, the SPI2 maximum);
+// each step must pass a register self-test or the last good clock is kept.
+// The KSZ8851SNL's SPI slave is asynchronous to its 25 MHz reference clock,
+// so any SCLK below the datasheet limit is fine. Faster SPI also frees CPU:
+// register accesses and TX use blocking (busy-wait) HAL transfers.
+#ifndef KSZ_SPI_FASTEST_PRESCALER
+#define KSZ_SPI_FASTEST_PRESCALER  SPI_BAUDRATEPRESCALER_2   /* 18 MHz */
+#endif
+#define KSZ_SPI_SELFTEST_ROUNDS    256u
+
+static uint32_t s_spi_errors = 0;
+
+static uint32_t prescaler_div(uint32_t presc)
+{
+  switch (presc) {
+    case SPI_BAUDRATEPRESCALER_2: return 2u;
+    case SPI_BAUDRATEPRESCALER_4: return 4u;
+    case SPI_BAUDRATEPRESCALER_8: return 8u;
+    case SPI_BAUDRATEPRESCALER_16: return 16u;
+    case SPI_BAUDRATEPRESCALER_32: return 32u;
+    case SPI_BAUDRATEPRESCALER_64: return 64u;
+    case SPI_BAUDRATEPRESCALER_128: return 128u;
+    default: return 256u;
+  }
+}
+
+uint32_t ksz_spi_hz(void)
+{
+  return HAL_RCC_GetPCLK1Freq() / prescaler_div(KSZ_SPI.Init.BaudRatePrescaler);
+}
+
+uint32_t ksz_spi_error_count(void) { return s_spi_errors; }
+
+static bool spi_set_prescaler(uint32_t presc)
+{
+  KSZ_SPI.Init.BaudRatePrescaler = presc;
+  return HAL_SPI_Init(&KSZ_SPI) == HAL_OK;   /* state READY: reprograms CR1, no MspInit */
+}
+
+// Reads CIDER and writes/reads back MARL with changing bit patterns:
+// catches corruption on MISO (CIDER, read-back) and on MOSI (write data, command).
+// MARL is overwritten with the real MAC afterwards.
+static bool spi_selftest(void)
+{
+  for (uint32_t i = 0; i < KSZ_SPI_SELFTEST_ROUNDS; i++) {
+    if ((ksz_read_reg(KSZ_REG_CIDER) & KSZ_CIDER_EXPECT_MASK) != KSZ_CIDER_EXPECT) return false;
+    uint16_t pat = (uint16_t)(0x5AA5u ^ (i * 0x9E37u));
+    ksz_write_reg(KSZ_REG_MARL, pat);
+    if (ksz_read_reg(KSZ_REG_MARL) != pat) return false;
+  }
+  return true;
+}
+
+static void spi_select_clock(void)
+{
+  uint32_t good = KSZ_SPI.Init.BaudRatePrescaler;
+  if (!spi_selftest()) {
+    printf("[KSZ] SPI self-test FAILED at %lu Hz (boot clock) -- check wiring\r\n",
+           (unsigned long)ksz_spi_hz());
+    return;
+  }
+  /* SPI_BAUDRATEPRESCALER_x values step by 0x08 per halving of the divider */
+  while (good > KSZ_SPI_FASTEST_PRESCALER) {
+    uint32_t next = good - 0x08u;
+    if (!spi_set_prescaler(next) || !spi_selftest()) {
+      printf("[KSZ] SPI self-test failed at %lu Hz, staying at the previous clock\r\n",
+             (unsigned long)ksz_spi_hz());
+      spi_set_prescaler(good);
+      break;
+    }
+    good = next;
+  }
+  printf("[KSZ] SPI clock %lu Hz\r\n", (unsigned long)ksz_spi_hz());
+}
+
 bool ksz_hw_preinit(const uint8_t mac[6])
 {
   /* Hardware-only init — no FreeRTOS primitives.
@@ -241,6 +318,8 @@ bool ksz_hw_preinit(const uint8_t mac[6])
     printf("[KSZ] CIDER mismatch -- SPI wiring problem\r\n");
     return false;
   }
+
+  spi_select_clock();
 
   ksz_write_reg(KSZ_REG_MARH, ((uint16_t)mac[0] << 8) | mac[1]);
   ksz_write_reg(KSZ_REG_MARM, ((uint16_t)mac[2] << 8) | mac[3]);
@@ -499,6 +578,12 @@ void ksz_process_isr(void)
    * before reading RXFCTR, which is what latches the frame count. */
   uint16_t ack = (uint16_t)(isr & ~KSZ_INT_RX_DONE);
   if (ack) ksz_write_reg(KSZ_REG_ISR, ack);
+  if (isr & KSZ_INT_SPI_ERR) {                     /* chip saw a malformed SPI transfer */
+    s_spi_errors++;
+    if (s_spi_errors <= 5u || s_spi_errors % 100u == 0u)
+      printf("[KSZ] SPI error #%lu flagged by chip at %lu Hz\r\n",
+             (unsigned long)s_spi_errors, (unsigned long)ksz_spi_hz());
+  }
   bool link_change = (isr & KSZ_INT_LINK_CHANGE) != 0;
   bool link_up = link_change ? ksz_link_is_up() : false;
   osMutexRelease(s_spi_mutex);
