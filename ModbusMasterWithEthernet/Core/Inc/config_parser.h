@@ -14,6 +14,8 @@
  *   mqtt_port=<port>          (default 1883 if omitted)
  *   mqtt_topic_prefix=<str>   (optional)
  *   slave=<id>,<func>,<start_reg>,<reg_count>
+ *       id 1-247, func 1-4 (read functions only), reg_count 1-MODBUS_MAX_REGS,
+ *       start_reg + reg_count - 1 <= 65535; invalid lines are skipped
  *
  * Lines beginning with '#' are ignored.
  */

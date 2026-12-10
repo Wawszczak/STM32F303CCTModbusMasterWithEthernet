@@ -20,7 +20,7 @@ typedef struct {
     uint8_t  id;
     uint8_t  function;
     uint16_t address;
-    uint8_t  data;
+    uint16_t data;      /* read: quantity; FC05/06: value; FC15/16: quantity */
     uint16_t requests;
     uint16_t successful_requests;
     uint16_t failed_requests;
@@ -30,7 +30,7 @@ typedef struct {
 } Packet;
 
 void    modbus_constructPacket(Packet *packet, uint8_t id, uint8_t function,
-                               uint16_t address, uint8_t data);
+                               uint16_t address, uint16_t data);
 uint8_t modbus_constructRawFrame(uint8_t *frame, Packet *packet, uint16_t *writeRegisters);
 void    modbus_processReply(uint8_t *frame, uint8_t frameLength, Packet *packet,
                             uint16_t *readRegisters);

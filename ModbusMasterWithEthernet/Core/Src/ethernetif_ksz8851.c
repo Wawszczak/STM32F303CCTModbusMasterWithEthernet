@@ -55,6 +55,8 @@ static void rx_task(void *arg)
     // If EXTI fired, drain; else poll occasionally to be safe
     osSemaphoreAcquire(s_rx_sem, 10);
 
+    ksz_irq_mask();               // <-- added: stop new INTRN assertions while we drain
+
     // Process deferred ISR work (clear chip ISR register, handle link change)
     // Must run from task context, not ISR, because it uses blocking SPI
     ksz_process_isr();
@@ -76,6 +78,11 @@ static void rx_task(void *arg)
         pbuf_free(p);
       }
     }
+
+    // Re-arm only after the RX queue is drained (guide §5.1 step 24). Must be
+    // inside the loop: after the for(;;) it was unreachable, which left IER=0
+    // forever and reduced RX to the 10 ms poll above.
+    ksz_irq_unmask();
   }
 }
 

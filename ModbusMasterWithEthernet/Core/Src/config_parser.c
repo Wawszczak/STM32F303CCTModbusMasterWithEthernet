@@ -47,6 +47,7 @@ int config_parse(const char *buf, uint16_t len, DeviceConfig *cfg) {
                 char *eq = strchr(line, '=');
                 if (eq) {
                     *eq = '\0';
+                    rtrim(line);            /* allow "key = value" */
                     const char *key = ltrim(line);
                     const char *val = ltrim(eq + 1);
 
@@ -65,9 +66,14 @@ int config_parse(const char *buf, uint16_t len, DeviceConfig *cfg) {
                     } else if (strcmp(key, "slave") == 0 &&
                                cfg->slave_count < MODBUS_MAX_SLAVES) {
                         int id = 0, func = 0, start = 0, count = 0;
+                        /* Only read functions 1-4: ModbusTask polls with no
+                         * write buffer, so a write function here would send
+                         * garbage write frames to the slave. */
                         if (sscanf(val, "%d,%d,%d,%d", &id, &func, &start, &count) == 4 &&
                             id > 0 && id <= 247 &&
-                            count > 0 && count <= MODBUS_MAX_REGS) {
+                            func >= 1 && func <= 4 &&
+                            count > 0 && count <= MODBUS_MAX_REGS &&
+                            start >= 0 && start + count - 1 <= 0xFFFF) {
                             ModbusSlaveConfig *sl = &cfg->slaves[cfg->slave_count];
                             sl->id        = (uint8_t)id;
                             sl->function  = (uint8_t)func;

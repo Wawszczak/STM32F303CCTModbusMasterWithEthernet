@@ -3,6 +3,7 @@
  * Copied verbatim from ArduinoBoardSTM32F030CCT6/Drivers/Modbus/Modbus.c
  */
 #include "Modbus.h"
+#include <stddef.h>
 
 #define MAX_RETRIES 255
 
@@ -16,7 +17,7 @@ static void     processSuccess(Packet *packet);
 static uint16_t calculateCRC(uint8_t *frame, uint8_t bufferSize);
 
 void modbus_constructPacket(Packet *packet, uint8_t id, uint8_t function,
-                            uint16_t address, uint8_t data) {
+                            uint16_t address, uint16_t data) {
     packet->id         = id;
     packet->function   = function;
     packet->address    = address;
@@ -32,10 +33,10 @@ uint8_t modbus_constructRawFrame(uint8_t *frame, Packet *packet, uint16_t *write
     frame[3] = packet->address & 0xFF;
 
     if (packet->function == FORCE_SINGLE_COIL || packet->function == PRESET_SINGLE_REGISTER)
-        packet->data = (uint8_t)*writeRegisters;
+        packet->data = *writeRegisters;   /* full 16 bits: COIL_ON = 0xFF00 */
 
-    frame[4] = packet->data >> 8;
-    frame[5] = packet->data & 0xFF;
+    frame[4] = (uint8_t)(packet->data >> 8);
+    frame[5] = (uint8_t)(packet->data & 0xFF);
 
     uint8_t frameSize = 8;
     if (packet->function == PRESET_MULTIPLE_REGISTERS)
@@ -51,10 +52,19 @@ uint8_t modbus_constructRawFrame(uint8_t *frame, Packet *packet, uint16_t *write
 
 void modbus_processReply(uint8_t *frame, uint8_t frameLength, Packet *packet,
                          uint16_t *readRegisters) {
+    /* Shortest valid reply (exception): id, func, code, crc16 = 5 bytes */
+    if (frame == NULL || frameLength < 5u) { processError(packet); return; }
+
     uint16_t received_crc   = (uint16_t)((frame[frameLength - 2] << 8) | frame[frameLength - 1]);
     uint16_t calculated_crc = calculateCRC(frame, (uint8_t)(frameLength - 2));
 
     if (calculated_crc != received_crc) { processError(packet); return; }
+
+    /* RS-485 is shared: reject an answer from another slave or to another request */
+    if (frame[0] != packet->id || (frame[1] & 0x7Fu) != packet->function) {
+        processError(packet);
+        return;
+    }
 
     if ((frame[1] & 0x80) == 0x80) {
         packet->exception_errors++;
@@ -84,9 +94,9 @@ void modbus_processReply(uint8_t *frame, uint8_t frameLength, Packet *packet,
 }
 
 static uint8_t construct_F15(uint8_t *frame, Packet *packet, uint16_t *writeRegisters) {
-    uint8_t no_of_registers = packet->data / 16;
-    uint8_t no_of_bytes     = (uint8_t)(no_of_registers * 2);
-    if (packet->data % 16 > 0) { no_of_registers++; no_of_bytes++; }
+    /* N coils -> ceil(N/8) bytes, taken two bytes per register (low byte first) */
+    uint8_t no_of_bytes     = (uint8_t)((packet->data + 7u) / 8u);
+    uint8_t no_of_registers = (uint8_t)((no_of_bytes + 1u) / 2u);
 
     frame[6] = no_of_bytes;
     uint8_t  bytes_processed = 0;
@@ -107,7 +117,7 @@ static uint8_t construct_F15(uint8_t *frame, Packet *packet, uint16_t *writeRegi
 
 static uint8_t construct_F16(uint8_t *frame, Packet *packet, uint16_t *writeRegisters) {
     uint8_t  no_of_bytes     = (uint8_t)(packet->data * 2);
-    uint8_t  no_of_registers = packet->data;
+    uint8_t  no_of_registers = (uint8_t)packet->data;
     frame[6] = no_of_bytes;
     uint8_t  index = 7;
     uint16_t temp;
@@ -121,12 +131,14 @@ static uint8_t construct_F16(uint8_t *frame, Packet *packet, uint16_t *writeRegi
 
 static void process_F1_F2(uint8_t *frame, uint8_t frameLength, Packet *packet,
                           uint16_t *readRegisters) {
-    (void)frameLength;
-    uint8_t no_of_registers = packet->data / 16;
-    uint8_t number_of_bytes = (uint8_t)(no_of_registers * 2);
-    if (packet->data % 16 > 0) { no_of_registers++; number_of_bytes++; }
+    /* N coils/inputs -> ceil(N/8) bytes, packed two bytes per register (low byte first) */
+    uint8_t number_of_bytes = (uint8_t)((packet->data + 7u) / 8u);
+    uint8_t no_of_registers = (uint8_t)((number_of_bytes + 1u) / 2u);
 
-    if (frame[2] != number_of_bytes) { processError(packet); return; }
+    if (frame[2] != number_of_bytes || frameLength != 5u + number_of_bytes) {
+        processError(packet);
+        return;
+    }
 
     uint8_t  bytes_processed = 0;
     uint8_t  index = 3;
@@ -146,8 +158,10 @@ static void process_F1_F2(uint8_t *frame, uint8_t frameLength, Packet *packet,
 
 static void process_F3_F4(uint8_t *frame, uint8_t frameLength, Packet *packet,
                           uint16_t *readRegisters) {
-    (void)frameLength;
-    if (frame[2] != (packet->data * 2)) { processError(packet); return; }
+    if (frame[2] != (packet->data * 2) || frameLength != 5u + packet->data * 2u) {
+        processError(packet);
+        return;
+    }
     uint8_t index = 3;
     for (uint8_t i = 0; i < packet->data; i++) {
         readRegisters[i] = (uint16_t)((frame[index] << 8) | frame[index + 1]);
@@ -158,7 +172,8 @@ static void process_F3_F4(uint8_t *frame, uint8_t frameLength, Packet *packet,
 
 static void process_F5_F6_F15_F16(uint8_t *frame, uint8_t frameLength, Packet *packet,
                                    uint16_t *readRegisters) {
-    (void)frameLength; (void)readRegisters;
+    (void)readRegisters;
+    if (frameLength != 8u) { processError(packet); return; }
     uint16_t received_address = (uint16_t)((frame[2] << 8) | frame[3]);
     uint16_t received_data    = (uint16_t)((frame[4] << 8) | frame[5]);
     if (received_address == packet->address && received_data == packet->data)

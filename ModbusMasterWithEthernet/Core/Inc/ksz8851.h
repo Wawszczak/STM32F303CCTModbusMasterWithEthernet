@@ -169,6 +169,15 @@ void     ksz_process_isr(void);
 // Helpers to check link
 bool     ksz_link_is_up(void);
 
+// Mask/unmask KSZ8851 interrupt generation (IER register). Call ksz_irq_mask()
+// as the first thing done when starting to service an interrupt, and
+// ksz_irq_unmask() only after the RX drain loop is fully empty -- matches
+// Micrel's KSZ8851SNL Step-by-Step Programmer's Guide ISR procedure
+// (section 5.4): re-enabling IER while conditions are still latched in ISR
+// immediately reasserts INTRN, so nothing that arrived while masked is lost.
+void ksz_irq_mask(void);
+void ksz_irq_unmask(void);
+
 #ifdef __cplusplus
 }
 #endif

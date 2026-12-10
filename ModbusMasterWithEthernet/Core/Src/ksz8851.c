@@ -201,15 +201,19 @@ static void configure_queues(void)
       KSZ_RXCR2_IPV6_UDP_NOCHKSUM | KSZ_RXCR2_UDP_LITE_CHKSUM |
       KSZ_RXCR2_ICMP_CHKSUM       | KSZ_RXCR2_BURST_FRAME);
 
-  /* RXQCR: interrupt on frame count only.
-   * SDAUTO (bit 4, auto-dequeue when START clears) is intentionally NOT set.
-   * START is a shared bit used by both RX DMA reads and TX DMA writes.  With
-   * SDAUTO enabled, every TX completion (which also clears START) silently
-   * discards the current RX head frame — corrupting the receive queue.
-   * ksz_rx_frame uses explicit RELEASE instead (the documented alternative).
-   * RXQCR_TWOBYTE is also omitted: it adds 2 alignment bytes that RXFHBCR
-   * counts in the length, causing a 2-byte offset that garbles every frame. */
-  ksz_write_reg(KSZ_REG_RXQCR, KSZ_RXQCR_FRAME_INT);
+  /* RXQCR: interrupt on frame count + RXQ auto-dequeue (ADRFE, bit 4).
+   * Micrel Step-by-Step Guide §3 initialises RXQCR to 0x0230, i.e. with
+   * ADRFE set, and its good-frame receive path (§5.1 steps 9-21) never
+   * releases the frame: a good frame leaves the RXQ only because ADRFE
+   * dequeues it once it has been read out completely and START is cleared.
+   * Without ADRFE (and without RELEASE) the head frame is never dequeued and
+   * the same frame is delivered again and again.  RELEASE stays reserved for
+   * error / oversized frames.  The TX path toggles START too, but it does not
+   * read an RX frame, so it does not trigger an RX dequeue (the Linux ks8851
+   * driver keeps ADRFE set across TX the same way).
+   * RXQCR_TWOBYTE is omitted: the driver strips exactly the 8-byte FIFO
+   * header, the extra 2 alignment bytes would offset every frame. */
+  ksz_write_reg(KSZ_REG_RXQCR, KSZ_RXQCR_FRAME_INT | KSZ_RXQCR_SDAUTO);
 
   /* Flow control watermarks */
   ksz_write_reg(KSZ_REG_FCLWR, KSZ_WATERMARK_6KB);
@@ -389,26 +393,29 @@ done:
 // FIFO layout after 0x80 command:
 //   [4 dummy] [2 status] [2 byte-count] [frame data, DWORD-aligned]
 //
-// KSZ8851 receive procedure (matches original reference driver):
-//   Phase A — done once when the software frame counter runs out:
-//     1. Clear ISR[RX] → chip updates RXFCTR with the new interrupt count
-//     2. Read RXFCTR → chip updates RXFHSR/RXFHBCR to the head frame
-//     3. Store high-byte of RXFCTR as software pending count N
-//   Phase B — done for each of the N frames:
-//     4. Read RXFHSR (valid because of step 2 / previous RELEASE)
-//     5. Check RXFV (bit 15); if bad, set RELEASE and retry Phase B
-//     6. Set RXQCR_START, DMA-read FIFO, clear RXQCR_START
-//     7. Set RXQCR_RELEASE — explicitly dequeues frame and advances
-//        RXFHSR/RXFHBCR to the next one.  SDAUTO is NOT used (see
-//        configure_queues); RELEASE is the sole dequeue mechanism.
-//     8. Decrement N; return frame.
-//
-// The static counter avoids re-reading RXFCTR inside the inner loop,
-// which would give a stale snapshot and cause the same frame to be
-// delivered repeatedly until the queue empties by some other means.
+// KSZ8851 receive procedure (Micrel Step-by-Step Guide §5.1):
+//   Phase A — only when the software frame counter has run out:
+//     1. Read ISR; if RXIS is not set there is nothing new -> return 0
+//     2. Clear ISR[RXIS]  -> chip latches the frame count into RXFCTR
+//     3. Read RXFCTR[15:8] -> software pending count N
+//     RXFCTR is read ONLY right after clearing RXIS: re-reading it later
+//     returns the old count and made the driver chase frames that were
+//     already consumed (endless RELEASE/retry loop on an empty queue).
+//     ksz_process_isr() therefore leaves RXIS alone.
+//   Phase B — for each of the N frames:
+//     4. Read RXFHSR / RXFHBCR (byte count includes the 4-byte CRC)
+//     5. Error frame (RXFV clear or any error bit) or too big -> RELEASE
+//     6. RXFDPR auto-inc, set START, read header + DWORD-aligned frame,
+//        clear START -> ADRFE dequeues the frame (see configure_queues)
+//     7. Return the frame without its CRC.
 #define KSZ_FIFO_RX_HDR 8u  /* 4 dummy + 2 status + 2 byte-count */
 
 static uint8_t s_rx_pending = 0;  /* frames left from last RXFCTR snapshot */
+
+/* RXFHSR error bits per guide §5.1 step 7: bits 0,1,2,4,10,11,12,13 */
+#define KSZ_RXFHSR_VALID   0x8000u
+#define KSZ_RXFHSR_ERRORS  0x3C17u
+#define KSZ_RX_CRC_LEN     4u
 
 int ksz_rx_frame(uint8_t* dst, uint16_t maxlen)
 {
@@ -418,10 +425,12 @@ retry:
   /* Phase A: refresh the hardware snapshot when our software counter is exhausted */
   if (s_rx_pending == 0) {
     uint16_t isr = ksz_read_reg(KSZ_REG_ISR);
-    if (isr & KSZ_INT_RX_DONE) {
-      ksz_write_reg(KSZ_REG_ISR, KSZ_INT_RX_DONE);   /* clears bit → chip updates RXFCTR */
+    if (!(isr & KSZ_INT_RX_DONE)) {                  /* nothing received since last latch */
+      osMutexRelease(s_spi_mutex);
+      return 0;
     }
-    uint16_t rxfctr = ksz_read_reg(KSZ_REG_RXFCTR);  /* reading → chip updates RXFHSR/RXFHBCR */
+    ksz_write_reg(KSZ_REG_ISR, KSZ_INT_RX_DONE);     /* clear RXIS -> chip latches RXFCTR */
+    uint16_t rxfctr = ksz_read_reg(KSZ_REG_RXFCTR);
     s_rx_pending = (uint8_t)(rxfctr >> 8);
     if (s_rx_pending == 0) {
       osMutexRelease(s_spi_mutex);
@@ -437,11 +446,12 @@ retry:
   uint16_t len_dw = (uint16_t)(((uint32_t)len + 3u) & ~3u);
   uint16_t total  = len_dw + KSZ_FIFO_RX_HDR;
 
-  if (!(fhsr & 0x8000u) || (len < 14u) || (total > maxlen)) {
+  if (!(fhsr & KSZ_RXFHSR_VALID) || (fhsr & KSZ_RXFHSR_ERRORS) ||
+      (len < 14u + KSZ_RX_CRC_LEN) || (total > maxlen)) {
     /* Bad / oversized frame — release it (advances queue to next frame) */
     ksz_write_reg(KSZ_REG_RXQCR, ksz_read_reg(KSZ_REG_RXQCR) | KSZ_RXQCR_RELEASE);
     ksz_wait_bit_clear(KSZ_REG_RXQCR, KSZ_RXQCR_RELEASE, "rx_frame RELEASE(bad)");
-    goto retry;   /* try the next frame in this batch */
+    goto retry;   /* next frame of the batch; Phase A again if the batch is done */
   }
 
   /* Step 6: DMA-read the FIFO */
@@ -456,18 +466,14 @@ retry:
     return 0;
   }
 
-  /* Step 7: end DMA. Per Micrel's KSZ8851SNL Step-by-Step Programmer's Guide
-   * (section 5.1/5.2), reading out exactly the declared byte count while
-   * RXQCR_START is set is itself what dequeues a good frame -- RELEASE is
-   * reserved exclusively for discarding a bad/oversized frame *without*
-   * reading its payload (see the bad-frame branch above). Issuing RELEASE
-   * here too, as this code previously did, dequeues whatever frame the
-   * queue has already auto-advanced to -- i.e. the *next*, unread frame --
-   * silently dropping it. */
+  /* End DMA. With ADRFE set (configure_queues), clearing START after the
+   * whole frame was read dequeues it (guide §5.1 step 21). No RELEASE here:
+   * RELEASE would discard the *next*, unread frame. */
   ksz_write_reg(KSZ_REG_RXQCR, ksz_read_reg(KSZ_REG_RXQCR) & ~KSZ_RXQCR_START);
 
   osMutexRelease(s_spi_mutex);
 
+  len = (uint16_t)(len - KSZ_RX_CRC_LEN);         /* guide §5.1 step 22: drop CRC */
   memmove(dst, dst + KSZ_FIFO_RX_HDR, len);
   return (int)len;
 }
@@ -489,7 +495,10 @@ void ksz_process_isr(void)
 
   osMutexAcquire(s_spi_mutex, osWaitForever);
   uint16_t isr = ksz_read_reg(KSZ_REG_ISR);
-  ksz_write_reg(KSZ_REG_ISR, isr);
+  /* Clear everything except RXIS: ksz_rx_frame() clears RXIS itself right
+   * before reading RXFCTR, which is what latches the frame count. */
+  uint16_t ack = (uint16_t)(isr & ~KSZ_INT_RX_DONE);
+  if (ack) ksz_write_reg(KSZ_REG_ISR, ack);
   bool link_change = (isr & KSZ_INT_LINK_CHANGE) != 0;
   bool link_up = link_change ? ksz_link_is_up() : false;
   osMutexRelease(s_spi_mutex);
@@ -497,4 +506,22 @@ void ksz_process_isr(void)
   if (link_change && s_linkcb) {
     s_linkcb(link_up);
   }
+}
+
+#define KSZ_IER_ENABLE_MASK \
+  (KSZ_INT_LINK_CHANGE | KSZ_INT_RX_DONE | KSZ_INT_TX_DONE | \
+   KSZ_INT_RX_STOPPED  | KSZ_INT_TX_STOPPED | KSZ_INT_SPI_ERR)
+
+void ksz_irq_mask(void)
+{
+  osMutexAcquire(s_spi_mutex, osWaitForever);
+  ksz_write_reg(KSZ_REG_IER, 0);
+  osMutexRelease(s_spi_mutex);
+}
+
+void ksz_irq_unmask(void)
+{
+  osMutexAcquire(s_spi_mutex, osWaitForever);
+  ksz_write_reg(KSZ_REG_IER, KSZ_IER_ENABLE_MASK);
+  osMutexRelease(s_spi_mutex);
 }
