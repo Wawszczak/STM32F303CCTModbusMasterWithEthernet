@@ -15,14 +15,24 @@
  *  - reception is armed in the TX-complete interrupt, i.e. the moment the
  *    last bit has left, whatever the task is doing;
  *  - idle-line detection (ReceiveToIdle) ends a short exception reply early.
+ *
+ * Writes (MQTT ".../set" -> mb_write.c -> ModbusTask_SubmitWrite) wait in a
+ * queue and go out before the next read, at most one bus slot late. A write
+ * is retried up to MB_WRITE_ATTEMPTS times unless the slave answers with an
+ * exception; then the line holding that register is read back at once and
+ * the register is published even if it did not change, so openHAB shows the
+ * real state. After a failed write the current value is published again,
+ * which takes back the state openHAB assumed for its command.
  */
 #include "ModbusTask.h"
 #include "Modbus.h"
 #include "telemetry.h"
 #include "ccmram.h"
 #include "poll_sched.h"
+#include "mb_write.h"
 #include "FreeRTOS.h"
 #include "task.h"
+#include "queue.h"
 #include "stm32f3xx_hal.h"
 #include <string.h>
 #include <stdio.h>
@@ -42,6 +52,13 @@
 #define MODBUS_DE_TIME      16u
 
 extern UART_HandleTypeDef huart1;
+
+#define MB_WRITE_QUEUE      8u      /* commands waiting for the bus */
+#define MB_WRITE_ATTEMPTS   3u
+
+static QueueHandle_t s_wq;
+static StaticQueue_t s_wq_cb;
+static uint8_t       s_wq_buf[MB_WRITE_QUEUE * sizeof(MbWrite)];
 
 static TaskHandle_t      s_task;
 static volatile uint16_t s_rx_size;   /* bytes delivered by the last RX event */
@@ -246,6 +263,8 @@ static void modbus_task(void *arg) {
     uint8_t rx_frame[64];
     static PollSched sched;                       /* RAM, not this stack */
     static uint16_t  fails[MODBUS_MAX_SLAVES];    /* consecutive failures per line */
+    static uint8_t   confirm[MODBUS_MAX_SLAVES];  /* written regs to publish after the read-back */
+    _Static_assert(MODBUS_MAX_REGS <= 8, "confirm[] holds one bit per register");
 
     /* Silence between two requests: the configured gap, never below t3.5. */
     uint32_t gap_us = cfg->modbus_poll_delay_ms * 1000u;
@@ -261,7 +280,7 @@ static void modbus_task(void *arg) {
     /* diagnostics: what preceded a failure, and 10-second totals */
     TickType_t prev_end = xTaskGetTickCount();
     uint8_t prev_id = 0;
-    uint32_t n_ok = 0, n_timeout = 0, n_uart = 0, n_bad = 0;
+    uint32_t n_ok = 0, n_timeout = 0, n_uart = 0, n_bad = 0, n_wr_ok = 0, n_wr_fail = 0;
 
     for (;;) {
         if (cfg->slave_count == 0) {
@@ -270,10 +289,57 @@ static void modbus_task(void *arg) {
         }
 
         uint32_t wait = 0;
-        int pick = sched_pick(&sched, xTaskGetTickCount(), &wait);
-        if (pick < 0) {
+        int pick;
+        MbWrite w;
+        if (xQueueReceive(s_wq, &w, 0) == pdTRUE) {
+            /* ---- write: ahead of all reads ---- */
+            const ModbusSlaveConfig *sl = &cfg->slaves[w.line];
+            Packet pkt;
+            uint8_t got = 0, attempt;
+            MbResult r = MB_TIMEOUT;
+            bool done = false, exception = false;
+            for (attempt = 1; attempt <= MB_WRITE_ATTEMPTS && !done && !exception; attempt++) {
+                memset(&pkt, 0, sizeof(pkt));
+                modbus_constructPacket(&pkt, w.id, w.function, w.address, w.value);
+                uint16_t v = w.value;
+                uint8_t tx_len = modbus_constructRawFrame(tx_frame, &pkt, &v);
+                uint32_t timeout_ms = cfg->modbus_timeout_ms +
+                                      ((uint32_t)(tx_len + 8u) * s_char_us + 999u) / 1000u;
+                wait_bus_quiet(gap_us);
+                r = transact(tx_frame, tx_len, rx_frame, 8u, timeout_ms, &got);
+                prev_end = xTaskGetTickCount();
+                prev_id = w.id;
+                if (r == MB_OK) {
+                    modbus_processReply(rx_frame, got, &pkt, NULL);
+                    done = pkt.successful_requests > 0u;
+                    exception = pkt.exception_errors > 0u;
+                }
+            }
+            attempt--;
+            const char *table = (w.function == 5u) ? "coil" : "holding";
+            unsigned shown = (w.function == 5u) ? (w.value ? 1u : 0u) : w.value;
+            if (done) {
+                n_wr_ok++;
+                confirm[w.line] |= (uint8_t)(1u << w.reg);
+                sched_poke(&sched, w.line, xTaskGetTickCount());
+                printf("[MB] Write slave %u %s %u = %u: OK%s\n", w.id, table, w.address, shown,
+                       attempt > 1u ? " (retried)" : "");
+            } else {
+                n_wr_fail++;
+                telem_mark_dirty(w.line, w.reg);   /* openHAB: back to the real state */
+                if (exception)
+                    printf("[MB] Write slave %u %s %u = %u: exception %u (slave refused)\n",
+                           w.id, table, w.address, shown, got >= 3u ? rx_frame[2] : 0u);
+                else
+                    printf("[MB] Write slave %u %s %u = %u: FAILED after %u attempts (%s)\n",
+                           w.id, table, w.address, shown, (unsigned)attempt,
+                           r == MB_OK ? "bad reply" : r == MB_TIMEOUT ? "timeout" :
+                           r == MB_TX_FAIL ? "TX failed" : "UART error");
+            }
+            (void)sl;
+        } else if ((pick = sched_pick(&sched, xTaskGetTickCount(), &wait)) < 0) {
             if (wait > pdMS_TO_TICKS(1000)) wait = pdMS_TO_TICKS(1000);   /* still report below */
-            vTaskDelay((TickType_t)wait);
+            (void)xQueuePeek(s_wq, &w, (TickType_t)wait);   /* a write ends the wait early */
         } else {
             uint8_t line = (uint8_t)pick;
             const ModbusSlaveConfig *sl = &cfg->slaves[line];
@@ -300,6 +366,9 @@ static void modbus_task(void *arg) {
                 modbus_processReply(rx_frame, got, &pkt, regs);
                 if (pkt.successful_requests > 0u) {
                     telem_update(line, regs, sl->reg_count);
+                    for (uint8_t i = 0; confirm[line] && i < sl->reg_count; i++)
+                        if (confirm[line] & (1u << i)) telem_mark_dirty(line, i);
+                    confirm[line] = 0;
                     n_ok++;
                 } else {
                     err = (pkt.exception_errors > 0u) ? "exception" : "bad reply";
@@ -342,11 +411,13 @@ static void modbus_task(void *arg) {
             report_at += pdMS_TO_TICKS(10000);
             uint32_t polls = 0;
             for (uint8_t i = 0; i < sched.count; i++) polls += sched.polls[i];
-            printf("[MB] 10 s: %lu polls/s (ok %lu, timeout %lu, uart err %lu, bad %lu), slots missed %lu\n",
+            printf("[MB] 10 s: %lu polls/s (ok %lu, timeout %lu, uart err %lu, bad %lu), slots missed %lu, "
+                   "writes ok %lu failed %lu\n",
                    (unsigned long)((polls - polls_reported) / 10u), (unsigned long)n_ok,
                    (unsigned long)n_timeout, (unsigned long)n_uart, (unsigned long)n_bad,
-                   (unsigned long)(sched.skipped - skipped_reported));
-            n_ok = n_timeout = n_uart = n_bad = 0;
+                   (unsigned long)(sched.skipped - skipped_reported),
+                   (unsigned long)n_wr_ok, (unsigned long)n_wr_fail);
+            n_ok = n_timeout = n_uart = n_bad = n_wr_ok = n_wr_fail = 0;
             if (sched.skipped != skipped_reported) {
                 printf("[MB] Bus overloaded: %lu polls/s done, %lu slots missed in 10 s -- lower the "
                        "rates, raise modbus_baud or shorten modbus_poll_delay_ms\n",
@@ -369,6 +440,7 @@ void ModbusTask_Start(const DeviceConfig *cfg) {
     s_bus_end_cyc = DWT->CYCCNT;
     s_bus_end_tick = xTaskGetTickCount();
     bus_configure(cfg);
+    s_wq = xQueueCreateStatic(MB_WRITE_QUEUE, sizeof(MbWrite), s_wq_buf, &s_wq_cb);
     s_task = xTaskCreateStatic(modbus_task, "modbus", MODBUS_TASK_STACK, (void *)cfg,
                                MODBUS_TASK_PRIO, s_stack, &s_tcb);
     if (s_task == NULL) {
@@ -382,4 +454,10 @@ void ModbusTask_Start(const DeviceConfig *cfg) {
         printf("[MB]   line %u: slave %u fc%u reg %u x%u every %lu ms\n", (unsigned)i,
                sl->id, sl->function, sl->start_reg, sl->reg_count, (unsigned long)sl->interval_ms);
     }
+}
+
+bool ModbusTask_SubmitWrite(const MbWrite *w)
+{
+    if (s_wq == NULL || s_task == NULL) return false;
+    return xQueueSend(s_wq, w, 0) == pdTRUE;
 }

@@ -40,6 +40,9 @@ void     telem_init(const DeviceConfig *cfg);
 void     telem_update(uint8_t line, const uint16_t *values, uint8_t n);
 /* (Re)connect to the broker: send the full state again. */
 void     telem_mark_all_dirty(void);
+/* Publish `line`/`reg` again even if unchanged (after a write, to show the
+ * real state). No effect before the line's first good read. */
+void     telem_mark_dirty(uint8_t line, uint8_t reg);
 /* The broker did not confirm the message for `line`/`reg` (PUBACK timeout). */
 void     telem_publish_failed(uint8_t line, uint8_t reg);
 bool     telem_has_pending(void);

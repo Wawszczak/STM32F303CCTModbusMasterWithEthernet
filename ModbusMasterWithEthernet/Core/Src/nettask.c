@@ -20,6 +20,7 @@
 #include "lwip/dhcp.h"
 #include "lwip/ip_addr.h"
 #include "lwip/apps/mqtt.h"
+#include "lwip/apps/mqtt_priv.h"   /* rx_buffer[0]: fixed header (retain flag) */
 #include "netif/ethernet.h"
 #include "lwip/prot/ethernet.h"
 #include "lwip/etharp.h"
@@ -33,6 +34,7 @@
 #include "config_parser.h"
 #include "ModbusTask.h"
 #include "telemetry.h"
+#include "mb_write.h"
 #include "ccmram.h"
 #include <string.h>
 #include <stdio.h>
@@ -113,13 +115,71 @@ static void status_cb(struct netif *netif) {
 /* -------------------------------------------------------------------------- */
 /* MQTT callbacks                                                              */
 /* -------------------------------------------------------------------------- */
-static void mqtt_incoming_data_cb(void *arg, const u8_t *data, u16_t len, u8_t flags) {
-    (void)arg; (void)data; (void)len; (void)flags;
-    /* RX data not used in monitoring-only mode */
-}
+/* Commands: <prefix>/<slave>/<table>/<register>/set -> Modbus write (mb_write.h).
+ * lwIP hands over the topic first, then the payload in one or more parts;
+ * both callbacks run in the tcpip thread, so plain statics are enough. */
+#define CMD_PAYLOAD_MAX 16u
+static MbWrite   gCmd;
+static MbwResult gCmdState = MBW_NOT_SET;
+static char      gCmdTopic[TELEM_TOPIC_MAX];
+static char      gCmdPayload[CMD_PAYLOAD_MAX];
+static u16_t     gCmdLen;
+static bool      gSubPending;
 
 static void mqtt_incoming_publish_cb(void *arg, const char *topic, u32_t tot_len) {
-    (void)arg; (void)topic; (void)tot_len;
+    (void)arg;
+    gCmdLen = 0;
+    snprintf(gCmdTopic, sizeof gCmdTopic, "%s", topic);
+    gCmdState = mbw_parse_topic(&gConfig, topic, &gCmd);
+    /* A retained command would run again on every reconnect (a relay
+     * switching after a power cut): only live commands are executed. lwIP
+     * keeps the PUBLISH fixed header in rx_buffer[0]; bit 0 = RETAIN. The
+     * broker sets it only when it replays a stored message after our
+     * (re)subscription -- a retained command published while we are
+     * connected arrives live, without the flag, and is executed. */
+    if (gCmdState != MBW_NOT_SET && (gMqtt->rx_buffer[0] & 0x01u)) {
+        printf("[MQTT] Ignoring retained command %s -- publish commands with retain off\r\n", topic);
+        gCmdState = MBW_NOT_SET;
+    } else if (gCmdState == MBW_OK && tot_len >= CMD_PAYLOAD_MAX) {
+        gCmdState = MBW_BAD_VALUE;
+    }
+}
+
+static void mqtt_incoming_data_cb(void *arg, const u8_t *data, u16_t len, u8_t flags) {
+    (void)arg;
+    if (gCmdState == MBW_OK) {
+        if ((u32_t)gCmdLen + len < CMD_PAYLOAD_MAX) {
+            memcpy(gCmdPayload + gCmdLen, data, len);
+            gCmdLen = (u16_t)(gCmdLen + len);
+        } else {
+            gCmdState = MBW_BAD_VALUE;
+        }
+    }
+    if (!(flags & MQTT_DATA_FLAG_LAST)) return;
+
+    MbwResult r = gCmdState;
+    gCmdState = MBW_NOT_SET;
+    if (r == MBW_NOT_SET) return;          /* not a command (or retained) */
+    if (r == MBW_OK) r = mbw_parse_value(gCmdPayload, gCmdLen, &gCmd);
+    if (r != MBW_OK) {
+        printf("[MQTT] Command %s rejected: %s\r\n", gCmdTopic, mbw_result_str(r));
+        return;
+    }
+    if (!ModbusTask_SubmitWrite(&gCmd))
+        printf("[MQTT] Command %s dropped: write queue full\r\n", gCmdTopic);
+}
+
+static void mqtt_sub_cb(void *arg, err_t result) {
+    (void)arg;
+    if (result == ERR_OK) printf("[MQTT] Subscribed to commands: %s/+/+/+/set\r\n", gConfig.mqtt_topic_prefix);
+    else { printf("[MQTT] Subscribe failed (%d), retrying\r\n", result); gSubPending = true; }
+}
+
+/* QoS 1: the broker keeps commands for us across short TCP drops. */
+static void subscribe_commands(void) {
+    static char filter[TELEM_TOPIC_MAX];
+    snprintf(filter, sizeof filter, "%s/+/+/+/set", gConfig.mqtt_topic_prefix);
+    gSubPending = mqtt_subscribe(gMqtt, filter, 1, mqtt_sub_cb, NULL) != ERR_OK;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -160,6 +220,7 @@ static void mqtt_pub_cb(void *arg, err_t result) {
 
 static void do_publish_pending(void *ctx) {
     (void)ctx;
+    if (gSubPending && gMqtt && mqtt_client_is_connected(gMqtt)) subscribe_commands();
     publish_pending();
 }
 
@@ -173,6 +234,7 @@ static void mqtt_conn_cb(mqtt_client_t *client, void *arg, mqtt_connection_statu
                gConfig.mqtt_broker, gConfig.mqtt_port);
         mqtt_set_inpub_callback(client, mqtt_incoming_publish_cb,
                                 mqtt_incoming_data_cb, NULL);
+        subscribe_commands();               /* before the publish burst takes every request slot */
         xEventGroupSetBits(gNetEvents, EVT_MQTT_CONN);
         /* Availability for openHAB; the broker publishes "offline" (LWT) if we vanish.
          * First request after connect: a slot is always free. */
@@ -406,7 +468,7 @@ static void NetTask(void *arg) {
         /* New Modbus values: publish them. PUBACKs keep the pipeline going on
          * their own (mqtt_pub_cb); this covers values that arrive while idle.
          * If the message is still queued, trycallback just fails: harmless. */
-        if (mqtt_connected && telem_has_pending())
+        if (mqtt_connected && (telem_has_pending() || gSubPending))
             (void)tcpip_callbackmsg_trycallback(gPublishMsg);
 
         /* Reconnect if link is up but MQTT is disconnected */

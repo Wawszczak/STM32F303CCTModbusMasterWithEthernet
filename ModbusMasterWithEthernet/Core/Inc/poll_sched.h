@@ -35,5 +35,9 @@ void sched_init(PollSched *s, const uint32_t *period, uint8_t count, uint32_t no
  * next deadline. */
 int sched_pick(const PollSched *s, uint32_t now, uint32_t *wait);
 
+/* Make `line` due at `now` (e.g. read back right after a write). Its cadence
+ * continues from this poll; not counted as a skipped slot. */
+void sched_poke(PollSched *s, uint8_t line, uint32_t now);
+
 /* `line` has been polled; `now` is the time the poll finished. */
 void sched_done(PollSched *s, uint8_t line, uint32_t now);

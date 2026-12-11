@@ -52,3 +52,11 @@ void sched_done(PollSched *s, uint8_t line, uint32_t now)
     }
     s->due[line] = next;
 }
+
+void sched_poke(PollSched *s, uint8_t line, uint32_t now)
+{
+    if (line >= s->count) return;
+    /* due now unless it already is: an overdue line keeps its earlier deadline
+     * (its priority), and sched_done then resumes the cadence from `now` */
+    if ((int32_t)(s->due[line] - now) > 0) s->due[line] = now;
+}

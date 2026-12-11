@@ -389,6 +389,60 @@ slave=30,1,0,8                 # wejścia cyfrowe: co 5 s (wartość domyślna)
 - Zadanie Modbus zużywa szczytowo 732 B z 1536 B stosu (pomiar przez SWD: wzorzec 0xA5 nadpisany w stosie w CCMRAM).
 - Jednorazowy `UART error` przy pierwszym zapytaniu po starcie był przepełnieniem USART przez blokadę `printf` (opis wyżej). Po poprawce: 6 startów, 9000/9000 poprawnych odpowiedzi.
 
+## 5e. Zapisy: MQTT → Modbus (2026-12-11)
+
+**Temat komendy** to temat wartości z dopisanym `/set`:
+```
+<prefix>/<slave>/<tabela>/<rejestr>/set      payload: wartość
+```
+
+| Tabela | Funkcja Modbus | Przyjmowane wartości |
+|---|---|---|
+| `coil` | FC5 (force single coil) | `0`/`1`, `ON`/`OFF`, `true`/`false`, `OPEN`/`CLOSED` |
+| `holding` | FC6 (preset single register) | `0`–`65535`, `-32768`–`-1` (int16), `ON`/`OFF` = 1/0, `12.0` = 12 |
+| `discrete`, `input` | — | tylko do odczytu, komenda odrzucona |
+
+**Zasady:**
+- Zapisać można tylko rejestr, który czyta któraś linia `slave=`: cewki z linii FC1, rejestry holding z linii FC3. Literówka w openHAB nie trafi więc w przypadkowy rejestr.
+- Zapis czeka w kolejce (8 komend) i wychodzi przed najbliższym odczytem, najwyżej jeden slot magistrali później. Przy 10 ms przerwy to ok. 20 ms.
+- Przy timeoucie albo błędzie UART zapis jest powtarzany, łącznie najwyżej 3 próby. Wyjątek od urządzenia (np. kod 2: niedozwolony adres) kończy zapis bez powtórek.
+- Po udanym zapisie linia z tym rejestrem jest od razu odczytywana. Rejestr jest publikowany nawet bez zmiany wartości, więc openHAB dostaje stan potwierdzony przez urządzenie.
+- Po nieudanym zapisie firmware publikuje ponownie bieżącą wartość. openHAB cofa wtedy stan, który założył po wysłaniu komendy (autoupdate).
+- **Komendy nie mogą być retained.** Komenda zachowana na brokerze, którą broker odtwarza po (ponownej) subskrypcji, jest ignorowana z wpisem w logu. Inaczej przekaźnik przełączałby się po każdym zaniku zasilania. Uwaga: komenda opublikowana jako retained, gdy urządzenie jest połączone, dociera bez flagi retain i **zostaje wykonana**. Tak działa MQTT 3.1.1.
+- Subskrypcja `<prefix>/+/+/+/set` z QoS 1, więc broker przechowuje komendy przy krótkich przerwach w połączeniu TCP.
+
+**Log:**
+```
+[MQTT] Subscribed to commands: modbus/0219002a0001/+/+/+/set
+[MB] Write slave 20 coil 0 = 1: OK
+[MB] Write slave 110 holding 16 = 1: exception 2 (slave refused)
+[MQTT] Command modbus/.../110/holding/25/set rejected: register not read by any slave= line
+[MQTT] Ignoring retained command modbus/.../110/holding/25/set -- publish commands with retain off
+[MB] 10 s: 50 polls/s (...), slots missed 0, writes ok 1 failed 0
+```
+
+**openHAB (Generic MQTT Thing) zamiast bindingu Modbus TCP.** Nazwy Itemów zostają, przepina się tylko kanały:
+```
+Thing mqtt:topic:f1_110 "MR-DI-4 110" (mqtt:broker:home) [
+    availabilityTopic="modbus/0219002a0001/status", payloadAvailable="online", payloadNotAvailable="offline" ] {
+  Channels:
+    Type contact : di1    [ stateTopic="modbus/0219002a0001/110/holding/16", on="1", off="0" ]
+    Type switch  : relay1 [ stateTopic="modbus/0219002a0001/20/coil/0",
+                            commandTopic="modbus/0219002a0001/20/coil/0/set", on="1", off="0" ]
+    Type number  : setp   [ stateTopic="modbus/0219002a0001/20/holding/100",
+                            commandTopic="modbus/0219002a0001/20/holding/100/set" ]
+}
+```
+Kanały MQTT w openHAB domyślnie publikują komendy z `retained=false`. Nie należy tego zmieniać.
+
+**Test na płytce (HIL, 2026-12-11):**
+- Subskrypcja działa.
+- Komendy do rejestru spoza konfiguracji, do tabeli `input`, z wartością `abc` i z wartością `70000` są odrzucane bez wysyłania czegokolwiek na magistralę.
+- Komenda retained odtworzona po restarcie jest ignorowana.
+- Zapis FC6 do MR-DI-4 (slave 110, rejestr 16) urządzenie odrzuciło wyjątkiem 2. Ścieżka wyjątku działa.
+- Odczyty bez zmian: 50 zapytań/s, 0 pominiętych.
+- **Nie sprawdzone na sprzęcie:** udany zapis z odczytem potwierdzającym. Potrzebne jest urządzenie z wyjściami (np. moduł przekaźników).
+
 ## 6. Ryzyka
 
 - **RAM**: 39 KB z 40 KB. Dodanie logów lub buforów do testów może przepełnić pamięć, dlatego logi testowe tylko w buildzie `Debug`.

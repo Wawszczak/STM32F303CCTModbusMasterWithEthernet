@@ -80,6 +80,11 @@ void telem_mark_all_dirty(void)
 
 void telem_publish_failed(uint8_t line, uint8_t reg)
 {
+    telem_mark_dirty(line, reg);
+}
+
+void telem_mark_dirty(uint8_t line, uint8_t reg)
+{
     if (s_cfg == NULL || line >= s_cfg->slave_count || reg >= s_cfg->slaves[line].reg_count) return;
     TELEM_LOCK();
     if (s_lines[line].valid) s_lines[line].dirty |= (RegMask)1u << reg;

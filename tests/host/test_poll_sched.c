@@ -136,6 +136,24 @@ static void zero_period_and_bad_line_safe(void)
     CHECK_EQ(sched_pick(&s, 0, &wait), 0);
 }
 
+static void poke_makes_line_due_now(void)
+{
+    PollSched s;
+    uint32_t p[2] = {1000, 1000};
+    sched_init(&s, p, 2, 0);
+    uint32_t wait;
+    sched_done(&s, 0, 1);
+    sched_done(&s, 1, 2);
+    CHECK_EQ(sched_pick(&s, 10, &wait), -1);
+    sched_poke(&s, 1, 10);
+    CHECK_EQ(sched_pick(&s, 10, &wait), 1);
+    sched_done(&s, 1, 11);
+    CHECK_EQ(s.skipped, 0);
+    CHECK_EQ(sched_pick(&s, 11, &wait), -1);   /* not polled again right away */
+    sched_poke(&s, 5, 11);                     /* bad line: ignored */
+    CHECK_EQ(sched_pick(&s, 11, &wait), -1);
+}
+
 int main(void)
 {
     RUN(all_due_at_start_in_order);
@@ -146,5 +164,6 @@ int main(void)
     RUN(slow_line_not_starved_by_fast_ones);
     RUN(tick_wraparound);
     RUN(zero_period_and_bad_line_safe);
+    RUN(poke_makes_line_due_now);
     TEST_MAIN_END();
 }
