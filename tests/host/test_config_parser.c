@@ -218,6 +218,113 @@ static void slave_deadband_optional(void)
     CHECK_EQ(c.slaves[2].deadband, 0);
 }
 
+static void bus_settings_defaults_and_file(void)
+{
+    DeviceConfig c;
+    CHECK_EQ(parse("mqtt_broker=1.2.3.4\nslave=1,3,0,1\n", &c), 0);
+    CHECK_EQ(c.modbus_baud, 115200);
+    CHECK_EQ(c.modbus_parity, 'N');
+    CHECK_EQ(c.modbus_stop_bits, 1);
+    CHECK_EQ(c.modbus_poll_interval_ms, 1000);
+    CHECK_EQ(c.slaves[0].interval_ms, 1000);
+
+    const char *s =
+        "mqtt_broker=1.2.3.4\n"
+        "modbus_baud=9600\n"
+        "modbus_parity=even\n"
+        "modbus_stop_bits=2\n"
+        "slave=1,3,0,1\n";
+    CHECK_EQ(parse(s, &c), 0);
+    CHECK_EQ(c.modbus_baud, 9600);
+    CHECK_EQ(c.modbus_parity, 'E');
+    CHECK_EQ(c.modbus_stop_bits, 2);
+    CHECK_EQ(parse("mqtt_broker=1.2.3.4\nmodbus_parity=O\nslave=1,3,0,1\n", &c), 0);
+    CHECK_EQ(c.modbus_parity, 'O');
+}
+
+static void bad_bus_settings_keep_defaults(void)
+{
+    DeviceConfig c;
+    const char *s =
+        "mqtt_broker=1.2.3.4\n"
+        "modbus_baud=9601\n"               /* not a standard rate */
+        "modbus_baud=-9600\n"
+        "modbus_baud=99999999999\n"
+        "modbus_parity=mark\n"
+        "modbus_stop_bits=1.5\n"
+        "slave=1,3,0,1\n";
+    CHECK_EQ(parse(s, &c), 0);
+    CHECK_EQ(c.modbus_baud, 115200);
+    CHECK_EQ(c.modbus_parity, 'N');
+    CHECK_EQ(c.modbus_stop_bits, 1);
+}
+
+static void poll_interval_units(void)
+{
+    DeviceConfig c;
+    const char *s =
+        "mqtt_broker=1.2.3.4\n"
+        "slave=1,3,0,1,,20Hz\n"           /* empty deadband, own rate */
+        "slave=2,3,0,1,0,5s\n"
+        "slave=3,3,0,1,10,250ms\n"
+        "slave=4,3,0,1,0,750\n"
+        "slave=5,3,0,1,0,2min\n"
+        "slave=6,3,0,1,0,3HZ\n"            /* rounded: 333 ms */
+        "slave=7,3,0,1\n"                  /* global default, set below */
+        "slave=8,3,0,1,5\n"
+        "modbus_poll_interval=2s\n";
+    CHECK_EQ(parse(s, &c), 0);
+    CHECK_EQ(c.slave_count, 8);
+    CHECK_EQ(c.slaves[0].interval_ms, 50);
+    CHECK_EQ(c.slaves[0].deadband, 0);
+    CHECK_EQ(c.slaves[1].interval_ms, 5000);
+    CHECK_EQ(c.slaves[2].interval_ms, 250);
+    CHECK_EQ(c.slaves[2].deadband, 10);
+    CHECK_EQ(c.slaves[3].interval_ms, 750);
+    CHECK_EQ(c.slaves[4].interval_ms, 120000);
+    CHECK_EQ(c.slaves[5].interval_ms, 333);
+    CHECK_EQ(c.slaves[6].interval_ms, 2000);
+    CHECK_EQ(c.slaves[7].interval_ms, 2000);
+    CHECK_EQ(c.slaves[7].deadband, 5);
+}
+
+static void bad_intervals_rejected(void)
+{
+    DeviceConfig c;
+    const char *s =
+        "mqtt_broker=1.2.3.4\n"
+        "modbus_poll_interval=200Hz\n"     /* 5 ms: faster than 100 Hz */
+        "modbus_poll_interval=2h\n"
+        "slave=1,3,0,1,0,5ms\n"            /* below 10 ms: line skipped */
+        "slave=2,3,0,1,0,0Hz\n"
+        "slave=3,3,0,1,0,fast\n"
+        "slave=4,3,0,1,0,2s,extra\n"
+        "slave=5,3,0,1,0,61min\n"
+        "slave=6,3,0,1,0,1h\n"              /* unit not supported */
+        "slave=7,3,0,1,0,100Hz\n";         /* exactly 10 ms: ok */
+    CHECK_EQ(parse(s, &c), 0);
+    CHECK_EQ(c.modbus_poll_interval_ms, 1000);
+    CHECK_EQ(c.slave_count, 1);
+    CHECK_EQ(c.slaves[0].id, 7);
+    CHECK_EQ(c.slaves[0].interval_ms, 10);
+}
+
+static void slave_fields_strict(void)
+{
+    DeviceConfig c;
+    const char *s =
+        "mqtt_broker=1.2.3.4\n"
+        "slave= 9 , 3 , 0 , 2 \n"          /* spaces around fields are fine */
+        "slave=1,3,0\n"                    /* too few */
+        "slave=1,3x,0,1\n"
+        "slave=,3,0,1\n"
+        "slave=1,3,0,1,-1\n";
+    CHECK_EQ(parse(s, &c), 0);
+    CHECK_EQ(c.slave_count, 1);
+    CHECK_EQ(c.slaves[0].id, 9);
+    CHECK_EQ(c.slaves[0].reg_count, 2);
+}
+
 int main(void)
 {
     RUN(full_config_lf);
@@ -235,5 +342,10 @@ int main(void)
     RUN(timing_and_qos_from_file);
     RUN(bad_timing_and_qos_keep_defaults);
     RUN(slave_deadband_optional);
+    RUN(bus_settings_defaults_and_file);
+    RUN(bad_bus_settings_keep_defaults);
+    RUN(poll_interval_units);
+    RUN(bad_intervals_rejected);
+    RUN(slave_fields_strict);
     TEST_MAIN_END();
 }

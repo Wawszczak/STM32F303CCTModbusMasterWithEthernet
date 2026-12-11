@@ -74,6 +74,27 @@ if ((Test-Path $subdirMk) -and (Test-Path $objList)) {
     }
 }
 
+# The same staleness for preprocessor symbols: the generated subdir.mk files
+# carry the -D flags of the last IDE build. Bring STM32_THREAD_SAFE_STRATEGY
+# in line with .cproject; a change needs a clean build, since make does not
+# track flags.
+$cproject = Join-Path $project '.cproject'
+if (Test-Path $cproject) {
+    $m = [regex]::Match((Get-Content $cproject -Raw), 'STM32_THREAD_SAFE_STRATEGY=(\d)')
+    if ($m.Success) {
+        $want = $m.Value
+        foreach ($f in Get-ChildItem $buildDir -Recurse -Filter subdir.mk) {
+            $t = Get-Content $f.FullName -Raw
+            $u = $t -replace 'STM32_THREAD_SAFE_STRATEGY=\d', $want
+            if ($u -ne $t) {
+                [IO.File]::WriteAllText($f.FullName, $u)
+                $Clean = $true
+            }
+        }
+        if ($Clean) { Write-Host "subdir.mk: synced $want from .cproject (clean build)" }
+    }
+}
+
 # ---------------------------------------------------------------- build
 $sw = [Diagnostics.Stopwatch]::StartNew()
 Push-Location $buildDir
@@ -125,7 +146,7 @@ $inc = @('Core/Inc','Drivers/STM32F3xx_HAL_Driver/Inc','Drivers/STM32F3xx_HAL_Dr
          'Drivers/CMSIS/Device/ST/STM32F3xx/Include','Drivers/CMSIS/Include','Core/ThreadSafe') |
        ForEach-Object { "-I$project/$_" }
 $common = @('-mcpu=cortex-m4','-mthumb','-mfpu=fpv4-sp-d16','-mfloat-abi=hard','-std=gnu11','--specs=nano.specs',
-            '-DDEBUG','-DUSE_HAL_DRIVER','-DSTM32F303xC','-DSTM32_THREAD_SAFE_STRATEGY=2',
+            '-DDEBUG','-DUSE_HAL_DRIVER','-DSTM32F303xC','-DSTM32_THREAD_SAFE_STRATEGY=1',
             '-fsyntax-only','-Wall','-Wextra','-Wshadow','-Wformat=2','-Wno-unused-parameter') + $inc
 
 $lintWarn = @()

@@ -21,6 +21,98 @@ static const char *ltrim(const char *s) {
     return s;
 }
 
+/* Strict unsigned decimal: digits only, no sign; *end points after them. */
+static bool parse_uint(const char *s, const char **end, uint32_t *out) {
+    uint32_t v = 0;
+    const char *p = s;
+    while (*p >= '0' && *p <= '9') {
+        if (v > 429496728u) return false;          /* would overflow */
+        v = v * 10u + (uint32_t)(*p - '0');
+        p++;
+    }
+    if (p == s) return false;
+    *end = p;
+    *out = v;
+    return true;
+}
+
+static bool ieq(const char *a, const char *b) {     /* ASCII case-insensitive equality */
+    for (; *a && *b; a++, b++) {
+        char ca = (*a >= 'A' && *a <= 'Z') ? (char)(*a + 32) : *a;
+        char cb = (*b >= 'A' && *b <= 'Z') ? (char)(*b + 32) : *b;
+        if (ca != cb) return false;
+    }
+    return *a == *b;
+}
+
+/* "250", "250ms", "5s", "2min", "20Hz" -> milliseconds within the allowed range */
+static bool parse_interval(const char *s, uint32_t *ms) {
+    const char *u;
+    uint32_t v;
+    if (!parse_uint(s, &u, &v)) return false;
+    uint32_t r;
+    if (*u == '\0' || ieq(u, "ms"))    r = v;
+    else if (ieq(u, "s"))              r = (v <= MODBUS_INTERVAL_MAX_MS / 1000u) ? v * 1000u : 0u;
+    else if (ieq(u, "min"))            r = (v <= MODBUS_INTERVAL_MAX_MS / 60000u) ? v * 60000u : 0u;
+    else if (ieq(u, "hz"))             r = (v > 0u) ? (1000u + v / 2u) / v : 0u;   /* rounded */
+    else return false;
+    if (r < MODBUS_INTERVAL_MIN_MS || r > MODBUS_INTERVAL_MAX_MS) return false;
+    *ms = r;
+    return true;
+}
+
+static bool valid_baud(uint32_t b) {
+    static const uint32_t ok[] = {1200u, 2400u, 4800u, 9600u, 14400u, 19200u,
+                                  38400u, 57600u, 115200u, 230400u};
+    for (unsigned i = 0; i < sizeof(ok) / sizeof(ok[0]); i++)
+        if (ok[i] == b) return true;
+    return false;
+}
+
+/* Split "a, b,,c" in place on ',' into trimmed fields. Returns the field count
+ * (max_fields + 1 if there are too many). Empty fields are "". */
+static int split_fields(char *s, char **f, int max_fields) {
+    int n = 0;
+    for (;;) {
+        char *comma = strchr(s, ',');
+        if (comma) *comma = '\0';
+        if (n == max_fields) return max_fields + 1;
+        rtrim(s);
+        f[n++] = (char *)ltrim(s);
+        if (!comma) return n;
+        s = comma + 1;
+    }
+}
+
+/* One "slave=" value; returns false if the line must be skipped. */
+static bool parse_slave(char *val, ModbusSlaveConfig *sl) {
+    char *f[6];
+    int n = split_fields(val, f, 6);
+    if (n < 4 || n > 6) return false;
+    uint32_t id, func, start, count, deadband = 0, interval = 0;
+    const char *e;
+    if (!parse_uint(f[0], &e, &id) || *e) return false;
+    if (!parse_uint(f[1], &e, &func) || *e) return false;
+    if (!parse_uint(f[2], &e, &start) || *e) return false;
+    if (!parse_uint(f[3], &e, &count) || *e) return false;
+    if (n >= 5 && f[4][0] != '\0' && (!parse_uint(f[4], &e, &deadband) || *e)) return false;
+    if (n == 6 && f[5][0] != '\0' && !parse_interval(f[5], &interval)) return false;
+    /* Only read functions 1-4: ModbusTask polls with no write buffer, so a
+     * write function here would send garbage write frames to the slave. */
+    if (id < 1u || id > 247u || func < 1u || func > 4u ||
+        count < 1u || count > MODBUS_MAX_REGS || start + count - 1u > 0xFFFFu ||
+        deadband > 0xFFFFu)
+        return false;
+    sl->id          = (uint8_t)id;
+    sl->function    = (uint8_t)func;
+    sl->start_reg   = (uint16_t)start;
+    sl->reg_count   = (uint8_t)count;
+    /* coils / discrete inputs are 0/1: any change matters */
+    sl->deadband    = (func >= 3u) ? (uint16_t)deadband : 0u;
+    sl->interval_ms = interval;                       /* 0 = global default, filled in later */
+    return true;
+}
+
 int config_parse(const char *buf, uint16_t len, DeviceConfig *cfg) {
     memset(cfg, 0, sizeof(*cfg));
     cfg->mqtt_port = 1883;  /* MQTT standard default */
@@ -28,6 +120,10 @@ int config_parse(const char *buf, uint16_t len, DeviceConfig *cfg) {
     cfg->mqtt_retain = MQTT_RETAIN_DEFAULT;
     cfg->modbus_poll_delay_ms = MODBUS_POLL_DELAY_DEFAULT_MS;
     cfg->modbus_timeout_ms = MODBUS_TIMEOUT_DEFAULT_MS;
+    cfg->modbus_poll_interval_ms = MODBUS_INTERVAL_DEFAULT_MS;
+    cfg->modbus_baud = MODBUS_BAUD_DEFAULT;
+    cfg->modbus_parity = MODBUS_PARITY_DEFAULT;
+    cfg->modbus_stop_bits = MODBUS_STOP_BITS_DEFAULT;
 
     char line[128];
     uint16_t pos = 0;
@@ -91,30 +187,38 @@ int config_parse(const char *buf, uint16_t len, DeviceConfig *cfg) {
                         strncpy(cfg->mqtt_topic_prefix, val,
                                 sizeof(cfg->mqtt_topic_prefix) - 1u);
 
-                    } else if (strcmp(key, "slave") == 0 &&
-                               cfg->slave_count < MODBUS_MAX_SLAVES) {
-                        int id = 0, func = 0, start = 0, count = 0, deadband = 0;
-                        /* Only read functions 1-4: ModbusTask polls with no
-                         * write buffer, so a write function here would send
-                         * garbage write frames to the slave. */
-                        int fields = sscanf(val, "%d,%d,%d,%d,%d", &id, &func, &start, &count, &deadband);
-                        if ((fields == 4 || fields == 5) &&
-                            deadband >= 0 && deadband <= 0xFFFF &&
-                            id > 0 && id <= 247 &&
-                            func >= 1 && func <= 4 &&
-                            count > 0 && count <= MODBUS_MAX_REGS &&
-                            start >= 0 && start + count - 1 <= 0xFFFF) {
-                            ModbusSlaveConfig *sl = &cfg->slaves[cfg->slave_count];
-                            sl->id        = (uint8_t)id;
-                            sl->function  = (uint8_t)func;
-                            sl->start_reg = (uint16_t)start;
-                            sl->reg_count = (uint8_t)count;
-                            /* coils / discrete inputs are 0/1: any change matters */
-                            sl->deadband  = (func >= 3) ? (uint16_t)deadband : 0u;
+                    } else if (strcmp(key, "modbus_baud") == 0) {
+                        uint32_t v;
+                        const char *e;
+                        if (parse_uint(val, &e, &v) && *e == '\0' && valid_baud(v))
+                            cfg->modbus_baud = v;
+                        else
+                            printf("[CFG] Bad %s: %s, keeping %lu\n", key, val, (unsigned long)cfg->modbus_baud);
+
+                    } else if (strcmp(key, "modbus_parity") == 0) {
+                        if (ieq(val, "N") || ieq(val, "none"))      cfg->modbus_parity = 'N';
+                        else if (ieq(val, "E") || ieq(val, "even")) cfg->modbus_parity = 'E';
+                        else if (ieq(val, "O") || ieq(val, "odd"))  cfg->modbus_parity = 'O';
+                        else printf("[CFG] Bad %s: %s (N/E/O)\n", key, val);
+
+                    } else if (strcmp(key, "modbus_stop_bits") == 0) {
+                        if (strcmp(val, "1") == 0 || strcmp(val, "2") == 0)
+                            cfg->modbus_stop_bits = (uint8_t)(val[0] - '0');
+                        else
+                            printf("[CFG] Bad %s: %s (1 or 2)\n", key, val);
+
+                    } else if (strcmp(key, "modbus_poll_interval") == 0) {
+                        if (!parse_interval(val, &cfg->modbus_poll_interval_ms))
+                            printf("[CFG] Bad %s: %s (10ms-1h, e.g. 500ms, 5s, 20Hz)\n", key, val);
+
+                    } else if (strcmp(key, "slave") == 0) {
+                        if (cfg->slave_count >= MODBUS_MAX_SLAVES)
+                            printf("[CFG] More than %u slave lines, ignoring: %s\n",
+                                   (unsigned)MODBUS_MAX_SLAVES, val);
+                        else if (parse_slave((char *)val, &cfg->slaves[cfg->slave_count]))
                             cfg->slave_count++;
-                        } else {
+                        else
                             printf("[CFG] Bad slave line: %s\n", val);
-                        }
                     }
                 }
             }
@@ -134,8 +238,17 @@ int config_parse(const char *buf, uint16_t len, DeviceConfig *cfg) {
         return -1;
     }
 
-    printf("[CFG] Loaded: broker=%s:%u qos=%u retain=%u, %u slaves, poll gap %u ms, timeout %u ms, prefix=%s\n",
+    /* lines without their own interval follow modbus_poll_interval, wherever
+     * in the file that key appears */
+    for (uint8_t i = 0; i < cfg->slave_count; i++)
+        if (cfg->slaves[i].interval_ms == 0u)
+            cfg->slaves[i].interval_ms = cfg->modbus_poll_interval_ms;
+
+    printf("[CFG] Loaded: broker=%s:%u qos=%u retain=%u, %u slaves, bus %lu 8%c%u, "
+           "interval %lu ms, gap %u ms, timeout %u ms, prefix=%s\n",
            cfg->mqtt_broker, cfg->mqtt_port, cfg->mqtt_qos, cfg->mqtt_retain, cfg->slave_count,
+           (unsigned long)cfg->modbus_baud, cfg->modbus_parity, cfg->modbus_stop_bits,
+           (unsigned long)cfg->modbus_poll_interval_ms,
            cfg->modbus_poll_delay_ms, cfg->modbus_timeout_ms,
            cfg->mqtt_topic_prefix[0] ? cfg->mqtt_topic_prefix : "(none)");
     return 0;

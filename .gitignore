@@ -21,3 +21,14 @@
 
 # host unit-test build output
 tests/host/build/
+
+# HIL: local settings, venv, results and raw captures
+tools/hil/.venv/
+tools/hil/config.json
+tools/hil/results/
+__pycache__/
+*.pcap
+*.pcapng
+
+# per-device TFTP configs (home network addresses)
+device-configs/

@@ -120,7 +120,7 @@ Każdy test zwraca: PASS/FAIL, log UART, pcap, czas trwania. Raport w `test-resu
 | E1 | `tools/build.ps1`, flagi ostrzeżeń, raport rozmiaru | nie |
 | E2 | testy hosta (Unity) + mock KSZ8851 | nie |
 | E3 | migracja do CMake (odtwarzalny build bez IDE) | nie |
-| E4 | runner HIL (pytest): flash, UART, DHCP/TFTP, tshark; testy H0–H5 | tak |
+| E4 | runner HIL (`tools/hil`, sekcja 5c): flash, reset, watchdog, UART, mirror + tshark, MQTT; H0–H6 na realnej sieci | tak (gotowe do uruchomienia) |
 | E5 | MQTT + Modbus sim; H6–H8 | tak + RS485 |
 | E6 | H9–H10, nocny soak; opcjonalnie self-hosted CI | tak |
 
@@ -223,7 +223,7 @@ Błędy, które to pogarszały (poprawione, patrz „Stan po poprawkach” niże
 - Firmware trzyma ostatnią wartość każdego rejestru, a nie kolejkę zmian, więc nic nie przepada przy przepełnieniu. Wartość jest uznana za wysłaną dopiero, gdy klient MQTT przyjmie wiadomość. Wiadomość odrzucona (brak slotu), niepotwierdzona przez brokera (brak PUBACK) albo nadpisana nowszą wartością w trakcie jest wysyłana ponownie. Rejestry są obsługiwane po kolei w kółko, więc żaden nie czeka w nieskończoność.
 - Brak `malloc` przy publikacji: wiadomość do wątku tcpip jest przygotowana raz (`tcpip_callbackmsg_new`), co usuwa wyciek pamięci. Kolejne wysyłki ruszają od razu po PUBACK, a nie tylko co 100 ms.
 - Odbiór Modbus przez przerwanie (`HAL_UARTEx_ReceiveToIdle_IT`), uzbrojony zaraz po nadaniu, bez `vTaskDelay(2)`, bez aktywnego czekania. Odpowiedź wyjątku (5 B) jest kończona na ciszy linii i logowana jako wyjątek z kodem.
-- Nowe klucze w pliku konfiguracyjnym (wartość błędna lub poza zakresem zostaje zalogowana, przyjmowany jest domyślny): `modbus_poll_delay_ms` (2–60000, domyślnie 5), `modbus_timeout_ms` (10–5000, domyślnie 500), `mqtt_qos` (0/1, domyślnie 1), `mqtt_retain` (0/1, domyślnie 0).
+- Nowe klucze w pliku konfiguracyjnym (wartość błędna lub poza zakresem zostaje zalogowana, przyjmowany jest domyślny): `modbus_poll_delay_ms` (2–60000, domyślnie 5), `modbus_timeout_ms` (10–5000, domyślnie 500), `mqtt_qos` (0/1, domyślnie 1), `mqtt_retain` (0/1, domyślnie 1).
 - Testy hosta: `test_telemetry.c` (11 przypadków) i 3 nowe przypadki konfiguracji. Odbiór przez przerwanie wymaga sprawdzenia na sprzęcie.
 
 Szacunek po poprawkach (t_s 3 ms, przerwa 5 ms): odpytanie ok. 10,5 ms, cykl 16 × 8 ok. 170 ms, czyli ok. **6 odświeżeń/s**.
@@ -255,6 +255,139 @@ Bridge mqtt:broker:plant "Broker" [ host="192.168.77.1", port=1883 ] {
 - **Strefa nieczułości**: opcjonalne 5. pole linii `slave=<id>,<fc>,<start>,<n>,<próg>` (tylko FC3/FC4). Rejestr jest wysyłany, gdy różni się od ostatnio wysłanej wartości o co najmniej próg. Różnica jest liczona modulo 65536, więc działa dla rejestrów ze znakiem i bez znaku. Drobne wahania się nie kumulują, ale wolny dryf w końcu zostanie wysłany. Po każdym (ponownym) połączeniu z brokerem i tak wysyłany jest pełny, aktualny stan.
 
 Nadal otwarte: limit 8 rejestrów na linię (`MODBUS_MAX_REGS`). Podniesienie go do 29 wymaga ok. 0,7 KB RAM więcej, więc najpierw przeniesienia buforów do CCMRAM.
+
+## 5c. Testy sprzętowe na realnej sieci (`tools/hil`, 2026-12-11)
+
+Zamiast izolowanej sieci z sekcji 3.3 testy działają w prawdziwej domowej sieci IoT:
+
+- **Płytka i port lustrzany:** płytka jest w podsieci IoT, a przełącznik kopiuje (port mirroring) jej port na kartę Ethernet laptopa. Kopiowany jest tylko ruch z tej podsieci. Karta laptopa na tym porcie tylko odbiera i nie potrzebuje adresu IP.
+- **Broker MQTT:** laptop łączy się z nim przez Wi-Fi, które jest routowane do sieci IoT.
+- **Serwery:** DHCP, TFTP i broker są produkcyjne, nie symulowane.
+
+Ustawienie `device_subnet` w `config.json` sprawdza, czy adres z DHCP leży w podsieci IoT. Z nagrania `dump7` wynika podsieć 192.0.2.192/26: płytka .237, serwer DHCP/TFTP .194.
+
+```
+ laptop ── USB: ST-LINK (SWD + NRST)    → flash, reset, odczyt UID, halt
+        ── USB: USB-UART (USART2 PA2)   → log [BOOT]/[NET]/[KSZ]/[CFG]/[MQTT]/[MB], znaczniki czasu
+        ── Ethernet: port mirror        → dumpcap (filtr: MAC płytki, ARP, DHCP) → tshark
+        ── Wi-Fi → router → sieć IoT    → subskrypcja <prefix>/# na brokerze (paho-mqtt)
+```
+
+**Python:** skrypt używa własnego środowiska `tools/hil/.venv` (Python 3.14, `pyserial`, `paho-mqtt`). Inne instalacje Pythona na laptopie nie są używane ani modyfikowane. `tools\hil.ps1` tworzy to środowisko przy pierwszym uruchomieniu.
+
+**Użycie:**
+
+| Polecenie | Co robi |
+|---|---|
+| `tools\hil.ps1 detect` | pokazuje, co jest podłączone: ST-LINK, port COM, karta do nagrywania i jej łącze, plik ELF |
+| `tools\hil.ps1 run` | flash i weryfikacja, potem start aż do połączenia z MQTT; sprawdzenie brokera i nagrania z portu lustrzanego |
+| `tools\hil.ps1 run boot resets:20 watchdog soak:30` | pełny przebieg |
+| `tools\hil.ps1 run --no-flash soak:600` | długi test na firmware, który już jest na płytce |
+| `tools\hil.ps1 analyze dump7.pcapng -v` | analiza istniejącego nagrania |
+
+Lokalne ustawienia trzymamy w `tools/hil/config.json`: kopia `config.example.json`, poza gitem. Port COM, karta i MAC są wykrywane automatycznie. MAC jest liczony z UID odczytanego przez SWD, tak samo jak w `mac_from_uid()`. Do podania zostaje tylko `mqtt_broker`.
+
+Wyniki trafiają do `tools/hil/results/<data>/` (poza gitem): `report.txt`, `uart.log`, `capture.pcapng`, `pcap_summary.txt`, `mqtt.log` i kopia ELF.
+
+**Reset i watchdog SP706:**
+
+- **Flashowanie** łączy się z resetem (`mode=UR`, linia NRST z ST-LINK). Rdzeń zatrzymuje się, zanim firmware skonfiguruje PB5. Wejście WDI pływa, więc SP706 jest nieaktywny przez całe programowanie. Jeśli NRST nie jest podłączone, skrypt raz przełącza się na `mode=NORMAL` (reset systemowy przez SWD) i zapisuje to w raporcie.
+- **Zwykły reset** to `-rst` (reset systemowy). Firmware sam resetuje KSZ8851.
+- **Scenariusz `watchdog`** zatrzymuje rdzeń bez resetu (`-halt`, `mode=HOTPLUG`) i ma dwa etapy:
+  1. IWDG działa. Oczekiwany reset po ok. 0,4 s, w logu `RST: IWDG`. W STM32 reset wewnętrzny też ściąga NRST, więc obok IWDG pojawia się flaga `PIN`.
+  2. IWDG zamrożony bitem `DBGMCU_APB1_FZ.DBG_IWDG_STOP`. Działa już tylko SP706: oczekiwany reset po ok. 1,6 s, w logu sama flaga `RST: PIN`. Bit kasuje dopiero reset po włączeniu zasilania. Bez zatrzymanego debuggera nic nie zmienia.
+- **Zimny start** (flaga POR) wymaga sterowanego zasilania. Na razie go nie ma.
+
+**Sprawdzane kryteria (scenariusze H0–H6 z sekcji 3.4 na realnej sieci):**
+
+- **Log UART:** kolejne etapy z limitami czasu:
+  - `[BOOT] RST:` do 5 s,
+  - `[KSZ] CIDER=0x887x` do 5 s,
+  - `[KSZ] SPI clock` do 5 s,
+  - `[NET] DHCP bound` do 40 s,
+  - `[CFG] Loaded` do 30 s,
+  - `[MQTT] Connected` do 20 s.
+- **Brak błędów krytycznych w logu:** `[ASSERT]`, `[OVERFLOW]`, `HardFault`, `Halting`, `resetting`.
+- **Broker:** `<prefix>/status = online` i co najmniej jedna wartość `<prefix>/<slave>/<tabela>/<rejestr>` w ciągu 30 s.
+- **Nagranie z portu lustrzanego:**
+  - DHCP przypisuje adres;
+  - TFTP pobiera plik bez błędu;
+  - `CONNACK rc=0`;
+  - każde zapytanie ARP o nasz adres dostaje odpowiedź w < 50 ms;
+  - brak retransmisji TCP z płytki.
+- **Soak:** brak restartów i rozłączeń MQTT. Raport liczy timeouty i wyjątki Modbus, błędy SPI KSZ i ponowne wysyłki MQTT, a także liczbę wartości na sekundę i liczbę tematów.
+
+**Sprawdzone bez sprzętu:**
+
+- **Analiza nagrań:** analizator `tshark` poprawnie czyta stare nagrania `dump5/7/8/9.pcapng`. Widać w nich znany błąd odbioru sprzed poprawki RELEASE (e853ce2): odpowiedzi ARP spóźnione o 0,5–5,6 s albo ich brak (0/39 w dump8) oraz powtarzany blok 1 TFTP. Kryterium „ARP < 50 ms” wykryłoby ten błąd automatycznie.
+- **Scenariusze:** logika była sprawdzona na symulowanej płytce (`loop://` zamiast portu COM, sztuczny ST-LINK). Obejmowało to start, 3 resety, oba etapy watchdoga i wykrycie komunikatu `resetting`.
+- **Nadal niesprawdzone (wymaga sprzętu):**
+  - czy `STM32_Programmer_CLI -halt` zostawia rdzeń zatrzymany po rozłączeniu,
+  - podłączenie NRST,
+  - realne czasy,
+  - subskrypcja na prawdziwym brokerze.
+
+## 5d. Magistrala i częstotliwość odpytywania w konfiguracji TFTP (2026-12-11)
+
+**Skąd ta zmiana:** pierwszy test na płytce pokazał, że magistrala była odpytywana bez przerwy. Gdy kończyła się jedna wymiana, firmware po 5 ms wysyłał następne zapytanie, czyli ok. 100 razy na sekundę przy jednym slavie. Prędkość 115200 8N1 była wpisana na stałe w kodzie.
+
+**Teraz** ustawienia magistrali i częstotliwość odpytywania każdej linii `slave=` pochodzą z pliku `<MAC>.cfg`.
+
+| Klucz | Wartości | Domyślnie |
+|---|---|---|
+| `modbus_baud` | 1200, 2400, 4800, 9600, 14400, 19200, 38400, 57600, 115200, 230400 | 115200 |
+| `modbus_parity` | `N`/`E`/`O` (też `none`/`even`/`odd`) | N |
+| `modbus_stop_bits` | 1 lub 2 | 1 |
+| `modbus_poll_interval` | jak często czytać linię, która nie ma własnej częstotliwości: `250`, `250ms`, `5s`, `2min`, `20Hz`; od 10 ms (100 Hz) do 1 h | 1s |
+| `modbus_poll_delay_ms` | minimalna cisza na magistrali między dwoma zapytaniami. Firmware nigdy nie schodzi poniżej odstępu 3,5 znaku wymaganego przez RTU: ok. 4 ms przy 9600 Bd, 1,75 ms powyżej 19200 Bd. | 5 |
+| `modbus_timeout_ms` | czas na odpowiedź. Firmware dolicza czas, jaki sama odpowiedź zajmuje na magistrali, co ma znaczenie przy niskich prędkościach. | 500 |
+| `slave=id,fc,start,n[,deadband[,interval]]` | 6. pole to częstotliwość tej linii; puste pole zostawia wartość domyślną | — |
+
+Wartości domyślne magistrali to 115200 8N1, tak jak dotąd. Dzięki temu działające instalacje nie wymagają zmian. Sama specyfikacja Modbus przyjmuje jako domyślne 19200 8E1.
+
+Przykład:
+
+```
+modbus_baud=19200
+modbus_parity=E
+modbus_poll_interval=5s        # domyślnie: raz na 5 s
+slave=110,3,16,4,,20Hz         # licznik energii: 20 razy na sekundę, bez deadbandu
+slave=12,4,0,2,10,1s           # temperatury: co sekundę, publikacja przy zmianie >= 10
+slave=30,1,0,8                 # wejścia cyfrowe: co 5 s (wartość domyślna)
+```
+
+**Harmonogram** (`Core/Src/poll_sched.c`, testy w `tests/host/test_poll_sched.c`) wybiera spośród linii, których termin minął, tę najbardziej spóźnioną:
+
+- Gdy nic nie jest do odczytu, zadanie śpi i magistrala jest cicha.
+- Linie trzymają stały rytm: wolna odpowiedź nie przesuwa kolejnych terminów.
+- Gdy suma żądanych częstotliwości przekracza możliwości magistrali, linie dzielą ją po równo (round-robin). Zaległe odczyty przepadają, zamiast odczytywać tę samą linię kilka razy z rzędu. Co 10 s w logu pojawia się `[MB] Bus overloaded: N poll slots missed`.
+- Przy odczycie co 50 ms brakujący slave dawałby 20 linii błędów na sekundę. Dlatego w logu jest tylko pierwszy błąd, potem co setny i informacja o powrocie: `[MB] Slave 110 answering again after N failures`.
+- Przy starcie log wypisuje magistralę i plan:
+  ```
+  [MB] polling 1 slave line(s), bus 115200 8N1
+  [MB]   line 0: slave 110 fc3 reg 16 x4 every 1000 ms
+  ```
+
+**Wydajność (zmierzona na MR-DI-4, 115200 Bd, 4 rejestry):** jedna wymiana trwa ok. 7 ms: 1,8 ms transmisji na linii i ok. 5 ms odpowiedzi urządzenia. Do tego dochodzi cisza między zapytaniami (`modbus_poll_delay_ms`). Firmware odmierza ją licznikiem cykli procesora od końca odpowiedzi, więc nie dokłada zaokrąglenia do ticka.
+
+| `modbus_poll_delay_ms` | Wynik na 7 × MR-DI-4 |
+|---|---|
+| 5 | timeout na mniej więcej co 7. zapytaniu: MR-DI-4 nie odbiera zapytania wysłanego 5 ms po odpowiedzi innego urządzenia |
+| 10 | 0 timeoutów w 15 000 zapytań |
+| 20 | 0 timeoutów, ale tylko ok. 35 zapytań/s |
+
+**Zasada dla MR-DI-4:** najwyżej 5 urządzeń po 10 Hz na jedną magistralę, przerwa 10 ms, timeout 100 ms. Daje to 50 zapytań/s przy ok. 85 % zajętości magistrali. HIL (5 min): 50 zapytań/s, 0 timeoutów, 0 pominiętych odczytów.
+
+**Diagnostyka w logu:**
+- Co 10 s: `[MB] 10 s: N polls/s (ok A, timeout B, uart err C, bad D), slots missed E`. `slots missed` > 0 oznacza, że magistrala nie nadąża za skonfigurowanymi częstotliwościami.
+- Przy błędzie: ile bajtów odpowiedzi przyszło, poprzednie urządzenie, cisza przed zapytaniem, flagi błędów USART (1 parzystość, 2 szum, 4 ramka, 8 przepełnienie) i czas od końca nadawania.
+
+**Blokady newlib (`STM32_THREAD_SAFE_STRATEGY=1`, `Core/ThreadSafe/stm32_lock_user.h`):** strategia 2 z CubeIDE blokowała `printf` przez `__disable_irq()` na czas całej linii logu (ok. 9 ms przy 115200 Bd). Przerwanie USART1 nie zdążało odczytać bajtów i przy każdym starcie pierwsze zapytanie kończyło się przepełnieniem (`usart err 0x8`). Teraz w zadaniu blokada wstrzymuje tylko przełączanie zadań (`vTaskSuspendAll`), a przerwania działają. `tools/build.ps1` przenosi tę definicję z `.cproject` do makefile'i w `Debug/` i wtedy robi czysty build.
+
+**Wynik na płytce** (HIL, 2026-12-11):
+- Slave 110 jest odczytywany raz na sekundę, a test daje PASS 11/11.
+- Zadanie Modbus zużywa szczytowo 732 B z 1536 B stosu (pomiar przez SWD: wzorzec 0xA5 nadpisany w stosie w CCMRAM).
+- Jednorazowy `UART error` przy pierwszym zapytaniu po starcie był przepełnieniem USART przez blokadę `printf` (opis wyżej). Po poprawce: 6 startów, 9000/9000 poprawnych odpowiedzi.
 
 ## 6. Ryzyka
 

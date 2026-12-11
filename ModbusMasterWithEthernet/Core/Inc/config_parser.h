@@ -15,15 +15,26 @@
  *   mqtt_topic_prefix=<str>   (optional)
  *   mqtt_qos=<0|1>            (default 1)
  *   mqtt_retain=<0|1>         (default 1)
- *   modbus_poll_delay_ms=<n>  gap after each reply, 2-60000 (default 5)
- *   modbus_timeout_ms=<n>     reply deadline, 10-5000 (default 500)
+ *   modbus_baud=<n>           1200 2400 4800 9600 14400 19200 38400 57600 115200 230400
+ *                             (default 115200)
+ *   modbus_parity=<N|E|O>     also none/even/odd (default N)
+ *   modbus_stop_bits=<1|2>    (default 1)
+ *   modbus_poll_interval=<t>  how often a slave line is read when the line does
+ *                             not say (default 1s); <t> is "250", "250ms", "5s",
+ *                             "2min" or "20Hz", 10 ms (100 Hz) to 1 h
+ *   modbus_poll_delay_ms=<n>  minimum bus silence between two requests, 2-60000
+ *                             (default 5; never below the 3.5-character RTU gap)
+ *   modbus_timeout_ms=<n>     reply deadline, 10-5000 (default 500), on top of
+ *                             the time the frames themselves take on the wire
  *       out-of-range or malformed values are logged and the default is kept
- *   slave=<id>,<func>,<start_reg>,<reg_count>[,<deadband>]
+ *   slave=<id>,<func>,<start_reg>,<reg_count>[,<deadband>[,<interval>]]
  *       id 1-247, func 1-4 (read functions only), reg_count 1-MODBUS_MAX_REGS,
  *       start_reg + reg_count - 1 <= 65535; invalid lines are skipped.
  *       deadband 0-65535 (default 0, FC3/FC4 only): a register is published
  *       when it differs from the last published value by >= deadband
  *       (modulo 65536, so it works for signed and unsigned registers)
+ *       interval: as modbus_poll_interval; an empty field keeps the default,
+ *       e.g. slave=110,3,16,4,,20Hz
  *
  * Lines beginning with '#' are ignored.
  */

@@ -18,7 +18,7 @@ LWIP_SRC := $(addprefix $(LWIP)/core/, init.c def.c inet_chksum.c ip.c mem.c mem
 NETSIM_CFLAGS := -std=gnu11 -g -O1 -Wall -Wno-unused-parameter -Wno-address $(SAN) -DT_TIMEOUT_S=120 \
                  -Inetsim -Istubs -I. -I$(LWIP)/include -I$(INC)
 
-TESTS := test_config_parser test_modbus test_dhcp_options test_ksz8851 test_telemetry netsim
+TESTS := test_config_parser test_poll_sched test_modbus test_dhcp_options test_ksz8851 test_telemetry netsim
 
 all: run
 
@@ -27,6 +27,8 @@ $(OUT):
 
 $(OUT)/test_config_parser: test_config_parser.c $(SRC)/config_parser.c test.h | $(OUT)
 	$(CC) $(CFLAGS) -o $@ test_config_parser.c $(SRC)/config_parser.c
+$(OUT)/test_poll_sched: test_poll_sched.c $(SRC)/poll_sched.c $(INC)/poll_sched.h test.h | $(OUT)
+	$(CC) $(CFLAGS) -o $@ test_poll_sched.c $(SRC)/poll_sched.c
 $(OUT)/test_modbus: test_modbus.c $(SRC)/Modbus.c test.h | $(OUT)
 	$(CC) $(CFLAGS) -o $@ test_modbus.c $(SRC)/Modbus.c
 $(OUT)/test_dhcp_options: test_dhcp_options.c $(SRC)/dhcp_options.c test.h | $(OUT)

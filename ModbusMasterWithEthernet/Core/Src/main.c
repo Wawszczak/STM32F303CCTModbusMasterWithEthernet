@@ -123,6 +123,15 @@ int main(void)
   MX_IWDG_Init();
   MX_CRC_Init();
   /* USER CODE BEGIN 2 */
+  /* USART1 (Modbus RTU) must not wait behind the KSZ8851 SPI DMA and EXTI
+   * interrupts: it has to read each received byte within one character
+   * (87 us at 115200 Bd) or the USART overruns. CubeMX puts them all on
+   * priority 5; move the Ethernet ones to 6 so USART1 preempts them. Both
+   * levels are numerically >= configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY,
+   * so the FreeRTOS FromISR calls in those handlers stay legal. */
+  HAL_NVIC_SetPriority(DMA1_Channel4_IRQn, 6, 0);
+  HAL_NVIC_SetPriority(DMA1_Channel5_IRQn, 6, 0);
+  HAL_NVIC_SetPriority(EXTI0_IRQn, 6, 0);
   /* EthInt EXTI disabled — NetTask not running during LED blink test */
   HAL_NVIC_DisableIRQ(EXTI0_IRQn);
 

@@ -1,0 +1,15 @@
+{
+  "_comment": "Copy to config.json (git-ignored) and adjust. Empty values = auto-detect / skip.",
+  "programmer_cli": "",
+  "stlink_serial": "",
+  "connect_mode": "UR",
+  "uart_port": "auto",
+  "uart_baud": 115200,
+  "capture_interface": "Ethernet",
+  "device_mac": "",
+  "mqtt_broker": "",
+  "mqtt_port": 1883,
+  "mqtt_prefix": "",
+  "expect_tftp": true,
+  "device_subnet": ""
+}
