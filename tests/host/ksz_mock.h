@@ -46,6 +46,8 @@ typedef struct {
     int rx_overflow;                 /* frames dropped: RXQ (12 KB) full */
     int rx_accepted;                 /* frames stored in RXQ */
     int spi_corrupted_reads;         /* register reads garbled by the SI model */
+    int tx_dma_meminc_on_read;       /* FIFO read with TX DMA walking memory */
+    int tx_dma_meminc_left_off;      /* other transfer with TX DMA MemInc still off */
     uint32_t rxq_peak_bytes;
     uint64_t dma_ns;                 /* total time spent in SPI DMA */
 } MockStats;

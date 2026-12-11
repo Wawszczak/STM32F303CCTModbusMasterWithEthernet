@@ -246,6 +246,14 @@ Bridge mqtt:broker:plant "Broker" [ host="192.168.77.1", port=1883 ] {
 }
 ```
 
+**Pamięć i przepustowość MQTT (2026-12-11, druga runda):**
+- Bufor `dummy_tx` (1600 B) przy odczycie FIFO KSZ zastąpiony jednym bajtem. Na czas odczytu kanał TX DMA (DMA1_Channel5) ma wyłączone przesuwanie adresu (MINC), a po odczycie bit jest przywracany, także po błędzie. Mock w testach hosta modeluje ten bit i sprawdza, czy jest poprawnie przełączany.
+- Nowa sekcja `.ccmbss` w CCMRAM (makro `CCM_BSS` w `ccmram.h`), zerowana w `Reset_Handler`, bez obrazu we flash. Są w niej: sterta lwIP (`LWIP_RAM_HEAP_POINTER`, powiększona do 4 KB), `gConfig`, bufor pliku konfiguracyjnego (1 KB) i tablica telemetrii. Wszystkie te dane obsługuje tylko procesor, bo DMA nie ma dostępu do CCMRAM. Bufor odbiorczy ramek w rx_task zostaje w zwykłym RAM-ie.
+- `build.ps1` raportuje osobno RAM i CCMRAM. Wcześniej narzędzie `size` doliczało CCMRAM do RAM.
+- Wynik: RAM **33,1 KB (81%)** zamiast 39,5 KB (96%), CCMRAM 6,1 KB z 8 KB, FLASH 57,3%.
+- `MQTT_REQ_MAX_IN_FLIGHT` 4 → 8, czyli dwa razy więcej niepotwierdzonych publikacji QoS 1 naraz.
+- **Strefa nieczułości**: opcjonalne 5. pole linii `slave=<id>,<fc>,<start>,<n>,<próg>` (tylko FC3/FC4). Rejestr jest wysyłany, gdy różni się od ostatnio wysłanej wartości o co najmniej próg. Różnica jest liczona modulo 65536, więc działa dla rejestrów ze znakiem i bez znaku. Drobne wahania się nie kumulują, ale wolny dryf w końcu zostanie wysłany. Po każdym (ponownym) połączeniu z brokerem i tak wysyłany jest pełny, aktualny stan.
+
 Nadal otwarte: limit 8 rejestrów na linię (`MODBUS_MAX_REGS`). Podniesienie go do 29 wymaga ok. 0,7 KB RAM więcej, więc najpierw przeniesienia buforów do CCMRAM.
 
 ## 6. Ryzyka

@@ -52,6 +52,8 @@ static void check_protocol_clean(void)
     CHECK_EQ(mock_stats.fifo_access_without_start, 0);
     CHECK_EQ(mock_stats.start_cleared_partial_read, 0);
     CHECK_EQ(mock_stats.releases_on_empty_queue, 0);
+    CHECK_EQ(mock_stats.tx_dma_meminc_on_read, 0);
+    CHECK_EQ(mock_stats.tx_dma_meminc_left_off, 0);
 }
 
 /* ------------------------------------------------------------------ cases */
@@ -220,6 +222,8 @@ static void dma_failure_discards_frame_and_recovers(void)
     int len = ksz_rx_frame(rxbuf, sizeof rxbuf);
     CHECK_EQ(len, 60);
     CHECK_EQ(rxbuf[0], 0x20);
+    CHECK_EQ(mock_stats.tx_dma_meminc_left_off, 0);   /* restored on the failure path too */
+    CHECK_EQ(mock_stats.tx_dma_meminc_on_read, 0);
 }
 
 static void irq_mask_unmask(void)

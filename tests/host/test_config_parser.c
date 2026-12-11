@@ -201,6 +201,23 @@ static void bad_timing_and_qos_keep_defaults(void)
     CHECK_EQ(c.modbus_timeout_ms, MODBUS_TIMEOUT_DEFAULT_MS);
 }
 
+static void slave_deadband_optional(void)
+{
+    DeviceConfig c;
+    const char *s =
+        "mqtt_broker=1.2.3.4\n"
+        "slave=1,3,0,2\n"
+        "slave=2,4,10,2,50\n"
+        "slave=3,1,0,8,7\n"                /* coils: deadband ignored */
+        "slave=4,3,0,1,70000\n"            /* out of range: line rejected */
+        "slave=5,3,0,1,-1\n";
+    CHECK_EQ(parse(s, &c), 0);
+    CHECK_EQ(c.slave_count, 3);
+    CHECK_EQ(c.slaves[0].deadband, 0);
+    CHECK_EQ(c.slaves[1].deadband, 50);
+    CHECK_EQ(c.slaves[2].deadband, 0);
+}
+
 int main(void)
 {
     RUN(full_config_lf);
@@ -217,5 +234,6 @@ int main(void)
     RUN(timing_and_qos_defaults);
     RUN(timing_and_qos_from_file);
     RUN(bad_timing_and_qos_keep_defaults);
+    RUN(slave_deadband_optional);
     TEST_MAIN_END();
 }

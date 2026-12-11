@@ -10,8 +10,9 @@
  *   Payload: decimal value, e.g. "1234" (coil/discrete: "0" or "1")
  *   Availability: <prefix>/status = "online" / "offline" (retained, LWT)
  *
- * Only values that changed since the last publish are sent; after every
- * (re)connect the full state is sent again.
+ * Only values that changed since the last publish are sent (by at least the
+ * line's deadband, if set); after every (re)connect the full state is sent
+ * again, including values that moved by less than the deadband.
  *
  * Replaces the per-register change queue: that queue (32 entries) overflowed
  * on the first read of up to 128 values and lost them for good.

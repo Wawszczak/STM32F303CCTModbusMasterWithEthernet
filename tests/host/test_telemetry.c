@@ -207,6 +207,52 @@ static void out_of_range_ignored(void)
     CHECK(!telem_has_pending());
 }
 
+static void set1(uint16_t v) { telem_update(0, &v, 1); }
+
+/* deadband 5: small wobble is held back, drift adds up against the last
+ * *published* value, and the full state on reconnect still has the latest. */
+static void deadband_suppresses_small_changes(void)
+{
+    setup(1, 1);
+    cfg.slaves[0].deadband = 5;
+    set1(100);
+    CHECK_EQ(telem_publish_pending(fake_publish, NULL), 1);    /* first read always */
+    set1(103); set1(97); set1(104);
+    CHECK(!telem_has_pending());
+    set1(105);                                                 /* 5 away from 100 */
+    CHECK_EQ(telem_publish_pending(fake_publish, NULL), 1);
+    CHECK_STR(log_[1].payload, "105");
+    set1(108);                                                 /* 3 from 105: held */
+    CHECK(!telem_has_pending());
+    telem_mark_all_dirty();
+    CHECK_EQ(telem_publish_pending(fake_publish, NULL), 1);
+    CHECK_STR(log_[2].payload, "108");
+}
+
+static void deadband_handles_signed_and_wrapping_values(void)
+{
+    setup(1, 1);
+    cfg.slaves[0].deadband = 5;
+    set1(0xFFFE);                                              /* -2 */
+    telem_publish_pending(fake_publish, NULL);
+    set1(2);                                                   /* -2 -> 2: 4 apart */
+    CHECK(!telem_has_pending());
+    set1(3);                                                   /* 5 apart */
+    CHECK(telem_has_pending());
+    telem_publish_pending(fake_publish, NULL);
+    set1(0x8003);                                              /* far away either way */
+    CHECK(telem_has_pending());
+}
+
+static void deadband_zero_publishes_every_change(void)
+{
+    setup(1, 1);
+    set1(10);
+    telem_publish_pending(fake_publish, NULL);
+    set1(11);
+    CHECK(telem_has_pending());
+}
+
 int main(void)
 {
     RUN(one_topic_per_register_with_plain_number);
@@ -220,5 +266,8 @@ int main(void)
     RUN(broker_not_confirming_resends_value);
     RUN(reconnect_resends_full_state_but_not_unread_lines);
     RUN(out_of_range_ignored);
+    RUN(deadband_suppresses_small_changes);
+    RUN(deadband_handles_signed_and_wrapping_values);
+    RUN(deadband_zero_publishes_every_change);
     TEST_MAIN_END();
 }

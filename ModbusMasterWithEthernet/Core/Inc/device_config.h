@@ -24,6 +24,8 @@ typedef struct {
     uint8_t  function;
     uint16_t start_reg;
     uint8_t  reg_count;
+    uint16_t deadband;   /* FC3/FC4: publish only when a value moved >= this far
+                          * from the last published one; 0 = every change */
 } ModbusSlaveConfig;
 
 /* Defaults and limits for the optional timing/QoS keys (config_parser.h) */

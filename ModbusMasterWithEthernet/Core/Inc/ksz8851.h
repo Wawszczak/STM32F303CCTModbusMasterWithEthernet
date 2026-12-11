@@ -11,6 +11,10 @@ extern "C" {
 // ---- Board bindings (your IOC) ----
 extern SPI_HandleTypeDef hspi2;
 #define KSZ_SPI                        hspi2
+/* FIFO reads clock out one repeated filler byte: the SPI TX DMA channel
+ * (hdma_spi2_tx, MemInc on for normal transmits) must not walk memory. */
+#define KSZ_SPI_TX_DMA_MEMINC_OFF()    CLEAR_BIT(KSZ_SPI.hdmatx->Instance->CCR, DMA_CCR_MINC)
+#define KSZ_SPI_TX_DMA_MEMINC_ON()     SET_BIT(KSZ_SPI.hdmatx->Instance->CCR, DMA_CCR_MINC)
 
 #define KSZ_CS_GPIO_Port               GPIOB   // PB12 repurposed as GPIO (Software NSS)
 #define KSZ_CS_Pin                     GPIO_PIN_12

@@ -20,4 +20,6 @@
  * Pool *counts* (PBUF_POOL_SIZE, MEMP_NUM_*) stay exactly as in the firmware. */
 #undef  MEM_ALIGNMENT
 #define MEM_ALIGNMENT          8
+/* lwIP's own ram_heap instead of the firmware's CCM-RAM array */
+#undef  LWIP_RAM_HEAP_POINTER
 #endif

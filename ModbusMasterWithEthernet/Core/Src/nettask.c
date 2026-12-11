@@ -33,6 +33,7 @@
 #include "config_parser.h"
 #include "ModbusTask.h"
 #include "telemetry.h"
+#include "ccmram.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdbool.h>
@@ -60,7 +61,9 @@ static struct netif       gnetif;
 static EventGroupHandle_t gNetEvents;
 static mqtt_client_t     *gMqtt;
 static ip_addr_t          gBrokerIp;
-static DeviceConfig       gConfig;
+static DeviceConfig       gConfig CCM_BSS;
+/* lwIP heap (LWIP_RAM_HEAP_POINTER in lwipopts.h), CPU-only -> CCM-RAM */
+unsigned char lwip_ram_heap[LWIP_RAM_HEAP_BYTES] __attribute__((aligned(MEM_ALIGNMENT))) CCM_BSS;
 static char               gMqttClientId[32];
 /* Guards against firing mqtt_client_connect() again while a previous attempt
  * is still outstanding. Only touched from tcpip-thread context (do_mqtt_connect
@@ -325,7 +328,7 @@ static void NetTask(void *arg) {
     tftp_server_str[sizeof(tftp_server_str) - 1u] = '\0';
 
     /* ---- Fetch config via TFTP, retry up to TFTP_MAX_RETRIES times ---- */
-    static uint8_t cfg_buf[1024];
+    static uint8_t cfg_buf[1024] CCM_BSS;   /* filled by tftp_client by memcpy, not DMA */
     int cfg_len = 0;
     for (uint8_t attempt = 0; attempt < TFTP_MAX_RETRIES; attempt++) {
         HAL_IWDG_Refresh(&hiwdg);

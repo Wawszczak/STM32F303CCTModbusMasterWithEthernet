@@ -99,12 +99,22 @@ function Get-RegionKB([string]$name) {
     if ($ld -match "(?m)^\s*$name\s*\([^)]*\)\s*:\s*ORIGIN\s*=\s*\S+,\s*LENGTH\s*=\s*(\d+)K") { return [int]$Matches[1] }
     return $null
 }
-$flashKB = Get-RegionKB 'FLASH'; $ramKB = Get-RegionKB 'RAM'
-$size = (& arm-none-eabi-size $elf | Select-Object -Last 1).Trim() -split '\s+'
-$text = [int]$size[0]; $data = [int]$size[1]; $bss = [int]$size[2]
-$flashUsed = $text + $data; $ramUsed = $data + $bss
+$flashKB = Get-RegionKB 'FLASH'; $ramKB = Get-RegionKB 'RAM'; $ccmKB = Get-RegionKB 'CCMRAM'
+# Per section, by run address: 0x08.. FLASH, 0x20.. RAM, 0x10.. CCMRAM.
+# Initialised RAM/CCM sections (.data, .ccmram) also occupy FLASH (load image).
+$flashUsed = 0; $ramUsed = 0; $ccmUsed = 0
+foreach ($line in (& arm-none-eabi-size -A $elf)) {
+    if ($line -notmatch '^(\.\S+)\s+(\d+)\s+(\d+)') { continue }
+    $sec = $Matches[1]; $sz = [int64]$Matches[2]; $addr = [int64]$Matches[3]
+    if     ($addr -ge 0x08000000 -and $addr -lt 0x10000000) { $flashUsed += $sz }
+    elseif ($addr -ge 0x20000000 -and $addr -lt 0x30000000) { $ramUsed += $sz; if ($sec -eq '.data') { $flashUsed += $sz } }
+    elseif ($addr -ge 0x10000000 -and $addr -lt 0x20000000) { $ccmUsed += $sz; if ($sec -eq '.ccmram') { $flashUsed += $sz } }
+}
 "{0,-6} {1,8:N0} B / {2,4} KB  ({3,5:N1} %)" -f 'FLASH', $flashUsed, $flashKB, (100.0 * $flashUsed / ($flashKB * 1024)) | Write-Host
 "{0,-6} {1,8:N0} B / {2,4} KB  ({3,5:N1} %)  [static; FreeRTOS heap included in bss]" -f 'RAM', $ramUsed, $ramKB, (100.0 * $ramUsed / ($ramKB * 1024)) | Write-Host
+if ($ccmKB) {
+    "{0,-6} {1,8:N0} B / {2,4} KB  ({3,5:N1} %)  [CPU-only: no DMA]" -f 'CCMRAM', $ccmUsed, $ccmKB, (100.0 * $ccmUsed / ($ccmKB * 1024)) | Write-Host
+}
 
 # ---------------------------------------------------------------- lint (Core/Src only)
 if ($NoLint) { exit 0 }

@@ -8,7 +8,12 @@ typedef enum { HAL_OK = 0, HAL_ERROR, HAL_BUSY, HAL_TIMEOUT } HAL_StatusTypeDef;
 typedef enum { GPIO_PIN_RESET = 0, GPIO_PIN_SET } GPIO_PinState;
 typedef struct { int id; } GPIO_TypeDef;
 typedef struct { uint32_t BaudRatePrescaler; } SPI_InitTypeDef;
-typedef struct { int id; SPI_InitTypeDef Init; } SPI_HandleTypeDef;
+typedef struct { uint32_t CCR; } DMA_Channel_TypeDef;
+typedef struct { DMA_Channel_TypeDef *Instance; } DMA_HandleTypeDef;
+typedef struct { int id; SPI_InitTypeDef Init; DMA_HandleTypeDef *hdmatx; } SPI_HandleTypeDef;
+#define DMA_CCR_MINC        0x80u
+#define SET_BIT(r, b)       ((r) |= (b))
+#define CLEAR_BIT(r, b)     ((r) &= ~(b))
 #define SPI_BAUDRATEPRESCALER_2   0x00u
 #define SPI_BAUDRATEPRESCALER_4   0x08u
 #define SPI_BAUDRATEPRESCALER_8   0x10u

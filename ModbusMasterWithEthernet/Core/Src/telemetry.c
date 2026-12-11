@@ -2,6 +2,7 @@
  * telemetry.c — see telemetry.h
  */
 #include "telemetry.h"
+#include "ccmram.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -17,13 +18,14 @@ typedef uint32_t RegMask;   /* one bit per register of a line */
 _Static_assert(MODBUS_MAX_REGS <= 32, "RegMask too small");
 
 typedef struct {
-    uint16_t values[MODBUS_MAX_REGS];
+    uint16_t values[MODBUS_MAX_REGS];     /* latest read */
+    uint16_t published[MODBUS_MAX_REGS];  /* last value the MQTT client accepted */
     RegMask  dirty;      /* not yet accepted by the MQTT client */
     bool     valid;      /* at least one good read */
 } TelemLine;
 
 static const DeviceConfig *s_cfg;
-static TelemLine s_lines[MODBUS_MAX_SLAVES];
+static TelemLine s_lines[MODBUS_MAX_SLAVES] CCM_BSS;
 /* Round-robin position, so one refused value cannot starve the rest. */
 static uint8_t   s_next_line, s_next_reg;
 
@@ -32,6 +34,16 @@ static RegMask all_regs(uint8_t line)
     uint8_t n = s_cfg->slaves[line].reg_count;
     if (n > MODBUS_MAX_REGS) n = MODBUS_MAX_REGS;
     return (n >= 32u) ? 0xFFFFFFFFu : ((1u << n) - 1u);
+}
+
+/* Worth publishing? Distance is taken modulo 65536, so -1 -> 1 (0xFFFF -> 0x0001)
+ * is 2 for a signed register, and a counter wrapping 65535 -> 0 is 1. */
+static bool moved(uint16_t cur, uint16_t pub, uint16_t deadband)
+{
+    if (deadband == 0u) return cur != pub;
+    uint16_t d = (uint16_t)(cur - pub);
+    if (d > 0x8000u) d = (uint16_t)(0u - d);
+    return d >= deadband;
 }
 
 void telem_init(const DeviceConfig *cfg)
@@ -46,12 +58,12 @@ void telem_update(uint8_t line, const uint16_t *values, uint8_t n)
     if (s_cfg == NULL || line >= s_cfg->slave_count) return;
     if (n > MODBUS_MAX_REGS) n = MODBUS_MAX_REGS;
     TelemLine *l = &s_lines[line];
+    uint16_t db = s_cfg->slaves[line].deadband;
     TELEM_LOCK();
     for (uint8_t i = 0; i < n; i++) {
-        if (!l->valid || l->values[i] != values[i]) {
-            l->values[i] = values[i];
+        l->values[i] = values[i];
+        if (!l->valid || moved(values[i], l->published[i], db))
             l->dirty |= (RegMask)1u << i;
-        }
     }
     l->valid = true;
     TELEM_UNLOCK();
@@ -140,7 +152,9 @@ int telem_publish_pending(telem_publish_fn fn, void *arg)
             sent++;
 
             TELEM_LOCK();
-            if (s_lines[line].values[reg] == value)    /* else: newer value, send again */
+            s_lines[line].published[reg] = value;
+            /* a newer value that moved far enough meanwhile: send again */
+            if (!moved(s_lines[line].values[reg], value, s_cfg->slaves[line].deadband))
                 s_lines[line].dirty &= ~bit;
             TELEM_UNLOCK();
         }

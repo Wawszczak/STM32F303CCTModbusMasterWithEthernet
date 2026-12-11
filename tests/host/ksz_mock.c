@@ -27,7 +27,9 @@
 #define TXQCR_TXQE    0x0001
 
 GPIO_TypeDef stub_gpioa, stub_gpiob;
-SPI_HandleTypeDef hspi2;
+static DMA_Channel_TypeDef spi2_tx_ch;
+static DMA_HandleTypeDef   hdma_spi2_tx = { &spi2_tx_ch };
+SPI_HandleTypeDef hspi2 = { .hdmatx = &hdma_spi2_tx };
 IWDG_HandleTypeDef hiwdg;
 
 MockStats   mock_stats;
@@ -78,6 +80,7 @@ void mock_reset(void)
     cs_low = 0; xfer = X_NONE;
     reg_reads = 0;
     hspi2.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_8;   /* as MX_SPI2_Init */
+    spi2_tx_ch.CCR = DMA_CCR_MINC;                             /* as HAL_SPI_MspInit */
     mock_spi_hz = 4500000u;
     regs[R_CIDER / 2] = 0x8872;
     regs[R_P1SR / 2]  = 0x0020;            /* link good */
@@ -280,12 +283,22 @@ HAL_StatusTypeDef HAL_SPI_Init(SPI_HandleTypeDef *h)
     mock_spi_hz = HAL_RCC_GetPCLK1Freq() >> (1u + (h->Init.BaudRatePrescaler >> 3));
     return HAL_OK;
 }
+static void check_meminc_restored(void)
+{
+    if (!(spi2_tx_ch.CCR & DMA_CCR_MINC)) mock_stats.tx_dma_meminc_left_off++;
+}
 HAL_StatusTypeDef HAL_SPI_Transmit(SPI_HandleTypeDef *h, uint8_t *tx, uint16_t n, uint32_t to)
-{ (void)h; (void)to; spi_run(tx, NULL, n); return HAL_OK; }
+{ (void)h; (void)to; if (n > 1) check_meminc_restored(); spi_run(tx, NULL, n); return HAL_OK; }
 HAL_StatusTypeDef HAL_SPI_TransmitReceive(SPI_HandleTypeDef *h, uint8_t *tx, uint8_t *rx, uint16_t n, uint32_t to)
-{ (void)h; (void)to; spi_run(tx, rx, n); return HAL_OK; }
+{ (void)h; (void)to; check_meminc_restored(); spi_run(tx, rx, n); return HAL_OK; }
 HAL_StatusTypeDef HAL_SPI_TransmitReceive_DMA(SPI_HandleTypeDef *h, uint8_t *tx, uint8_t *rx, uint16_t n)
 {
+    if ((spi2_tx_ch.CCR & DMA_CCR_MINC) && n > 1) mock_stats.tx_dma_meminc_on_read++;
+    static uint8_t repeated[MOCK_FRAME_MAX + 64];
+    if (!(spi2_tx_ch.CCR & DMA_CCR_MINC) && n <= sizeof repeated) {  /* DMA re-reads one byte */
+        memset(repeated, tx[0], n);
+        tx = repeated;
+    }
     if (dma_fail_next) { dma_fail_next = 0; spi_run(tx, rx, (uint16_t)(n / 2)); return HAL_ERROR; }
     uint64_t t0 = mock_now_ns;
     spi_run(tx, rx, n);

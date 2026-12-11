@@ -15,7 +15,14 @@
 // --- Memory and buffer settings ---
 // STM32F303CCT6 has 40 KB RAM; keep LwIP pools tight.
 #define MEM_ALIGNMENT                   4
-#define MEM_SIZE                        (3*1024)   // LwIP heap: 3 KB
+#define MEM_SIZE                        (4*1024)   // LwIP heap: 4 KB, in CCM-RAM (below)
+/* The heap lives in CCM-RAM (nettask.c, lwip_ram_heap): only the CPU touches
+ * it -- TX goes out by blocking SPI, RX DMA targets rx_task's own buffer. */
+#define LWIP_RAM_HEAP_POINTER           lwip_ram_heap
+#define LWIP_RAM_HEAP_BYTES             (MEM_SIZE + 64)   /* + 2 struct mem + alignment slack */
+#ifndef __ASSEMBLER__
+extern unsigned char lwip_ram_heap[];
+#endif
 #define MEMP_NUM_PBUF                   8
 #define PBUF_POOL_SIZE                  6          // 6 × 1520 = 9120 bytes
 #define PBUF_POOL_BUFSIZE               1520
@@ -113,7 +120,7 @@ void dhcp_option_hook(struct netif *, struct dhcp *, uint8_t, struct dhcp_msg *,
 
 // --- If using the lwIP contrib MQTT client, you may want: ---
 #define MQTT_OUTPUT_RINGBUF_SIZE      512
-#define MQTT_REQ_MAX_IN_FLIGHT        4
+#define MQTT_REQ_MAX_IN_FLIGHT        8     // 16 B each, in the client (lwIP heap)
 #define MQTT_VAR_HEADER_BUFFER_LEN    128
 
 #undef LWIP_PROVIDE_ERRNO
