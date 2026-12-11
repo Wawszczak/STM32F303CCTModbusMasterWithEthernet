@@ -5,6 +5,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <stdbool.h>
 
 /* Strip trailing whitespace in-place. */
 static void rtrim(char *s) {
@@ -23,6 +24,10 @@ static const char *ltrim(const char *s) {
 int config_parse(const char *buf, uint16_t len, DeviceConfig *cfg) {
     memset(cfg, 0, sizeof(*cfg));
     cfg->mqtt_port = 1883;  /* MQTT standard default */
+    cfg->mqtt_qos = MQTT_QOS_DEFAULT;
+    cfg->mqtt_retain = MQTT_RETAIN_DEFAULT;
+    cfg->modbus_poll_delay_ms = MODBUS_POLL_DELAY_DEFAULT_MS;
+    cfg->modbus_timeout_ms = MODBUS_TIMEOUT_DEFAULT_MS;
 
     char line[128];
     uint16_t pos = 0;
@@ -58,6 +63,29 @@ int config_parse(const char *buf, uint16_t len, DeviceConfig *cfg) {
                         int p = atoi(val);
                         if (p > 0 && p <= 65535)
                             cfg->mqtt_port = (uint16_t)p;
+
+                    } else if (strcmp(key, "mqtt_qos") == 0 ||
+                               strcmp(key, "mqtt_retain") == 0) {
+                        if (strcmp(val, "0") == 0 || strcmp(val, "1") == 0) {
+                            if (key[5] == 'q') cfg->mqtt_qos = (uint8_t)(val[0] - '0');
+                            else               cfg->mqtt_retain = (uint8_t)(val[0] - '0');
+                        } else {
+                            printf("[CFG] Bad %s: %s (0 or 1)\n", key, val);
+                        }
+
+                    } else if (strcmp(key, "modbus_poll_delay_ms") == 0 ||
+                               strcmp(key, "modbus_timeout_ms") == 0) {
+                        bool poll = (key[7] == 'p');
+                        long lo = poll ? MODBUS_POLL_DELAY_MIN_MS : MODBUS_TIMEOUT_MIN_MS;
+                        long hi = poll ? MODBUS_POLL_DELAY_MAX_MS : MODBUS_TIMEOUT_MAX_MS;
+                        char *end;
+                        long v = strtol(val, &end, 10);
+                        if (end != val && *end == '\0' && v >= lo && v <= hi) {
+                            if (poll) cfg->modbus_poll_delay_ms = (uint16_t)v;
+                            else      cfg->modbus_timeout_ms = (uint16_t)v;
+                        } else {
+                            printf("[CFG] Bad %s: %s (%ld-%ld), keeping default\n", key, val, lo, hi);
+                        }
 
                     } else if (strcmp(key, "mqtt_topic_prefix") == 0) {
                         strncpy(cfg->mqtt_topic_prefix, val,
@@ -102,8 +130,9 @@ int config_parse(const char *buf, uint16_t len, DeviceConfig *cfg) {
         return -1;
     }
 
-    printf("[CFG] Loaded: broker=%s:%u, %u slaves, prefix=%s\n",
-           cfg->mqtt_broker, cfg->mqtt_port, cfg->slave_count,
+    printf("[CFG] Loaded: broker=%s:%u qos=%u retain=%u, %u slaves, poll gap %u ms, timeout %u ms, prefix=%s\n",
+           cfg->mqtt_broker, cfg->mqtt_port, cfg->mqtt_qos, cfg->mqtt_retain, cfg->slave_count,
+           cfg->modbus_poll_delay_ms, cfg->modbus_timeout_ms,
            cfg->mqtt_topic_prefix[0] ? cfg->mqtt_topic_prefix : "(none)");
     return 0;
 }

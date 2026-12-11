@@ -180,9 +180,73 @@ Otwarte, do decyzji:
 
 Uwagi otwarte (nie poprawione):
 - `device_config.h`: `DEFAULT_TFTP_SERVER_IP "192.0.2.10"` to adres zaszyty w firmware jako fallback, gdy brak opcji 66 DHCP. Jest to sprzeczne z zasadą „cała konfiguracja z TFTP/DHCP”. Do decyzji: usunąć fallback czy zostawić.
-- `ModbusTask.c`: odpowiedź wyjątku (5 B) jest raportowana jako timeout, bo `HAL_UART_Receive` czeka na pełną długość.
+- ~~`ModbusTask.c`: odpowiedź wyjątku (5 B) jest raportowana jako timeout~~: poprawione w 5b (odbiór z wykrywaniem ciszy na linii).
 - `ksz_tx_frame`: brak sprawdzenia wolnego miejsca w TXQ (TXMIR, krok 1 przewodnika).
 - RAM 95 %: 8 KB CCMRAM jest nieużywane i można tam przenieść np. stosy tasków.
+
+## 5b. Bilans wydajności Modbus → MQTT (z kodu, 2026-12-11)
+
+Wyliczone z parametrów w kodzie, jeszcze nie zmierzone na sprzęcie. Czas odpowiedzi slave'a (t_s) zależy od urządzenia: przyjęto 3 ms (typowo) i 10 ms (wolne liczniki).
+
+**Limity konfiguracji** (`device_config.h`, `config_parser.c`): do 16 linii `slave=` (MODBUS_MAX_SLAVES), każda czyta do 8 kolejnych rejestrów lub cewek (MODBUS_MAX_REGS). To razem **maks. 128 wartości**. Ten sam adres slave'a może wystąpić w kilku liniach, z różnymi zakresami.
+
+**Czas cyklu RS-485** (USART1 115200 8N1, 86,8 µs/znak; `ModbusTask.c`): jedno odpytanie to zapytanie 8 B (0,7 ms), potem max(2 ms opóźnienia, t_s), potem odpowiedź 5+2N B, potem stałe 10 ms przerwy (MODBUS_POLL_DELAY). Linie są odpytywane po kolei.
+
+| Konfiguracja | Odpytanie | Cykl 16 linii | Odświeżenie wartości | Odczytów/s |
+|---|---|---|---|---|
+| 16 × 8 rej., t_s 3 ms | 15,5 ms | 248 ms | ok. 4 razy/s | ok. 516 |
+| 16 × 8 rej., t_s 10 ms | 22,5 ms | 360 ms | ok. 2,8 razy/s | ok. 355 |
+| 16 × 1 rej., t_s 3 ms | 14,3 ms | 229 ms | ok. 4,4 razy/s | ok. 70 |
+| każdy niedostępny slave | +500 ms (MODBUS_RX_TIMEOUT) | np. 1 z 16 → ok. 0,74 s | | |
+
+Stała przerwa 10 ms to ok. 2/3 czasu cyklu. Po zmniejszeniu jej do 2 ms (to nadal powyżej wymaganej przerwy 1,75 ms między ramkami) i podniesieniu limitu do 29 rejestrów (tyle mieści 64-bajtowy bufor ramki) wychodzi 8 razy/s przy 16 × 8 albo 5,6 razy/s przy 16 × 29 (464 wartości, ok. 2 600 odczytów/s).
+
+**MQTT: obecnie wąskie gardło**, ok. 10 razy mniej niż daje magistrala.
+- Każda zmiana wartości to osobny PUBLISH QoS 1 (temat `prefix/slave/rejestr`, ok. 93 B ramki).
+- NetTask opróżnia kolejkę zmian co 100 ms. lwIP pozwala na 4 niepotwierdzone publikacje (MQTT_REQ_MAX_IN_FLIGHT), a potwierdzenia nie zdążą przyjść w trakcie jednej serii, więc z każdej serii przechodzą najwyżej 4. Reszta dostaje ERR_MEM i ginie bez śladu.
+- Wynik: maks. ok. **40 zmian/s**, przy ok. 500/s możliwych z Modbusa przy zmiennych wartościach analogowych.
+
+Błędy, które to pogarszały (poprawione, patrz „Stan po poprawkach” niżej):
+1. **Wartości startowe giną.** ModbusTask rusza przed połączeniem MQTT i wysyła pierwszy odczyt wszystkich wartości (do 128) do kolejki o długości 32, z timeoutem 0. Nadmiar przepada, ale `prev[]` jest i tak zapisywany, więc niezmieniające się wartości **nigdy nie trafią do brokera**. To samo dzieje się przy każdej utracie połączenia z brokerem.
+2. **Wyciek pamięci.** `schedule_publish()` ignoruje wynik `tcpip_callback_with_block(..., 0)`. Gdy kolejka tcpip (8 miejsc, wspólna z ruchem RX) jest pełna, zaalokowany `PubMsg` nie jest zwalniany. Seria ponad 8 zmian powoduje wyciek, po wyczerpaniu sterty FreeRTOS (12 KB) publikacja przestaje działać całkowicie.
+3. **Wynik `mqtt_publish()` nie jest sprawdzany**: ERR_MEM oznacza cichą utratę wartości.
+4. **Ryzyko przepełnienia odbioru Modbus**: po nadaniu jest `vTaskDelay(2)` przed `HAL_UART_Receive`. Slave, który odpowiada szybciej niż w ok. 2 ms, przepełni rejestr odbiorczy USART (overrun). Wtedy odbiór stoi do timeoutu 500 ms i zapytanie jest zgłaszane jako timeout. Dodatkowo `HAL_UART_Receive` w pętli aktywnego czekania zajmuje procesor przez czas odpowiedzi slave'a (priorytet 2, więc kosztem tylko zadania bezczynności).
+5. Czasy `MODBUS_POLL_DELAY` i `MODBUS_RX_TIMEOUT` oraz QoS są wpisane na stałe w kodzie, a zasada projektu mówi, że ustawienia Modbus/MQTT pochodzą z pliku konfiguracyjnego TFTP.
+
+**Stan po poprawkach (2026-12-11):**
+- **Format pod openHAB** (`telemetry.c`): jeden temat na rejestr, w treści sama liczba dziesiętna. W openHAB wystarcza kanał Number lub Switch w „Generic MQTT Thing”, bez transformacji.
+  - Temat: `<prefix>/<slave>/<tabela>/<rejestr>`, gdzie tabela to `coil` (FC1), `discrete` (FC2), `holding` (FC3) albo `input` (FC4), jak w powiązaniu Modbus w openHAB. Przykład: `plant/dev1/17/input/40001` → `1234`.
+  - Dostępność: `<prefix>/status` = `online` po połączeniu, a `offline` publikuje broker (Last Will), gdy urządzenie zniknie. Oba komunikaty są retained.
+  - `mqtt_retain` domyślnie 1, więc openHAB po restarcie od razu dostaje ostatnie wartości.
+  - Wysyłane są tylko rejestry, które się zmieniły. Po każdym (ponownym) połączeniu z brokerem wysyłany jest pełny stan.
+  - **Zmiana dla odbiorców**: dotąd temat `<prefix>/<slave>/<rejestr>`, bez nazwy tabeli.
+- Firmware trzyma ostatnią wartość każdego rejestru, a nie kolejkę zmian, więc nic nie przepada przy przepełnieniu. Wartość jest uznana za wysłaną dopiero, gdy klient MQTT przyjmie wiadomość. Wiadomość odrzucona (brak slotu), niepotwierdzona przez brokera (brak PUBACK) albo nadpisana nowszą wartością w trakcie jest wysyłana ponownie. Rejestry są obsługiwane po kolei w kółko, więc żaden nie czeka w nieskończoność.
+- Brak `malloc` przy publikacji: wiadomość do wątku tcpip jest przygotowana raz (`tcpip_callbackmsg_new`), co usuwa wyciek pamięci. Kolejne wysyłki ruszają od razu po PUBACK, a nie tylko co 100 ms.
+- Odbiór Modbus przez przerwanie (`HAL_UARTEx_ReceiveToIdle_IT`), uzbrojony zaraz po nadaniu, bez `vTaskDelay(2)`, bez aktywnego czekania. Odpowiedź wyjątku (5 B) jest kończona na ciszy linii i logowana jako wyjątek z kodem.
+- Nowe klucze w pliku konfiguracyjnym (wartość błędna lub poza zakresem zostaje zalogowana, przyjmowany jest domyślny): `modbus_poll_delay_ms` (2–60000, domyślnie 5), `modbus_timeout_ms` (10–5000, domyślnie 500), `mqtt_qos` (0/1, domyślnie 1), `mqtt_retain` (0/1, domyślnie 0).
+- Testy hosta: `test_telemetry.c` (11 przypadków) i 3 nowe przypadki konfiguracji. Odbiór przez przerwanie wymaga sprawdzenia na sprzęcie.
+
+Szacunek po poprawkach (t_s 3 ms, przerwa 5 ms): odpytanie ok. 10,5 ms, cykl 16 × 8 ok. 170 ms, czyli ok. **6 odświeżeń/s**.
+- Przy QoS 1 w locie mogą być 4 wiadomości. Przy ok. 10 ms do PUBACK w LAN daje to ok. 400 wiadomości/s, a przy QoS 0 więcej.
+- Wartości wolnozmienne (temperatury, stany) mieszczą się z dużym zapasem.
+- Gdy wszystkie 128 rejestrów zmienia się w każdym cyklu (ok. 750/s), część zmian pośrednich zostaje pominięta, ale żaden rejestr nie stoi: zawsze wychodzi jego najnowsza wartość.
+
+FLASH 57,2%, RAM 96,4%.
+
+Przykład dla openHAB (plik `.things`):
+
+```
+Bridge mqtt:broker:plant "Broker" [ host="192.168.77.1", port=1883 ] {
+  Thing topic gw1 "Bramka Modbus 1" [ availabilityTopic="plant/dev1/status",
+                                      payloadAvailable="online", payloadNotAvailable="offline" ] {
+    Channels:
+      Type number : t1   "Temperatura" [ stateTopic="plant/dev1/17/input/40001" ]
+      Type switch : pump "Pompa"       [ stateTopic="plant/dev1/1/coil/0", on="1", off="0" ]
+  }
+}
+```
+
+Nadal otwarte: limit 8 rejestrów na linię (`MODBUS_MAX_REGS`). Podniesienie go do 29 wymaga ok. 0,7 KB RAM więcej, więc najpierw przeniesienia buforów do CCMRAM.
 
 ## 6. Ryzyka
 

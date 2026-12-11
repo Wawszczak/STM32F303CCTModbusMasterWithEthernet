@@ -1,0 +1,52 @@
+/*
+ * telemetry.h — latest Modbus values, published to MQTT one topic per
+ *               register with a plain number as payload, with retry until
+ *               the MQTT client takes it.
+ *
+ * Format (openHAB: Generic MQTT Thing, Number/Switch channel, no transformation):
+ *   Topic:   <prefix>/<slave>/<table>/<register>
+ *            table = coil (FC1) | discrete (FC2) | holding (FC3) | input (FC4),
+ *            the same names as the openHAB Modbus binding
+ *   Payload: decimal value, e.g. "1234" (coil/discrete: "0" or "1")
+ *   Availability: <prefix>/status = "online" / "offline" (retained, LWT)
+ *
+ * Only values that changed since the last publish are sent; after every
+ * (re)connect the full state is sent again.
+ *
+ * Replaces the per-register change queue: that queue (32 entries) overflowed
+ * on the first read of up to 128 values and lost them for good.
+ *
+ * Writer: ModbusTask (telem_update). Reader: tcpip thread
+ * (telem_publish_pending). Shared state is guarded by TELEM_LOCK.
+ */
+#pragma once
+#include "device_config.h"
+#include <stdint.h>
+#include <stdbool.h>
+
+#define TELEM_TOPIC_MAX    128u
+#define TELEM_PAYLOAD_MAX  8u
+
+/* Publish one value. Return 0 if the MQTT client accepted it (queued),
+ * non-zero if it refused (out of request slots / buffer). `line`/`reg` come
+ * back to telem_publish_failed() if the broker never confirms it. */
+typedef int (*telem_publish_fn)(uint8_t line, uint8_t reg, const char *topic,
+                                const char *payload, uint16_t len, void *arg);
+
+void     telem_init(const DeviceConfig *cfg);
+/* After a good read of config line `line`: store values, mark the ones that
+ * changed (all of them on the first read) for publishing. */
+void     telem_update(uint8_t line, const uint16_t *values, uint8_t n);
+/* (Re)connect to the broker: send the full state again. */
+void     telem_mark_all_dirty(void);
+/* The broker did not confirm the message for `line`/`reg` (PUBACK timeout). */
+void     telem_publish_failed(uint8_t line, uint8_t reg);
+bool     telem_has_pending(void);
+/* Publish pending values round-robin until done or `fn` refuses one.
+ * Returns the number of messages accepted. */
+int      telem_publish_pending(telem_publish_fn fn, void *arg);
+/* "<prefix>/status" (exposed for nettask.c and tests). */
+void     telem_status_topic(char *topic);
+/* Topic and payload for one value (exposed for tests). Returns payload length. */
+int      telem_format(uint8_t line, uint8_t reg, uint16_t value,
+                      char *topic, char *payload);

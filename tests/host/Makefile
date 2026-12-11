@@ -18,7 +18,7 @@ LWIP_SRC := $(addprefix $(LWIP)/core/, init.c def.c inet_chksum.c ip.c mem.c mem
 NETSIM_CFLAGS := -std=gnu11 -g -O1 -Wall -Wno-unused-parameter -Wno-address $(SAN) -DT_TIMEOUT_S=120 \
                  -Inetsim -Istubs -I. -I$(LWIP)/include -I$(INC)
 
-TESTS := test_config_parser test_modbus test_dhcp_options test_ksz8851 netsim
+TESTS := test_config_parser test_modbus test_dhcp_options test_ksz8851 test_telemetry netsim
 
 all: run
 
@@ -33,6 +33,8 @@ $(OUT)/test_dhcp_options: test_dhcp_options.c $(SRC)/dhcp_options.c test.h | $(O
 	$(CC) $(CFLAGS) -Istubs/lwipstub -o $@ test_dhcp_options.c $(SRC)/dhcp_options.c
 $(OUT)/test_ksz8851: test_ksz8851.c ksz_mock.c ksz_mock.h $(SRC)/ksz8851.c $(INC)/ksz8851.h test.h | $(OUT)
 	$(CC) $(CFLAGS) -Istubs/lwipstub -o $@ test_ksz8851.c ksz_mock.c $(SRC)/ksz8851.c
+$(OUT)/test_telemetry: test_telemetry.c $(SRC)/telemetry.c $(INC)/telemetry.h test.h | $(OUT)
+	$(CC) $(CFLAGS) '-DTELEM_LOCK()=' '-DTELEM_UNLOCK()=' -o $@ test_telemetry.c $(SRC)/telemetry.c
 $(OUT)/netsim: netsim.c ksz_mock.c ksz_mock.h netsim/lwipopts.h $(SRC)/ksz8851.c $(SRC)/dhcp_options.c $(INC)/lwipopts.h test.h | $(OUT)
 	$(CC) $(NETSIM_CFLAGS) -o $@ netsim.c ksz_mock.c $(SRC)/ksz8851.c $(SRC)/dhcp_options.c $(LWIP_SRC) -lm
 

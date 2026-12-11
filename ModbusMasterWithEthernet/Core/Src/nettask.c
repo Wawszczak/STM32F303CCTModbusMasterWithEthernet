@@ -7,7 +7,7 @@
  *   3. Parse config into DeviceConfig (broker IP, slaves list)
  *   4. Start ModbusTask with loaded config
  *   5. Connect MQTT broker (from config)
- *   6. Loop: drain ModbusChangeQueue → publish to MQTT topics
+ *   6. Loop: publish changed Modbus lines (telemetry.c) to MQTT
  */
 
 #include "FreeRTOS.h"
@@ -32,9 +32,11 @@
 #include "tftp_client.h"
 #include "config_parser.h"
 #include "ModbusTask.h"
+#include "telemetry.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdbool.h>
+#include <stdint.h>
 
 extern IWDG_HandleTypeDef hiwdg;
 
@@ -48,21 +50,8 @@ extern IWDG_HandleTypeDef hiwdg;
 #define TFTP_MAX_RETRIES        3u
 #define TFTP_RETRY_DELAY_MS     2000u
 
-#define MQTT_QOS                1
 #define MQTT_RECONNECT_MS       5000u   /* minimum time between reconnect attempts */
-#define CHANGE_QUEUE_CHECK_MS   100u    /* how often the loop drains the queue */
-
-/* MQTT payload topic buffer */
-#define MQTT_TOPIC_BUFLEN       128u
-
-/* -------------------------------------------------------------------------- */
-/* Types                                                                       */
-/* -------------------------------------------------------------------------- */
-typedef struct {
-    char   topic[MQTT_TOPIC_BUFLEN];
-    char  *data;      /* heap-allocated payload */
-    u16_t  len;
-} PubMsg;
+#define PUBLISH_CHECK_MS        100u    /* fallback poll for pending telemetry */
 
 /* -------------------------------------------------------------------------- */
 /* Module-level state                                                          */
@@ -130,9 +119,45 @@ static void mqtt_incoming_publish_cb(void *arg, const char *topic, u32_t tot_len
     (void)arg; (void)topic; (void)tot_len;
 }
 
-static void mqtt_pub_cb(void *arg, err_t result) {
+/* -------------------------------------------------------------------------- */
+/* Telemetry publishing — everything here runs in the tcpip thread            */
+/* -------------------------------------------------------------------------- */
+static void mqtt_pub_cb(void *arg, err_t result);
+static struct tcpip_callback_msg *gPublishMsg;   /* preallocated: posting it never mallocs */
+
+static char gStatusTopic[TELEM_TOPIC_MAX];       /* <prefix>/status: LWT + "online" */
+
+static int publish_value(uint8_t line, uint8_t reg, const char *topic,
+                         const char *payload, uint16_t len, void *arg) {
     (void)arg;
-    if (result != ERR_OK) printf("[MQTT] PUB err %d\r\n", result);
+    err_t e = mqtt_publish(gMqtt, topic, payload, len, gConfig.mqtt_qos,
+                           gConfig.mqtt_retain, mqtt_pub_cb,
+                           (void *)(uintptr_t)(((unsigned)line << 8) | reg));
+    return e == ERR_OK ? 0 : -1;   /* ERR_MEM: no request slot / ring buffer space yet */
+}
+
+static void publish_pending(void) {
+    if (gMqtt && mqtt_client_is_connected(gMqtt))
+        (void)telem_publish_pending(publish_value, NULL);
+}
+
+/* PUBACK (QoS 1) or sent (QoS 0): a request slot frees up -> send more.
+ * lwIP calls this *before* it deletes the request, so the slot is still taken
+ * here: publish from a fresh tcpip message instead of directly.
+ * Failure (no PUBACK within MQTT_REQ_TIMEOUT): send that line again. */
+static void mqtt_pub_cb(void *arg, err_t result) {
+    uintptr_t id = (uintptr_t)arg;
+    if (result != ERR_OK && id != UINTPTR_MAX) {
+        printf("[MQTT] PUB line %u reg %u err %d, will resend\r\n",
+               (unsigned)(id >> 8), (unsigned)(id & 0xFFu), result);
+        telem_publish_failed((uint8_t)(id >> 8), (uint8_t)(id & 0xFFu));
+    }
+    (void)tcpip_callbackmsg_trycallback(gPublishMsg);   /* posted twice = runs twice: harmless */
+}
+
+static void do_publish_pending(void *ctx) {
+    (void)ctx;
+    publish_pending();
 }
 
 static void mqtt_conn_cb(mqtt_client_t *client, void *arg, mqtt_connection_status_t status) {
@@ -146,23 +171,15 @@ static void mqtt_conn_cb(mqtt_client_t *client, void *arg, mqtt_connection_statu
         mqtt_set_inpub_callback(client, mqtt_incoming_publish_cb,
                                 mqtt_incoming_data_cb, NULL);
         xEventGroupSetBits(gNetEvents, EVT_MQTT_CONN);
+        /* Availability for openHAB; the broker publishes "offline" (LWT) if we vanish.
+         * First request after connect: a slot is always free. */
+        mqtt_publish(client, gStatusTopic, "online", 6, 1, 1, mqtt_pub_cb, (void *)UINTPTR_MAX);
+        telem_mark_all_dirty();             /* the broker may have missed anything sent before */
+        publish_pending();
     } else {
         printf("[MQTT] Disconnected (status %d)\r\n", status);
         xEventGroupClearBits(gNetEvents, EVT_MQTT_CONN);
     }
-}
-
-/* -------------------------------------------------------------------------- */
-/* MQTT publish — must run in tcpip thread                                     */
-/* -------------------------------------------------------------------------- */
-static void do_mqtt_publish(void *ctx) {
-    PubMsg *p = (PubMsg *)ctx;
-    if (gMqtt && mqtt_client_is_connected(gMqtt)) {
-        mqtt_publish(gMqtt, p->topic, p->data, p->len,
-                     MQTT_QOS, 0, mqtt_pub_cb, NULL);
-    }
-    vPortFree(p->data);
-    vPortFree(p);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -189,23 +206,6 @@ static void do_mqtt_connect(void *ctx) {
          * ever fire for it, so clear the flag now instead of waiting forever. */
         gMqttConnecting = false;
     }
-}
-
-/* -------------------------------------------------------------------------- */
-/* Schedule an MQTT publish from a FreeRTOS task                              */
-/* -------------------------------------------------------------------------- */
-static void schedule_publish(const char *topic, const char *payload, u16_t payload_len) {
-    PubMsg *pub = pvPortMalloc(sizeof(PubMsg));
-    if (!pub) return;
-
-    strncpy(pub->topic, topic, sizeof(pub->topic) - 1u);
-    pub->topic[sizeof(pub->topic) - 1u] = '\0';
-    pub->len  = payload_len;
-    pub->data = pvPortMalloc(payload_len);
-    if (!pub->data) { vPortFree(pub); return; }
-
-    memcpy(pub->data, payload, payload_len);
-    tcpip_callback_with_block(do_mqtt_publish, pub, 0);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -367,12 +367,23 @@ static void NetTask(void *arg) {
     }
 
     /* ---- Start Modbus polling task ---- */
+    telem_init(&gConfig);
+    gPublishMsg = tcpip_callbackmsg_new(do_publish_pending, NULL);
+    if (gPublishMsg == NULL) {
+        printf("[NET] tcpip_callbackmsg_new failed, resetting\r\n");
+        NVIC_SystemReset();
+    }
     ModbusTask_Start(&gConfig);
 
     /* ---- Set up MQTT connect info from config ---- */
     memset(&gMqttCi, 0, sizeof(gMqttCi));
     gMqttCi.client_id  = gMqttClientId;
     gMqttCi.keep_alive = 60;
+    telem_status_topic(gStatusTopic);
+    gMqttCi.will_topic  = gStatusTopic;
+    gMqttCi.will_msg    = "offline";
+    gMqttCi.will_qos    = 1;
+    gMqttCi.will_retain = 1;
 
     if (!ipaddr_aton(gConfig.mqtt_broker, &gBrokerIp)) {
         printf("[MQTT] Invalid broker IP '%s', resetting\r\n", gConfig.mqtt_broker);
@@ -382,29 +393,18 @@ static void NetTask(void *arg) {
 
     tcpip_callback(do_mqtt_connect, NULL);
 
-    /* ---- Main loop: drain change queue, reconnect as needed ---- */
+    /* ---- Main loop: kick telemetry publishing, reconnect as needed ---- */
     TickType_t last_reconnect = xTaskGetTickCount();
 
     for (;;) {
         EventBits_t bits = xEventGroupGetBits(gNetEvents);
         bool mqtt_connected = (bits & EVT_MQTT_CONN) != 0;
 
-        /* Drain Modbus change events */
-        if (mqtt_connected) {
-            ModbusChangeEvent ev;
-            while (xQueueReceive(xModbusChangeQueue, &ev, 0) == pdTRUE) {
-                char topic[MQTT_TOPIC_BUFLEN];
-                snprintf(topic, sizeof(topic), "%s/%u/%u",
-                         gConfig.mqtt_topic_prefix,
-                         (unsigned)ev.slave_id,
-                         (unsigned)ev.reg_addr);
-
-                char payload[8];
-                int plen = snprintf(payload, sizeof(payload), "%u",
-                                    (unsigned)ev.value);
-                schedule_publish(topic, payload, (u16_t)plen);
-            }
-        }
+        /* New Modbus values: publish them. PUBACKs keep the pipeline going on
+         * their own (mqtt_pub_cb); this covers values that arrive while idle.
+         * If the message is still queued, trycallback just fails: harmless. */
+        if (mqtt_connected && telem_has_pending())
+            (void)tcpip_callbackmsg_trycallback(gPublishMsg);
 
         /* Reconnect if link is up but MQTT is disconnected */
         if (!netif_is_link_up(&gnetif)) {
@@ -417,7 +417,7 @@ static void NetTask(void *arg) {
             }
         }
 
-        vTaskDelay(pdMS_TO_TICKS(CHANGE_QUEUE_CHECK_MS));
+        vTaskDelay(pdMS_TO_TICKS(PUBLISH_CHECK_MS));
     }
 }
 

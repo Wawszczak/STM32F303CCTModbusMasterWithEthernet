@@ -52,6 +52,28 @@ if (-not (Test-Path (Join-Path $buildDir 'makefile'))) {
     throw "Brak $buildDir\makefile. Pliki make generuje CubeIDE (katalog $Config jest w .gitignore): zbuduj raz w IDE albo przejdz na CMake (etap E3)."
 }
 
+# CubeIDE lists sources explicitly in its generated subdir.mk (compile) and
+# objects.list (link) and refreshes them only when it builds. Add Core/Src
+# files it has not seen yet, so a new module builds from the CLI too (the IDE
+# rewrites both files anyway).
+$subdirMk = Join-Path $buildDir 'Core\Src\subdir.mk'
+$objList  = Join-Path $buildDir 'objects.list'
+if ((Test-Path $subdirMk) -and (Test-Path $objList)) {
+    $mk = Get-Content $subdirMk -Raw
+    $ol = Get-Content $objList -Raw
+    foreach ($f in Get-ChildItem (Join-Path $project 'Core\Src') -Filter *.c) {
+        $b = $f.BaseName
+        if ($mk -notmatch [regex]::Escape("../Core/Src/$($f.Name)")) {
+            Add-Content -Path $subdirMk -Encoding ascii -Value "`nC_SRCS += ../Core/Src/$b.c`nOBJS += ./Core/Src/$b.o`nC_DEPS += ./Core/Src/$b.d"
+            Write-Host "subdir.mk: added Core/Src/$($f.Name) (not yet seen by CubeIDE)"
+        }
+        if ($ol -notmatch [regex]::Escape("./Core/Src/$b.o")) {
+            Add-Content -Path $objList -Encoding ascii -Value "`"./Core/Src/$b.o`""
+            Write-Host "objects.list: added Core/Src/$b.o"
+        }
+    }
+}
+
 # ---------------------------------------------------------------- build
 $sw = [Diagnostics.Stopwatch]::StartNew()
 Push-Location $buildDir
