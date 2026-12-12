@@ -4,7 +4,7 @@
 #pragma once
 #include <stdint.h>
 
-#define MODBUS_MAX_SLAVES   48   /* slave= lines, not devices: one device often needs several */
+#define MODBUS_MAX_SLAVES   64   /* slave= lines, not devices: one device often needs several */
 #define MODBUS_MAX_REGS      8
 #define CONFIG_FILE_MAX   2048   /* bytes; a larger config file is refused, not cut short */
 
