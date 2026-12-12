@@ -502,6 +502,93 @@ Płytka zastąpiła bramkę Modbus TCP na magistrali z 9 modułami: 2× MR-DI-4,
 
 Build: FLASH 162 116 B (61.8%), RAM 37 232 B (90.9%), CCMRAM 7 912 B.
 
+## 5h. Narzędzia administratora przez MQTT i build -Os (2026-12-12)
+
+**Nowe funkcje** (`diag.c`, `logbuf.c`, testy `test_diag.c`, `test_logbuf.c`):
+
+| Temat | Treść | Działanie |
+|---|---|---|
+| `<prefix>/cmd/read` | `slave,fc,adres[,liczba]`, fc 1–4 | odczyt dowolnego rejestru, także spoza konfigu; do 16 rejestrów albo 64 cewek |
+| `<prefix>/reply/read` | JSON | `{"req":"103,3,16,4","result":"ok","values":[0,0,0,0],"ms":7}`; inne wyniki: `timeout` (z liczbą bajtów), `exception` (z kodem), `bad request` (z opisem) |
+| `<prefix>/cmd/reboot` | dokładnie `reboot` | publikuje `offline`, restart, ponowne pobranie konfigu z TFTP |
+| `<prefix>/log` | linie logu | kopia wyjścia UART z czasem od startu `[s.ms]`, QoS 0; **tylko z `mqtt_log=1`** (od 12.12 domyślnie wyłączone, zob. niżej) |
+
+- **Polecenia bez retain:** polecenie odtworzone przez broker z retain jest ignorowane.
+- **Odczyty pojedynczo:** naraz tylko jeden; drugi, wysłany przed odpowiedzią na pierwszy, jest odrzucany i zapisany w logu.
+- **Kolejność na magistrali:** odczyt idzie po zapisach i przed kolejnym zaplanowanym odczytem; nie zmienia telemetrii ani statystyk.
+- **Bufor logu (1 KB RAM):** gdy jest pełny, linie przepadają w całości, a później pojawia się linia z liczbą utraconych bajtów.
+
+**Log przez syslog (domyślnie, decyzja z 2026-12-12).** MQTT ma obsługiwać telemetrię i polecenia, więc kopia logu na MQTT jest tylko na żądanie (`mqtt_log=1`). Domyślnie log idzie po UDP do sysloga (`netlog.c`, testy `test_netlog.c`).
+
+- **Ramka:** RFC 5424, jedna linia na datagram, facility local0.
+  - Severity: warning dla linii o błędach (`fail`, `error`, `(n in a row)`, `overloaded`, `silent (`, `lost`, `rejected`, `dropped`, `halting`), dla pozostałych info. Linia statystyk `[MB] Stats <n> s:` jest zawsze info. Jej okres ustawia `stats_interval_s` (10–3600 s, domyślnie 60; wcześniej było na sztywno 10 s). Liczniki ramek `[ETH] t=… RX#/TX#` zostają na UART i nie idą do sysloga.
+  - HOSTNAME to `stm32-<MAC>`, APP-NAME to `modbus-gw`.
+  - Urządzenie nie zna czasu, więc TIMESTAMP to `-` i czas nadaje serwer. W treści zostaje czas od startu.
+- **Adres serwera, w tej kolejności:**
+  1. `syslog_server=<ip>[:port]` w konfigu (port domyślnie 514);
+  2. **opcja DHCP 7 (Log Server)**: lwIP prosi o nią w liście parametrów, a pierwszy adres jest używany;
+  3. brak: log tylko na UART.
+- **Wyłączenie:** `syslog_server=off` wyłącza syslog nawet wtedy, gdy DHCP podaje serwer.
+- **Brak sysloga i MQTT:** bufor logu jest wtedy wyłączony i nie zajmuje cykli.
+- **Niezależność od MQTT:** syslog nie czeka na połączenie z brokerem. Jeśli MQTT chwilowo nie przyjmie fragmentu logu, ten fragment idzie tylko do sysloga.
+
+**Odbiór na serwerze: syslog-ng w kontenerze na 192.0.2.20** (UDP 514). Oba konfigi (F1 i moduł paneli) mają `syslog_server=192.0.2.20`. Docelowo można zamiast tego ustawić w DHCP (Unifi) opcję 7 na ten adres, a wtedy urządzenia nie potrzebują wpisu w konfigu.
+
+Przykładowa konfiguracja, plik na urządzenie i dzień:
+
+```
+source s_modbus_gw { network(transport("udp") port(514) flags(syslog-protocol) keep-hostname(yes)); };
+filter f_modbus_gw { program("modbus-gw"); };
+destination d_modbus_gw {
+  file("/var/log/modbus-gw/${HOST}/${YEAR}-${MONTH}-${DAY}.log"
+       template("${ISODATE} ${LEVEL} ${MSG}\n") create-dirs(yes) dir-perm(0750) perm(0640));
+};
+log { source(s_modbus_gw); filter(f_modbus_gw); destination(d_modbus_gw); };
+```
+
+- **Port 514 już zajęty:** jeśli kontener ma już źródło na UDP 514, nie dodajemy drugiego. Wystarczą filtr, destination i `log` z istniejącym źródłem. Źródło musi rozumieć RFC 5424: `flags(syslog-protocol)` albo `default-network-drivers()`.
+- **Nazwa hosta:** `keep-hostname(yes)` zostawia nazwę `stm32-<MAC>` z ramki zamiast adresu IP nadawcy.
+- **Przechowywanie:** syslog-ng nie rotuje plików, więc stare dni usuwa np. dzienny `find /var/log/modbus-gw -name '*.log' -mtime +90 -delete`.
+- **Dostęp:** w logach są stany czujek obecności, więc katalog powinien być dostępny tylko dla administratora.
+- **Test łączności (2026-12-12), wynik:** z laptopa wysłane dwie ramki w formacie urządzenia. Obie dotarły w tej samej sekundzie.
+  - syslog-ng rozpoznał format (`MSGFORMAT=rfc5424`, `PROGRAM=modbus-gw`), a treść z czasem od startu jest cała.
+  - Kontener nie ma `keep-hostname(yes)`, więc pliki są nazwane od nadawcy (`<host>-messages.log`, `<host>-messages-kv.log`).
+  - Obie linie miały ten sam znacznik czasu i zapisały się w odwrotnej kolejności. W UDP to możliwe, a o kolejności i tak rozstrzyga czas od startu na początku linii.
+  - Poziomu (severity) nie ma w obecnych szablonach. Żeby go widzieć, trzeba dodać `${LEVEL}` do szablonu.
+- **Konfiguracja wdrożona tego samego dnia:**
+  - istniejące źródło `s_network_udp` dostało `keep-hostname(yes)`;
+  - dodane `f_modbus_gw`, `d_modbus_gw` i `log` z `flags(final)`, umieszczony przed ogólnym `log`;
+  - kasowanie starszych niż 90 dni: cron na hoście, `/iotedgestorage/syslog-ng/log/modbus-gw`.
+- **Ponowny test 17:07:** w pliku `modbus-gw/stm32-TEST000000/2026-12-12.log` jest `<ISO czas> info|warning <treść>`, a poziomy się zgadzają.
+
+**Poprawka sterownika Ethernet (2026-12-12).** Przy każdym starcie, zaraz po połączeniu z MQTT, w logu pojawiało się `Assertion "pbuf_free: p->ref > 0"`. Widać je w logach HIL od 11.12.
+- Przyczyna: `low_level_output` scalał łańcuch pbufów przez `pbuf_coalesce`, a ta funkcja zwalnia oryginał. Oryginał należy jednak do wywołującego: TCP trzyma segment do retransmisji.
+- Skutek: segment był zwalniany o raz za dużo, a jego pamięć wracała do puli, choć TCP nadal jej używał.
+- Poprawka: teraz łańcuch jest kopiowany przez `pbuf_clone`, a oryginał zostaje nietknięty.
+- Sprawdzenie na F1 (-Os): 3 starty bez asercji, magistrala 30 odpytań/s, test poleceń admin 15/15. Jedyny FAIL to test logu na MQTT, który jest teraz domyślnie wyłączony.
+
+**Optymalizacja** (ten sam kod, flash = text + data):
+
+| | -O0 (Debug) | -Og | -O1 | -O2 | -Os |
+|---|---|---|---|---|---|
+| Flash | 168,8 KB | 118,7 KB | 116,5 KB | 118,8 KB | **103,9 KB** |
+
+- **RAM bez zmian:** 39,1 KB statycznie (95,4%).
+- **Stos zadania Modbus:** największa ramka 440 B przy -O0, 344 B przy -Os.
+- **Przegląd kodu pod kątem -Os:**
+  - flagi współdzielone z przerwaniami są `volatile`;
+  - brak opóźnień robionych pustą pętlą;
+  - odstępy RS-485 liczy sprzęt (DE w USART) albo licznik DWT, więc nie zależą od szybkości kodu.
+- **Build -Os:** kopia makefile z `Debug` z `-Os` w katalogu `ModbusMasterWithEthernet/BuildOs`, tymczasowo, przed zmianą konfiguracji CubeIDE.
+
+**F1 na -Os** (wgrane 2026-12-12):
+- **Praca magistrali:** jak przy -O0. 30 zapytań/s, timeouty tylko od 108 (4–8 na 10 s, nadal milczy), 0 pominiętych slotów po pierwszych 10 s, 0 błędów UART.
+- **Test funkcji** (`f1_admin.py`, tylko odczyty): wszystkie punkty PASS.
+  - Odczyty 101–106 są zgodne z telemetrią i trwają 1–8 ms na magistrali, a 56–250 ms w obie strony przez MQTT.
+  - Nieobecny slave daje timeout po 53 ms, a nieistniejący rejestr wyjątek 2.
+  - Działa odrzucanie błędnych, nakładających się i nieznanych poleceń.
+- **Do sprawdzenia:** restart przez MQTT nie był jeszcze testowany na sprzęcie (`f1_admin.py --reboot`).
+
 ## 6. Ryzyka
 
 - **RAM**: 39 KB z 40 KB. Dodanie logów lub buforów do testów może przepełnić pamięć, dlatego logi testowe tylko w buildzie `Debug`.

@@ -56,6 +56,9 @@ typedef struct {
 #define MODBUS_TIMEOUT_MIN_MS          10u
 #define MODBUS_TIMEOUT_MAX_MS          5000u   /* watchdogs are fed by defaultTask, not by the poll loop */
 #define MODBUS_INTERVAL_DEFAULT_MS     1000u   /* each line once a second unless told otherwise */
+#define STATS_INTERVAL_DEFAULT_S       60u     /* "[MB] Stats <n> s:" report period */
+#define STATS_INTERVAL_MIN_S           10u
+#define STATS_INTERVAL_MAX_S           3600u
 #define MODBUS_INTERVAL_MIN_MS         10u     /* 100 Hz */
 #define MODBUS_INTERVAL_MAX_MS         3600000u /* 1 h */
 /* Serial line. 115200 8N1 keeps existing installations working; the Modbus
@@ -65,14 +68,21 @@ typedef struct {
 #define MODBUS_STOP_BITS_DEFAULT       1u
 #define MQTT_QOS_DEFAULT               1u
 #define MQTT_RETAIN_DEFAULT            1u      /* openHAB gets the last values right after it (re)starts */
+#define MQTT_LOG_DEFAULT               0u      /* the log goes to syslog; <prefix>/log on request (netlog.h) */
+#define SYSLOG_PORT_DEFAULT            514u
 
 typedef struct {
     char              mqtt_broker[MQTT_BROKER_MAXLEN];
     uint16_t          mqtt_port;
     uint8_t           mqtt_qos;            /* 0 or 1 */
     uint8_t           mqtt_retain;         /* 0 or 1 */
+    uint8_t           mqtt_log;            /* 0 or 1: log to <prefix>/log */
+    uint8_t           syslog_off;          /* syslog_server=off: no syslog, not even from DHCP */
+    char              syslog_server[16];   /* dotted IPv4, "" = take DHCP option 7 */
+    uint16_t          syslog_port;
     uint16_t          modbus_poll_delay_ms;
     uint16_t          modbus_timeout_ms;
+    uint16_t          stats_interval_s;    /* bus statistics report period */
     uint32_t          modbus_poll_interval_ms; /* default for slave lines without their own */
     uint32_t          modbus_baud;
     char              modbus_parity;       /* 'N', 'E' or 'O' */

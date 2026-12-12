@@ -185,11 +185,11 @@ def soak(s: Session, minutes: float) -> None:
                      ("KSZ SPI errors", r"^\[KSZ\] SPI error"), ("MQTT resends", r"^\[MQTT\] PUB .* resend")]:
         n = len(s.uart.grep(rx, mark))
         s.notes.append(f"{name}: {n} in {minutes} min")
-    # firmware prints "[MB] 10 s: N polls/s (ok A, timeout B, uart err C, bad D), slots missed E"
+    # firmware prints "[MB] Stats <n> s: N polls/s (ok A, timeout B, uart err C, bad D), slots missed E"
     import re as _re
     tot = [0, 0, 0, 0, 0]
     rates = []
-    for _, l in s.uart.grep(r"^\[MB\] 10 s:", mark):
+    for _, l in s.uart.grep(r"^\[MB\] Stats \d+ s:", mark):
         m = _re.search(r"(\d+) polls/s \(ok (\d+), timeout (\d+), uart err (\d+), bad (\d+)\), slots missed (\d+)", l)
         if m:
             rates.append(int(m.group(1)))

@@ -15,6 +15,10 @@
  *   mqtt_topic_prefix=<str>   (optional)
  *   mqtt_qos=<0|1>            (default 1)
  *   mqtt_retain=<0|1>         (default 1)
+ *   mqtt_log=<0|1>            also send the log to <prefix>/log (default 0, netlog.h)
+ *   syslog_server=<ip>[:port] where the log goes (UDP syslog, port 514 by default);
+ *                             without it DHCP option 7 (Log Server) is used, if
+ *                             offered; "off" turns syslog off altogether
  *   modbus_baud=<n>           1200 2400 4800 9600 14400 19200 38400 57600 115200 230400
  *                             (default 115200)
  *   modbus_parity=<N|E|O>     also none/even/odd (default N)
@@ -24,6 +28,8 @@
  *                             "2min" or "20Hz", 10 ms (100 Hz) to 1 h
  *   modbus_poll_delay_ms=<n>  minimum bus silence between two requests, 2-60000
  *                             (default 5; never below the 3.5-character RTU gap)
+ *   stats_interval_s=<n>      how often the bus statistics line "[MB] Stats <n> s:"
+ *                             is logged, 10-3600 s (default 60)
  *   modbus_timeout_ms=<n>     reply deadline, 10-5000 (default 500), on top of
  *                             the time the frames themselves take on the wire
  *       out-of-range or malformed values are logged and the default is kept

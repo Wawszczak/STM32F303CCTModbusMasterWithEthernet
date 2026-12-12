@@ -168,7 +168,8 @@ static u8_t dhcp_discover_request_options[] = {
    * options like 66/67 in its reply if the client asked for them here in
    * the Parameter Request List, even when they're configured in its GUI. */
   DHCP_OPTION_TFTP_SERVERNAME,
-  DHCP_OPTION_BOOTFILE
+  DHCP_OPTION_BOOTFILE,
+  7 /* Log Server (syslog), see dhcp_options.c */
 #if LWIP_DHCP_PROVIDE_DNS_SERVERS
   , DHCP_OPTION_DNS_SERVER
 #endif /* LWIP_DHCP_PROVIDE_DNS_SERVERS */

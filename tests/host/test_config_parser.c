@@ -229,8 +229,51 @@ static void timing_and_qos_defaults(void)
     CHECK_EQ(parse("mqtt_broker=1.2.3.4\nslave=1,3,0,1\n", &c), 0);
     CHECK_EQ(c.mqtt_qos, 1);
     CHECK_EQ(c.mqtt_retain, 1);
+    CHECK_EQ(c.mqtt_log, 0);
+    CHECK_STR(c.syslog_server, "");
+    CHECK_EQ(c.syslog_port, 514);
+    CHECK_EQ(c.syslog_off, 0);
     CHECK_EQ(c.modbus_poll_delay_ms, MODBUS_POLL_DELAY_DEFAULT_MS);
     CHECK_EQ(c.modbus_timeout_ms, MODBUS_TIMEOUT_DEFAULT_MS);
+}
+
+static void stats_interval_key(void)
+{
+    DeviceConfig c;
+    CHECK_EQ(parse("mqtt_broker=1.2.3.4\nslave=1,3,0,1\n", &c), 0);
+    CHECK_EQ(c.stats_interval_s, 60);
+    CHECK_EQ(parse("mqtt_broker=1.2.3.4\nstats_interval_s=300\nslave=1,3,0,1\n", &c), 0);
+    CHECK_EQ(c.stats_interval_s, 300);
+    const char *bad[] = { "stats_interval_s=9\n", "stats_interval_s=3601\n", "stats_interval_s=1m\n",
+                          "stats_interval_s=\n", "stats_interval_s=-60\n" };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        char s[128];
+        snprintf(s, sizeof s, "mqtt_broker=1.2.3.4\n%sslave=1,3,0,1\n", bad[i]);
+        CHECK_EQ(parse(s, &c), 0);
+        CHECK_EQ(c.stats_interval_s, 60);
+    }
+}
+
+static void syslog_server_key(void)
+{
+    DeviceConfig c;
+    CHECK_EQ(parse("mqtt_broker=1.2.3.4\nsyslog_server=192.0.2.21\nslave=1,3,0,1\n", &c), 0);
+    CHECK_STR(c.syslog_server, "192.0.2.21"); CHECK_EQ(c.syslog_port, 514); CHECK_EQ(c.syslog_off, 0);
+    CHECK_EQ(parse("mqtt_broker=1.2.3.4\nsyslog_server = 192.168.1.5:5140\nslave=1,3,0,1\n", &c), 0);
+    CHECK_STR(c.syslog_server, "192.168.1.5"); CHECK_EQ(c.syslog_port, 5140);
+    CHECK_EQ(parse("mqtt_broker=1.2.3.4\nsyslog_server=off\nslave=1,3,0,1\n", &c), 0);
+    CHECK_STR(c.syslog_server, ""); CHECK_EQ(c.syslog_off, 1);
+    const char *bad[] = { "syslog_server=10.0.0\n", "syslog_server=10.0.0.256\n", "syslog_server=host.lan\n",
+                          "syslog_server=10.0.0.1:0\n", "syslog_server=10.0.0.1:70000\n",
+                          "syslog_server=10.0.0.1:\n", "syslog_server=10.0.0.1x\n", "syslog_server=1234.0.0.1\n" };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        char s[128];
+        snprintf(s, sizeof s, "mqtt_broker=1.2.3.4\n%sslave=1,3,0,1\n", bad[i]);
+        CHECK_EQ(parse(s, &c), 0);
+        CHECK_STR(c.syslog_server, "");
+        CHECK_EQ(c.syslog_port, 514);
+        CHECK_EQ(c.syslog_off, 0);
+    }
 }
 
 static void timing_and_qos_from_file(void)
@@ -240,12 +283,14 @@ static void timing_and_qos_from_file(void)
         "mqtt_broker=1.2.3.4\n"
         "mqtt_qos = 0\n"
         "mqtt_retain=0\n"
+        "mqtt_log=1\n"
         "modbus_poll_delay_ms=2\n"
         "modbus_timeout_ms=150\n"
         "slave=1,3,0,1\n";
     CHECK_EQ(parse(s, &c), 0);
     CHECK_EQ(c.mqtt_qos, 0);
     CHECK_EQ(c.mqtt_retain, 0);
+    CHECK_EQ(c.mqtt_log, 1);
     CHECK_EQ(c.modbus_poll_delay_ms, 2);
     CHECK_EQ(c.modbus_timeout_ms, 150);
 }
@@ -257,6 +302,7 @@ static void bad_timing_and_qos_keep_defaults(void)
         "mqtt_broker=1.2.3.4\n"
         "mqtt_qos=2\n"                     /* QoS 2 not supported */
         "mqtt_retain=yes\n"
+        "mqtt_log=2\n"
         "modbus_poll_delay_ms=1\n"          /* below the 1.75 ms inter-frame gap */
         "modbus_timeout_ms=99999\n"
         "modbus_timeout_ms=12x\n"
@@ -264,6 +310,7 @@ static void bad_timing_and_qos_keep_defaults(void)
     CHECK_EQ(parse(s, &c), 0);
     CHECK_EQ(c.mqtt_qos, 1);
     CHECK_EQ(c.mqtt_retain, 1);
+    CHECK_EQ(c.mqtt_log, 0);
     CHECK_EQ(c.modbus_poll_delay_ms, MODBUS_POLL_DELAY_DEFAULT_MS);
     CHECK_EQ(c.modbus_timeout_ms, MODBUS_TIMEOUT_DEFAULT_MS);
 }
@@ -411,6 +458,8 @@ int main(void)
     RUN(length_limits_parsing);
     RUN(timing_and_qos_defaults);
     RUN(timing_and_qos_from_file);
+    RUN(syslog_server_key);
+    RUN(stats_interval_key);
     RUN(bad_timing_and_qos_keep_defaults);
     RUN(slave_deadband_optional);
     RUN(bus_settings_defaults_and_file);

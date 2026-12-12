@@ -30,6 +30,7 @@
 #include <sys/time.h>
 #include <sys/times.h>
 #include "stm32f3xx_hal.h"
+#include "logbuf.h"
 
 
 /* Variables */
@@ -96,6 +97,7 @@ __attribute__((weak)) int _write(int file, char *ptr, int len)
   (void)file;
   int DataIdx;
 
+  logbuf_write(ptr, (uint16_t)len);   /* copy for MQTT <prefix>/log */
   for (DataIdx = 0; DataIdx < len; DataIdx++)
   {
     __io_putchar(*ptr++);

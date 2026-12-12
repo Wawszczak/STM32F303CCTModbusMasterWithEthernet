@@ -21,6 +21,19 @@ static const char *ltrim(const char *s) {
     return s;
 }
 
+/* Dotted IPv4 "a.b.c.d", each part 0-255; *end points after it. */
+static bool parse_ipv4(const char *s, const char **end) {
+    const char *p = s;
+    for (int part = 0; part < 4; part++) {
+        unsigned v = 0, digits = 0;
+        while (*p >= '0' && *p <= '9' && digits < 4u) { v = v * 10u + (unsigned)(*p - '0'); p++; digits++; }
+        if (digits == 0u || digits > 3u || v > 255u) return false;
+        if (part < 3) { if (*p != '.') return false; p++; }
+    }
+    *end = p;
+    return true;
+}
+
 /* Strict unsigned decimal: digits only, no sign; *end points after them. */
 static bool parse_uint(const char *s, const char **end, uint32_t *out) {
     uint32_t v = 0;
@@ -133,8 +146,11 @@ int config_parse(const char *buf, uint16_t len, DeviceConfig *cfg) {
     cfg->mqtt_port = 1883;  /* MQTT standard default */
     cfg->mqtt_qos = MQTT_QOS_DEFAULT;
     cfg->mqtt_retain = MQTT_RETAIN_DEFAULT;
+    cfg->mqtt_log = MQTT_LOG_DEFAULT;
+    cfg->syslog_port = SYSLOG_PORT_DEFAULT;
     cfg->modbus_poll_delay_ms = MODBUS_POLL_DELAY_DEFAULT_MS;
     cfg->modbus_timeout_ms = MODBUS_TIMEOUT_DEFAULT_MS;
+    cfg->stats_interval_s = STATS_INTERVAL_DEFAULT_S;
     cfg->modbus_poll_interval_ms = MODBUS_INTERVAL_DEFAULT_MS;
     cfg->modbus_baud = MODBUS_BAUD_DEFAULT;
     cfg->modbus_parity = MODBUS_PARITY_DEFAULT;
@@ -174,18 +190,51 @@ int config_parse(const char *buf, uint16_t len, DeviceConfig *cfg) {
                     if (strcmp(key, "mqtt_broker") == 0) {
                         strncpy(cfg->mqtt_broker, val, sizeof(cfg->mqtt_broker) - 1u);
 
+                    } else if (strcmp(key, "syslog_server") == 0) {
+                        const char *e;
+                        uint32_t port = SYSLOG_PORT_DEFAULT;
+                        if (strcmp(val, "off") == 0 || strcmp(val, "0") == 0) {
+                            cfg->syslog_off = 1;
+                            cfg->syslog_server[0] = '\0';
+                        } else if (parse_ipv4(val, &e) && (size_t)(e - val) < sizeof(cfg->syslog_server) &&
+                                   (*e == '\0' || (*e == ':' && parse_uint(e + 1, &e, &port) &&
+                                                   *e == '\0' && port >= 1u && port <= 65535u))) {
+                            const char *colon = strchr(val, ':');
+                            size_t n = colon ? (size_t)(colon - val) : strlen(val);
+                            memcpy(cfg->syslog_server, val, n);
+                            cfg->syslog_server[n] = '\0';
+                            cfg->syslog_port = (uint16_t)port;
+                            cfg->syslog_off = 0;
+                        } else {
+                            printf("[CFG] Bad syslog_server: %s (IPv4[:port] or off)\n", val);
+                        }
+
                     } else if (strcmp(key, "mqtt_port") == 0) {
                         int p = atoi(val);
                         if (p > 0 && p <= 65535)
                             cfg->mqtt_port = (uint16_t)p;
 
                     } else if (strcmp(key, "mqtt_qos") == 0 ||
-                               strcmp(key, "mqtt_retain") == 0) {
+                               strcmp(key, "mqtt_retain") == 0 ||
+                               strcmp(key, "mqtt_log") == 0) {
                         if (strcmp(val, "0") == 0 || strcmp(val, "1") == 0) {
-                            if (key[5] == 'q') cfg->mqtt_qos = (uint8_t)(val[0] - '0');
-                            else               cfg->mqtt_retain = (uint8_t)(val[0] - '0');
+                            uint8_t v = (uint8_t)(val[0] - '0');
+                            if (key[5] == 'q')      cfg->mqtt_qos = v;
+                            else if (key[5] == 'r') cfg->mqtt_retain = v;
+                            else                    cfg->mqtt_log = v;
                         } else {
                             printf("[CFG] Bad %s: %s (0 or 1)\n", key, val);
+                        }
+
+                    } else if (strcmp(key, "stats_interval_s") == 0) {
+                        char *end;
+                        long v = strtol(val, &end, 10);
+                        if (end != val && *end == '\0' && v >= (long)STATS_INTERVAL_MIN_S &&
+                            v <= (long)STATS_INTERVAL_MAX_S) {
+                            cfg->stats_interval_s = (uint16_t)v;
+                        } else {
+                            printf("[CFG] Bad %s: %s (%u-%u), keeping default\n", key, val,
+                                   STATS_INTERVAL_MIN_S, STATS_INTERVAL_MAX_S);
                         }
 
                     } else if (strcmp(key, "modbus_poll_delay_ms") == 0 ||
@@ -267,9 +316,10 @@ int config_parse(const char *buf, uint16_t len, DeviceConfig *cfg) {
         if (cfg->slaves[i].interval_ms == 0u)
             cfg->slaves[i].interval_ms = cfg->modbus_poll_interval_ms;
 
-    printf("[CFG] Loaded: broker=%s:%u qos=%u retain=%u, %u slaves, bus %lu 8%c%u, "
+    printf("[CFG] Loaded: broker=%s:%u qos=%u retain=%u mqtt_log=%u, %u slaves, bus %lu 8%c%u, "
            "interval %lu ms, gap %u ms, timeout %u ms, prefix=%s\n",
-           cfg->mqtt_broker, cfg->mqtt_port, cfg->mqtt_qos, cfg->mqtt_retain, cfg->slave_count,
+           cfg->mqtt_broker, cfg->mqtt_port, cfg->mqtt_qos, cfg->mqtt_retain, cfg->mqtt_log,
+           cfg->slave_count,
            (unsigned long)cfg->modbus_baud, cfg->modbus_parity, cfg->modbus_stop_bits,
            (unsigned long)cfg->modbus_poll_interval_ms,
            cfg->modbus_poll_delay_ms, cfg->modbus_timeout_ms,

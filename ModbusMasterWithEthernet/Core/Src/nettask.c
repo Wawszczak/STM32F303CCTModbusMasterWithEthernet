@@ -8,6 +8,10 @@
  *   4. Start ModbusTask with loaded config
  *   5. Connect MQTT broker (from config)
  *   6. Loop: publish changed Modbus lines (telemetry.c) to MQTT
+ *
+ * Administrator commands (diag.h): <prefix>/cmd/read (read any register),
+ * <prefix>/cmd/reboot; answers on <prefix>/reply/<name>. The printf log goes
+ * to syslog and, with mqtt_log=1, to <prefix>/log (netlog.h, logbuf.h).
  */
 
 #include "FreeRTOS.h"
@@ -24,6 +28,7 @@
 #include "netif/ethernet.h"
 #include "lwip/prot/ethernet.h"
 #include "lwip/etharp.h"
+#include "lwip/udp.h"
 
 #include "ethernetif_ksz8851.h"
 #include "ksz8851.h"
@@ -35,6 +40,9 @@
 #include "ModbusTask.h"
 #include "telemetry.h"
 #include "mb_write.h"
+#include "diag.h"
+#include "logbuf.h"
+#include "netlog.h"
 #include "ccmram.h"
 #include <string.h>
 #include <stdio.h>
@@ -54,6 +62,8 @@ extern IWDG_HandleTypeDef hiwdg;
 #define TFTP_RETRY_DELAY_MS     2000u
 
 #define MQTT_RECONNECT_MS       5000u   /* minimum time between reconnect attempts */
+#define REBOOT_DELAY_MS         1000u   /* after "offline" and the last log lines went out */
+#define LOG_MSGS_PER_ROUND      4u      /* log messages per publishing round, after telemetry */
 #define PUBLISH_CHECK_MS        100u    /* fallback poll for pending telemetry */
 
 /* -------------------------------------------------------------------------- */
@@ -126,11 +136,89 @@ static char      gCmdPayload[CMD_PAYLOAD_MAX];
 static u16_t     gCmdLen;
 static bool      gSubPending;
 
+/* Administrator commands <prefix>/cmd/<name> (diag.h), same callbacks. */
+static DiagCmd   gAdm = DIAG_NONE;
+static char      gAdmPayload[DIAG_PAYLOAD_MAX];
+static u16_t     gAdmLen;
+static bool      gAdmTooLong;
+/* The answer to a read: written by the tcpip thread (bad request) or by the
+ * Modbus task (read_done) while gReadBusy, published and freed by the tcpip
+ * thread. One read at a time keeps it single-owner. */
+static char          gReply[DIAG_REPLY_MAX];
+static volatile bool gReplyReady;
+static volatile bool gReadBusy;
+static volatile bool gRebootRequested;
+static char          gReplyTopic[MQTT_TOPIC_MAXLEN + 16];
+static char          gLogTopic[MQTT_TOPIC_MAXLEN + 16];
+/* syslog (netlog.h): the pcb is used only in the tcpip thread */
+static struct udp_pcb *gSyslogPcb;
+static ip_addr_t      gSyslogIp;
+static u16_t          gSyslogPort;
+static volatile bool  gSyslogOn;
+static struct tcpip_callback_msg *gPublishMsg;   /* preallocated: posting it never mallocs */
+
+/* Modbus task: the diagnostic read is done. */
+static void read_done(const DiagRead *r, const char *result, uint16_t detail,
+                      const uint16_t *values, uint8_t n, uint32_t ms) {
+    diag_format_read(gReply, sizeof gReply, r, result, detail, values, n, ms);
+    gReplyReady = true;
+    (void)tcpip_callbackmsg_trycallback(gPublishMsg);   /* else NetTask's loop posts it */
+}
+
+/* tcpip thread: a complete <prefix>/cmd/<name> message. */
+static void handle_admin(DiagCmd cmd) {
+    switch (cmd) {
+    case DIAG_READ: {
+        if (gReadBusy) {
+            printf("[DIAG] Read %.*s dropped: the previous one is still running\r\n",
+                   (int)gAdmLen, gAdmPayload);
+            break;
+        }
+        DiagRead rd;
+        const char *err = gAdmTooLong ? "request too long"
+                                      : diag_parse_read(gAdmPayload, gAdmLen, &rd);
+        gReadBusy = true;
+        if (err) {
+            printf("[DIAG] Bad read request: %s\r\n", err);
+            diag_format_error(gReply, sizeof gReply, gAdmPayload, gAdmLen, err);
+            gReplyReady = true;
+            (void)tcpip_callbackmsg_trycallback(gPublishMsg);
+        } else if (!ModbusTask_SubmitRead(&rd, read_done)) {
+            diag_format_error(gReply, sizeof gReply, gAdmPayload, gAdmLen, "Modbus task not running");
+            gReplyReady = true;
+            (void)tcpip_callbackmsg_trycallback(gPublishMsg);
+        }
+        break;
+    }
+    case DIAG_REBOOT:
+        if (!gAdmTooLong && diag_reboot_ok(gAdmPayload, gAdmLen)) {
+            printf("[SYS] Reboot requested over MQTT\r\n");
+            gRebootRequested = true;
+        } else {
+            printf("[SYS] Reboot ignored: the payload must be \"reboot\"\r\n");
+        }
+        break;
+    case DIAG_UNKNOWN:
+        printf("[MQTT] Unknown command %s (known: read, reboot)\r\n", gCmdTopic);
+        break;
+    default:
+        break;
+    }
+}
+
 static void mqtt_incoming_publish_cb(void *arg, const char *topic, u32_t tot_len) {
     (void)arg;
     gCmdLen = 0;
     snprintf(gCmdTopic, sizeof gCmdTopic, "%s", topic);
     gCmdState = mbw_parse_topic(&gConfig, topic, &gCmd);
+    gAdm = diag_topic(gConfig.mqtt_topic_prefix, topic);
+    gAdmLen = 0;
+    gAdmTooLong = tot_len >= DIAG_PAYLOAD_MAX;
+    if (gAdm != DIAG_NONE && (gMqtt->rx_buffer[0] & 0x01u)) {
+        printf("[MQTT] Ignoring retained command %s -- publish commands with retain off\r\n", topic);
+        gAdm = DIAG_NONE;
+        return;
+    }
     /* A retained command would run again on every reconnect (a relay
      * switching after a power cut): only live commands are executed. lwIP
      * keeps the PUBLISH fixed header in rx_buffer[0]; bit 0 = RETAIN. The
@@ -147,6 +235,20 @@ static void mqtt_incoming_publish_cb(void *arg, const char *topic, u32_t tot_len
 
 static void mqtt_incoming_data_cb(void *arg, const u8_t *data, u16_t len, u8_t flags) {
     (void)arg;
+    if (gAdm != DIAG_NONE) {
+        if (!gAdmTooLong && (u32_t)gAdmLen + len < DIAG_PAYLOAD_MAX) {
+            memcpy(gAdmPayload + gAdmLen, data, len);
+            gAdmLen = (u16_t)(gAdmLen + len);
+        } else {
+            gAdmTooLong = true;
+        }
+        if (flags & MQTT_DATA_FLAG_LAST) {
+            DiagCmd cmd = gAdm;
+            gAdm = DIAG_NONE;
+            handle_admin(cmd);
+        }
+        return;
+    }
     if (gCmdState == MBW_OK) {
         if ((u32_t)gCmdLen + len < CMD_PAYLOAD_MAX) {
             memcpy(gCmdPayload + gCmdLen, data, len);
@@ -170,23 +272,25 @@ static void mqtt_incoming_data_cb(void *arg, const u8_t *data, u16_t len, u8_t f
 }
 
 static void mqtt_sub_cb(void *arg, err_t result) {
-    (void)arg;
-    if (result == ERR_OK) printf("[MQTT] Subscribed to commands: %s/+/+/+/set\r\n", gConfig.mqtt_topic_prefix);
-    else { printf("[MQTT] Subscribe failed (%d), retrying\r\n", result); gSubPending = true; }
+    if (result == ERR_OK) printf("[MQTT] Subscribed to commands: %s\r\n", (const char *)arg);
+    else { printf("[MQTT] Subscribe to %s failed (%d), retrying\r\n", (const char *)arg, result); gSubPending = true; }
 }
 
-/* QoS 1: the broker keeps commands for us across short TCP drops. */
+/* QoS 1: the broker keeps commands for us across short TCP drops.
+ * Subscribing again to a filter we already have is harmless. */
 static void subscribe_commands(void) {
     static char filter[TELEM_TOPIC_MAX];
+    static char admin[MQTT_TOPIC_MAXLEN + 16];
     snprintf(filter, sizeof filter, "%s/+/+/+/set", gConfig.mqtt_topic_prefix);
-    gSubPending = mqtt_subscribe(gMqtt, filter, 1, mqtt_sub_cb, NULL) != ERR_OK;
+    diag_filter(gConfig.mqtt_topic_prefix, admin, sizeof admin);
+    gSubPending = mqtt_subscribe(gMqtt, filter, 1, mqtt_sub_cb, filter) != ERR_OK ||
+                  mqtt_subscribe(gMqtt, admin, 1, mqtt_sub_cb, admin) != ERR_OK;
 }
 
 /* -------------------------------------------------------------------------- */
 /* Telemetry publishing — everything here runs in the tcpip thread            */
 /* -------------------------------------------------------------------------- */
 static void mqtt_pub_cb(void *arg, err_t result);
-static struct tcpip_callback_msg *gPublishMsg;   /* preallocated: posting it never mallocs */
 
 static char gStatusTopic[TELEM_TOPIC_MAX];       /* <prefix>/status: LWT + "online" */
 
@@ -199,9 +303,73 @@ static int publish_value(uint8_t line, uint8_t reg, const char *topic,
     return e == ERR_OK ? 0 : -1;   /* ERR_MEM: no request slot / ring buffer space yet */
 }
 
+static void do_syslog_open(void *ctx) {
+    (void)ctx;
+    gSyslogPcb = udp_new();
+    gSyslogOn = gSyslogPcb != NULL;
+    if (!gSyslogOn) printf("[NET] syslog: udp_new failed, log on UART only\r\n");
+}
+
+/* One datagram per line (RFC 5424). A line that finds no pbuf is lost. */
+static void syslog_send(const char *buf, uint16_t n) {
+    char frame[NETLOG_FRAME_MAX];                /* tcpip thread stack: 4 KB */
+    uint16_t pos = 0, len;
+    const char *line;
+    while (pos < n) {
+        len = netlog_next_line(buf, n, &pos, &line);
+        if (len == 0u || netlog_skip(line, len)) continue;
+        int fl = netlog_frame(frame, sizeof frame, gMqttClientId, line, len);
+        struct pbuf *p = pbuf_alloc(PBUF_TRANSPORT, (u16_t)fl, PBUF_RAM);
+        if (p == NULL) return;
+        (void)pbuf_take(p, frame, (u16_t)fl);
+        (void)udp_sendto(gSyslogPcb, p, &gSyslogIp, gSyslogPort);
+        pbuf_free(p);
+    }
+}
+
+/* Log lines to syslog and, with mqtt_log=1, to <prefix>/log: several lines per
+ * MQTT message, QoS 0 (a lost log message is not worth a request slot waiting
+ * for PUBACK). Syslog does not wait for MQTT: with syslog on, a chunk that
+ * MQTT cannot take right now goes to syslog only. */
+static void publish_log(void) {
+    bool mqtt = gConfig.mqtt_log && gMqtt && mqtt_client_is_connected(gMqtt);
+    if (!gSyslogOn && !mqtt) return;             /* MQTT only and offline: keep the lines */
+    char buf[LOGBUF_MSG_MAX];
+    for (unsigned i = 0; i < LOG_MSGS_PER_ROUND; i++) {
+        uint16_t n = logbuf_peek(buf, sizeof buf);
+        if (n == 0u) break;
+        if (mqtt && mqtt_publish(gMqtt, gLogTopic, buf, n, 0, 0, mqtt_pub_cb,
+                                 (void *)UINTPTR_MAX) != ERR_OK) {
+            if (!gSyslogOn) break;               /* no room now: the next PUBACK retries */
+            mqtt = false;
+        }
+        if (gSyslogOn) syslog_send(buf, n);
+        logbuf_consume(n);
+    }
+}
+
+/* Answer to a read first (rare, someone waits for it), then telemetry, then log. */
 static void publish_pending(void) {
-    if (gMqtt && mqtt_client_is_connected(gMqtt))
+    if (gMqtt && mqtt_client_is_connected(gMqtt)) {
+        if (gReplyReady &&
+            mqtt_publish(gMqtt, gReplyTopic, gReply, (u16_t)strlen(gReply), 1, 0,
+                         mqtt_pub_cb, (void *)UINTPTR_MAX) == ERR_OK) {
+            gReplyReady = false;
+            gReadBusy = false;
+        }
         (void)telem_publish_pending(publish_value, NULL);
+    }
+    publish_log();
+}
+
+/* Last words before a reboot: the log so far and "offline" (a reset does not
+ * close the TCP connection, so the broker would send the LWT only after the
+ * keep-alive runs out, 90 s later). */
+static void do_announce_reboot(void *ctx) {
+    (void)ctx;
+    publish_log();
+    if (!(gMqtt && mqtt_client_is_connected(gMqtt))) return;
+    mqtt_publish(gMqtt, gStatusTopic, "offline", 7, 1, 1, mqtt_pub_cb, (void *)UINTPTR_MAX);
 }
 
 /* PUBACK (QoS 1) or sent (QoS 0): a request slot frees up -> send more.
@@ -441,6 +609,28 @@ static void NetTask(void *arg) {
                  mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
     }
 
+    /* ---- Where the log goes: syslog_server=, else DHCP option 7 ---- */
+    {
+        const char *ls = NULL, *ls_src = NULL;
+        if (!gConfig.syslog_off) {
+            if (gConfig.syslog_server[0]) { ls = gConfig.syslog_server; ls_src = "config"; }
+            else if ((ls = dhcp_get_log_server()) != NULL) ls_src = "DHCP option 7";
+        }
+        if (ls && ipaddr_aton(ls, &gSyslogIp)) {
+            gSyslogPort = gConfig.syslog_port;
+            printf("[NET] Log to syslog %s:%u (%s)%s\r\n", ls, (unsigned)gSyslogPort, ls_src,
+                   gConfig.mqtt_log ? " and MQTT" : "");
+            tcpip_callback(do_syslog_open, NULL);
+        } else {
+            printf("[NET] No syslog server (%s): log on the serial port%s\r\n",
+                   gConfig.syslog_off ? "syslog_server=off" : "no syslog_server=, no DHCP option 7",
+                   gConfig.mqtt_log ? " and MQTT" : " only");
+            if (!gConfig.mqtt_log) logbuf_disable();
+        }
+    }
+    diag_reply_topic(gConfig.mqtt_topic_prefix, "read", gReplyTopic, sizeof gReplyTopic);
+    snprintf(gLogTopic, sizeof gLogTopic, "%s/log", gConfig.mqtt_topic_prefix);
+
     /* ---- Start Modbus polling task ---- */
     telem_init(&gConfig);
     gPublishMsg = tcpip_callbackmsg_new(do_publish_pending, NULL);
@@ -478,8 +668,16 @@ static void NetTask(void *arg) {
         /* New Modbus values: publish them. PUBACKs keep the pipeline going on
          * their own (mqtt_pub_cb); this covers values that arrive while idle.
          * If the message is still queued, trycallback just fails: harmless. */
-        if (mqtt_connected && (telem_has_pending() || gSubPending))
+        bool log_ready = logbuf_has_line() &&
+                         (gSyslogOn || (gConfig.mqtt_log && mqtt_connected));
+        if ((mqtt_connected && (telem_has_pending() || gSubPending || gReplyReady)) || log_ready)
             (void)tcpip_callbackmsg_trycallback(gPublishMsg);
+
+        if (gRebootRequested) {
+            tcpip_callback(do_announce_reboot, NULL);
+            vTaskDelay(pdMS_TO_TICKS(REBOOT_DELAY_MS));
+            NVIC_SystemReset();
+        }
 
         /* Reconnect if link is up but MQTT is disconnected */
         if (!netif_is_link_up(&gnetif)) {

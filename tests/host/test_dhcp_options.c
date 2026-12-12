@@ -64,8 +64,24 @@ static void long_value_truncated_and_terminated(void)
     CHECK_EQ(strlen(dhcp_get_bootfile()), 63);
 }
 
+static void log_server_option_7(void)
+{
+    CHECK(dhcp_get_log_server() == NULL);
+    uint8_t buf[32] = { 0 };
+    const uint8_t v[] = { 192, 0, 2, 21, 192, 168, 1, 1 };   /* two servers: first wins */
+    memcpy(buf + 12, v, sizeof v);
+    struct pbuf p = { NULL, buf, sizeof buf, sizeof buf };
+    dhcp_option_hook(NULL, NULL, 0, NULL, DHCP_NAK, 7, 8, &p, 12);
+    CHECK(dhcp_get_log_server() == NULL);
+    dhcp_option_hook(NULL, NULL, 0, NULL, DHCP_ACK, 7, 3, &p, 12);   /* too short */
+    CHECK(dhcp_get_log_server() == NULL);
+    dhcp_option_hook(NULL, NULL, 0, NULL, DHCP_ACK, 7, 8, &p, 12);
+    CHECK_STR(dhcp_get_log_server(), "192.0.2.21");
+}
+
 int main(void)
 {
+    RUN(log_server_option_7);
     RUN(nothing_seen_returns_null);
     RUN(nak_and_other_options_ignored);
     RUN(option66_from_offer);

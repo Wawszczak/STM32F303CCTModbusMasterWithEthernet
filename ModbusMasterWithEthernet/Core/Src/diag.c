@@ -1,0 +1,153 @@
+/*
+ * diag.c — see diag.h
+ */
+#include "diag.h"
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+
+static const char *after_prefix(const char *prefix, const char *topic, const char *mid)
+{
+    size_t pl = strlen(prefix), ml = strlen(mid);
+    if (pl == 0u || strncmp(topic, prefix, pl) != 0) return NULL;
+    if (strncmp(topic + pl, mid, ml) != 0) return NULL;
+    return topic + pl + ml;
+}
+
+DiagCmd diag_topic(const char *prefix, const char *topic)
+{
+    const char *name = after_prefix(prefix, topic, "/cmd/");
+    if (name == NULL) return DIAG_NONE;
+    if (strcmp(name, "read") == 0) return DIAG_READ;
+    if (strcmp(name, "reboot") == 0) return DIAG_REBOOT;
+    return DIAG_UNKNOWN;
+}
+
+void diag_filter(const char *prefix, char *out, size_t size)
+{
+    snprintf(out, size, "%s/cmd/+", prefix);
+}
+
+void diag_reply_topic(const char *prefix, const char *name, char *out, size_t size)
+{
+    snprintf(out, size, "%s/reply/%s", prefix, name);
+}
+
+/* Trim spaces, tabs and line ends that a hand-typed mosquitto_pub may add. */
+static void trim(const char **s, uint16_t *len)
+{
+    while (*len && ((*s)[0] == ' ' || (*s)[0] == '\t')) { (*s)++; (*len)--; }
+    while (*len) {
+        char c = (*s)[*len - 1u];
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n') break;
+        (*len)--;
+    }
+}
+
+/* One decimal field, spaces around it allowed. Advances *p past it and past
+ * the following ',' (if any). False if there is no number or it is too big. */
+static bool field(const char **p, const char *end, uint32_t *out)
+{
+    const char *s = *p;
+    while (s < end && *s == ' ') s++;
+    uint32_t v = 0;
+    const char *d = s;
+    while (s < end && *s >= '0' && *s <= '9') {
+        v = v * 10u + (uint32_t)(*s - '0');
+        if (v > 0xFFFFFu) return false;
+        s++;
+    }
+    if (s == d) return false;
+    while (s < end && *s == ' ') s++;
+    if (s < end) {
+        if (*s != ',') return false;
+        s++;
+    }
+    *out = v;
+    *p = s;
+    return true;
+}
+
+const char *diag_parse_read(const char *s, uint16_t len, DiagRead *r)
+{
+    trim(&s, &len);
+    if (len == 0u) return "empty request, expected slave,fc,address[,count]";
+    if (len >= DIAG_PAYLOAD_MAX) return "request too long";
+    const char *p = s, *end = s + len;
+    uint32_t id, fc, addr, count = 1u;
+    if (!field(&p, end, &id) || !field(&p, end, &fc) || !field(&p, end, &addr))
+        return "expected slave,fc,address[,count]";
+    if (p < end && !field(&p, end, &count)) return "bad count";
+    if (p < end || end[-1] == ',') return "expected slave,fc,address[,count]";
+    if (id < 1u || id > 247u) return "slave must be 1-247";
+    if (fc < 1u || fc > 4u) return "fc must be 1-4 (read functions)";
+    if (addr > 0xFFFFu) return "address must be 0-65535";
+    uint32_t max = fc <= 2u ? DIAG_MAX_BITS : DIAG_MAX_REGS;
+    if (count < 1u || count > max)
+        return fc <= 2u ? "count must be 1-64 for fc 1/2" : "count must be 1-16 for fc 3/4";
+    if (addr + count - 1u > 0xFFFFu) return "address + count beyond 65535";
+    r->id = (uint8_t)id;
+    r->function = (uint8_t)fc;
+    r->address = (uint16_t)addr;
+    r->count = (uint8_t)count;
+    return NULL;
+}
+
+bool diag_reboot_ok(const char *s, uint16_t len)
+{
+    trim(&s, &len);
+    return len == 6u && memcmp(s, "reboot", 6u) == 0;
+}
+
+/* snprintf that keeps track of the position and never runs past `size` */
+typedef struct { char *buf; size_t size, pos; } Out;
+
+static void put(Out *o, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void put(Out *o, const char *fmt, ...)
+{
+    if (o->pos + 1u >= o->size) return;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(o->buf + o->pos, o->size - o->pos, fmt, ap);
+    va_end(ap);
+    if (n < 0) return;
+    o->pos += (size_t)n;
+    if (o->pos >= o->size) o->pos = o->size - 1u;
+}
+
+int diag_format_read(char *out, size_t size, const DiagRead *r, const char *result,
+                     uint16_t detail, const uint16_t *values, uint8_t n, uint32_t ms)
+{
+    Out o = { out, size, 0 };
+    out[0] = '\0';
+    put(&o, "{\"req\":\"%u,%u,%u,%u\",\"result\":\"%s\"", r->id, r->function,
+        r->address, r->count, result);
+    if (strcmp(result, "ok") == 0) {
+        put(&o, ",\"values\":[");
+        for (uint8_t i = 0; i < n; i++) put(&o, i ? ",%u" : "%u", values[i]);
+        put(&o, "]");
+    } else if (strcmp(result, "exception") == 0) {
+        put(&o, ",\"code\":%u", detail);
+    } else {
+        put(&o, ",\"bytes\":%u", detail);
+    }
+    put(&o, ",\"ms\":%lu}", (unsigned long)ms);
+    return (int)o.pos;
+}
+
+int diag_format_error(char *out, size_t size, const char *payload, uint16_t len,
+                      const char *error)
+{
+    char req[DIAG_PAYLOAD_MAX + 1u];
+    uint16_t n = len < DIAG_PAYLOAD_MAX ? len : DIAG_PAYLOAD_MAX;
+    for (uint16_t i = 0; i < n; i++) {
+        char c = payload[i];
+        req[i] = (c < ' ' || c > '~' || c == '"' || c == '\\') ? '?' : c;
+    }
+    req[n] = '\0';
+    Out o = { out, size, 0 };
+    out[0] = '\0';
+    put(&o, "{\"req\":\"%s%s\",\"result\":\"bad request\",\"error\":\"%s\"}",
+        req, len > n ? "..." : "", error);
+    return (int)o.pos;
+}

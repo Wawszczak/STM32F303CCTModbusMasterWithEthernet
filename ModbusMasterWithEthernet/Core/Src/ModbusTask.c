@@ -23,6 +23,11 @@
  * the register is published even if it did not change, so openHAB shows the
  * real state. After a failed write the current value is published again,
  * which takes back the state openHAB assumed for its command.
+ *
+ * Diagnostic reads (MQTT <prefix>/cmd/read, diag.h) of any register of any
+ * slave go out after pending writes and before the next scheduled read; their
+ * result goes back to the network task through the callback given with the
+ * request. They do not touch telemetry or the poll statistics.
  */
 #include "ModbusTask.h"
 #include "Modbus.h"
@@ -59,6 +64,11 @@ extern UART_HandleTypeDef huart1;
 static QueueHandle_t s_wq;
 static StaticQueue_t s_wq_cb;
 static uint8_t       s_wq_buf[MB_WRITE_QUEUE * sizeof(MbWrite)];
+
+static QueueHandle_t     s_rq;          /* one diagnostic read at a time */
+static StaticQueue_t     s_rq_cb;
+static uint8_t           s_rq_buf[sizeof(DiagRead)];
+static mb_read_done_fn   s_read_done;
 
 static TaskHandle_t      s_task;
 static volatile uint16_t s_rx_size;   /* bytes delivered by the last RX event */
@@ -256,6 +266,53 @@ static void wait_bus_quiet(uint32_t gap_us)
     }
 }
 
+/* One diagnostic read: any slave, any address, FC1-4. */
+static void diag_read(const DeviceConfig *cfg, const DiagRead *rd, uint8_t *tx, uint8_t *rx,
+                      uint32_t gap_us)
+{
+    static uint16_t regs[DIAG_MAX_REGS];     /* FC1/2: 64 bits packed in 4 */
+    static uint16_t vals[DIAG_MAX_BITS];
+    _Static_assert(DIAG_MAX_REGS * 16u >= DIAG_MAX_BITS, "packed bits fit in regs[]");
+    _Static_assert(5u + DIAG_MAX_REGS * 2u <= 64u, "reply fits in rx_frame");
+
+    Packet pkt;
+    memset(&pkt, 0, sizeof(pkt));
+    memset(regs, 0, sizeof(regs));
+    modbus_constructPacket(&pkt, rd->id, rd->function, rd->address, rd->count);
+    uint8_t tx_len = modbus_constructRawFrame(tx, &pkt, NULL);
+    uint8_t expect = response_len(rd->function, rd->count);
+    uint32_t timeout_ms = cfg->modbus_timeout_ms +
+                          ((uint32_t)(tx_len + expect) * s_char_us + 999u) / 1000u;
+    uint8_t got;
+    wait_bus_quiet(gap_us);
+    TickType_t t0 = xTaskGetTickCount();
+    MbResult r = transact(tx, tx_len, rx, expect, timeout_ms, &got);
+    uint32_t ms = (uint32_t)(xTaskGetTickCount() - t0) * portTICK_PERIOD_MS;
+
+    const char *res;
+    uint16_t detail = got;
+    uint8_t n = 0;
+    if (r == MB_OK) {
+        modbus_processReply(rx, got, &pkt, regs);
+        if (pkt.successful_requests > 0u) {
+            res = "ok";
+            n = rd->count;
+            if (rd->function <= 2u) modbus_unpackBits(regs, vals, n);
+            else                    memcpy(vals, regs, (size_t)n * sizeof(uint16_t));
+        } else if (pkt.exception_errors > 0u) {
+            res = "exception";
+            detail = got >= 3u ? rx[2] : 0u;
+        } else {
+            res = "bad reply";
+        }
+    } else {
+        res = r == MB_TIMEOUT ? "timeout" : r == MB_TX_FAIL ? "TX failed" : "uart error";
+    }
+    printf("[DIAG] Read slave %u fc%u %u x%u: %s (%lu ms)\n", rd->id, rd->function,
+           rd->address, rd->count, res, (unsigned long)ms);
+    if (s_read_done) s_read_done(rd, res, detail, vals, n, ms);
+}
+
 static void modbus_task(void *arg) {
     const DeviceConfig *cfg = (const DeviceConfig *)arg;
 
@@ -275,7 +332,8 @@ static void modbus_task(void *arg) {
         period[i] = pdMS_TO_TICKS(cfg->slaves[i].interval_ms);
     sched_init(&sched, period, cfg->slave_count, xTaskGetTickCount());
 
-    TickType_t report_at = xTaskGetTickCount() + pdMS_TO_TICKS(10000);
+    const uint32_t report_s = cfg->stats_interval_s ? cfg->stats_interval_s : STATS_INTERVAL_DEFAULT_S;
+    TickType_t report_at = xTaskGetTickCount() + pdMS_TO_TICKS(report_s * 1000u);
     uint32_t skipped_reported = 0, polls_reported = 0;
     /* diagnostics: what preceded a failure, and 10-second totals */
     TickType_t prev_end = xTaskGetTickCount();
@@ -291,6 +349,7 @@ static void modbus_task(void *arg) {
         uint32_t wait = 0;
         int pick;
         MbWrite w;
+        DiagRead rd;
         if (xQueueReceive(s_wq, &w, 0) == pdTRUE) {
             /* ---- write: ahead of all reads ---- */
             const ModbusSlaveConfig *sl = &cfg->slaves[w.line];
@@ -337,6 +396,11 @@ static void modbus_task(void *arg) {
                            r == MB_TX_FAIL ? "TX failed" : "UART error");
             }
             (void)sl;
+        } else if (xQueueReceive(s_rq, &rd, 0) == pdTRUE) {
+            /* ---- diagnostic read: after writes, ahead of scheduled reads ---- */
+            diag_read(cfg, &rd, tx_frame, rx_frame, gap_us);
+            prev_end = xTaskGetTickCount();
+            prev_id = rd.id;
         } else if ((pick = sched_pick(&sched, xTaskGetTickCount(), &wait)) < 0) {
             if (wait > pdMS_TO_TICKS(1000)) wait = pdMS_TO_TICKS(1000);   /* still report below */
             (void)xQueuePeek(s_wq, &w, (TickType_t)wait);   /* a write ends the wait early */
@@ -421,25 +485,26 @@ static void modbus_task(void *arg) {
         }
 
         if ((int32_t)(xTaskGetTickCount() - report_at) >= 0) {
-            report_at += pdMS_TO_TICKS(10000);
+            report_at += pdMS_TO_TICKS(report_s * 1000u);
             uint32_t polls = 0;
             unsigned silent = 0;
             for (uint8_t i = 0; i < sched.count; i++) {
                 polls += sched.polls[i];
                 if (sched_silent(&sched, i)) silent++;
             }
-            printf("[MB] 10 s: %lu polls/s (ok %lu, timeout %lu, uart err %lu, bad %lu), slots missed %lu, "
+            printf("[MB] Stats %lu s: %lu polls/s (ok %lu, timeout %lu, uart err %lu, bad %lu), slots missed %lu, "
                    "writes ok %lu failed %lu, silent lines %u\n",
-                   (unsigned long)((polls - polls_reported) / 10u), (unsigned long)n_ok,
+                   (unsigned long)report_s,
+                   (unsigned long)((polls - polls_reported) / report_s), (unsigned long)n_ok,
                    (unsigned long)n_timeout, (unsigned long)n_uart, (unsigned long)n_bad,
                    (unsigned long)(sched.skipped - skipped_reported),
                    (unsigned long)n_wr_ok, (unsigned long)n_wr_fail, silent);
             n_ok = n_timeout = n_uart = n_bad = n_wr_ok = n_wr_fail = 0;
             if (sched.skipped != skipped_reported) {
-                printf("[MB] Bus overloaded: %lu polls/s done, %lu slots missed in 10 s -- lower the "
+                printf("[MB] Bus overloaded: %lu polls/s done, %lu slots missed in %lu s -- lower the "
                        "rates, raise modbus_baud or shorten modbus_poll_delay_ms\n",
-                       (unsigned long)((polls - polls_reported) / 10u),
-                       (unsigned long)(sched.skipped - skipped_reported));
+                       (unsigned long)((polls - polls_reported) / report_s),
+                       (unsigned long)(sched.skipped - skipped_reported), (unsigned long)report_s);
                 skipped_reported = sched.skipped;
             }
             polls_reported = polls;
@@ -458,6 +523,7 @@ void ModbusTask_Start(const DeviceConfig *cfg) {
     s_bus_end_tick = xTaskGetTickCount();
     bus_configure(cfg);
     s_wq = xQueueCreateStatic(MB_WRITE_QUEUE, sizeof(MbWrite), s_wq_buf, &s_wq_cb);
+    s_rq = xQueueCreateStatic(1u, sizeof(DiagRead), s_rq_buf, &s_rq_cb);
     s_task = xTaskCreateStatic(modbus_task, "modbus", MODBUS_TASK_STACK, (void *)cfg,
                                MODBUS_TASK_PRIO, s_stack, &s_tcb);
     if (s_task == NULL) {
@@ -477,4 +543,11 @@ bool ModbusTask_SubmitWrite(const MbWrite *w)
 {
     if (s_wq == NULL || s_task == NULL) return false;
     return xQueueSend(s_wq, w, 0) == pdTRUE;
+}
+
+bool ModbusTask_SubmitRead(const DiagRead *r, mb_read_done_fn done)
+{
+    if (s_rq == NULL || s_task == NULL) return false;
+    s_read_done = done;
+    return xQueueSend(s_rq, r, 0) == pdTRUE;
 }

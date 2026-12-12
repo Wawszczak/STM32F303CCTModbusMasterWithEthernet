@@ -98,9 +98,16 @@ static err_t low_level_output(struct netif *netif, struct pbuf *p)
 {
   (void)netif;
   static uint32_t tx_count = 0;
-  // Linearize (KSZ wants contiguous frame). You can optimize with pbuf_coalesce(PBUF_RAW)
-  struct pbuf *q = pbuf_coalesce(p, PBUF_RAW);
-  if (!q) return ERR_MEM;
+  // The KSZ wants one contiguous frame. A chain (e.g. a TCP segment: headers
+  // in one pbuf, data in another) is copied. Not pbuf_coalesce: it frees p,
+  // which belongs to the caller -- TCP keeps it for retransmission -- and the
+  // caller's own pbuf_free then hit "pbuf_free: p->ref > 0" (seen once per
+  // boot, right after the MQTT SUBSCRIBE), with the segment's memory reused.
+  struct pbuf *q = p;
+  if (p->next != NULL) {
+    q = pbuf_clone(PBUF_RAW, PBUF_RAM, p);
+    if (!q) return ERR_MEM;
+  }
 
   bool ok = ksz_tx_frame((const uint8_t*)q->payload, (uint16_t)q->len);
   if (q != p) pbuf_free(q);
