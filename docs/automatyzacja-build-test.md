@@ -188,7 +188,7 @@ Uwagi otwarte (nie poprawione):
 
 Wyliczone z parametrów w kodzie, jeszcze nie zmierzone na sprzęcie. Czas odpowiedzi slave'a (t_s) zależy od urządzenia: przyjęto 3 ms (typowo) i 10 ms (wolne liczniki).
 
-**Limity konfiguracji** (`device_config.h`, `config_parser.c`): do 16 linii `slave=` (MODBUS_MAX_SLAVES), każda czyta do 8 kolejnych rejestrów lub cewek (MODBUS_MAX_REGS). To razem **maks. 128 wartości**. Ten sam adres slave'a może wystąpić w kilku liniach, z różnymi zakresami.
+**Limity konfiguracji** (`device_config.h`, `config_parser.c`): do 48 linii `slave=` (MODBUS_MAX_SLAVES; do 2026-12-11 było 16), każda czyta do 8 kolejnych rejestrów lub cewek (MODBUS_MAX_REGS). To razem **maks. 384 rejestry**. Ten sam adres slave'a może wystąpić w kilku liniach, z różnymi zakresami. Plik konfiguracyjny może mieć do 2048 B (CONFIG_FILE_MAX). Większy plik, więcej niż 48 linii `slave=` albo linia dłuższa niż 127 znaków to błąd w logu UART. Przy dwóch pierwszych urządzenie się restartuje, a za długa linia jest pomijana. Wcześniej plik powyżej 1024 B był po cichu obcinany. Tabela poniżej liczy jeszcze dla 16 linii.
 
 **Czas cyklu RS-485** (USART1 115200 8N1, 86,8 µs/znak; `ModbusTask.c`): jedno odpytanie to zapytanie 8 B (0,7 ms), potem max(2 ms opóźnienia, t_s), potem odpowiedź 5+2N B, potem stałe 10 ms przerwy (MODBUS_POLL_DELAY). Linie są odpytywane po kolei.
 
@@ -341,7 +341,7 @@ Wyniki trafiają do `tools/hil/results/<data>/` (poza gitem): `report.txt`, `uar
 | `modbus_poll_interval` | jak często czytać linię, która nie ma własnej częstotliwości: `250`, `250ms`, `5s`, `2min`, `20Hz`; od 10 ms (100 Hz) do 1 h | 1s |
 | `modbus_poll_delay_ms` | minimalna cisza na magistrali między dwoma zapytaniami. Firmware nigdy nie schodzi poniżej odstępu 3,5 znaku wymaganego przez RTU: ok. 4 ms przy 9600 Bd, 1,75 ms powyżej 19200 Bd. | 5 |
 | `modbus_timeout_ms` | czas na odpowiedź. Firmware dolicza czas, jaki sama odpowiedź zajmuje na magistrali, co ma znaczenie przy niskich prędkościach. | 500 |
-| `slave=id,fc,start,n[,deadband[,interval]]` | 6. pole to częstotliwość tej linii; puste pole zostawia wartość domyślną | — |
+| `slave=id,fc,start,n[,deadband[,interval[,type]]]` | 6. pole to częstotliwość tej linii; puste pole zostawia wartość domyślną. 7. pole to typ wartości (sekcja 5f) | — |
 
 Wartości domyślne magistrali to 115200 8N1, tak jak dotąd. Dzięki temu działające instalacje nie wymagają zmian. Sama specyfikacja Modbus przyjmuje jako domyślne 19200 8E1.
 
@@ -442,6 +442,65 @@ Kanały MQTT w openHAB domyślnie publikują komendy z `retained=false`. Nie nal
 - Zapis FC6 do MR-DI-4 (slave 110, rejestr 16) urządzenie odrzuciło wyjątkiem 2. Ścieżka wyjątku działa.
 - Odczyty bez zmian: 50 zapytań/s, 0 pominiętych.
 - **Nie sprawdzone na sprzęcie:** udany zapis z odczytem potwierdzającym. Potrzebne jest urządzenie z wyjściami (np. moduł przekaźników).
+
+## 5f. Typy wartości: int16 i liczby 32-bit (2026-12-11)
+
+Liczniki MR-RO-4 (liczba włączeń, czas włączenia) to liczby 32-bit zapisane w dwóch rejestrach. 7. pole linii `slave=` mówi, jak publikować rejestry tej linii. Nazwy typów są takie jak w bindingu Modbus openHAB, więc można je przepisać z `readValueType`:
+
+| Typ | Rejestrów na wartość | Kolejność słów | Payload |
+|---|---|---|---|
+| `uint16` (domyślny) | 1 | — | 0…65535 |
+| `int16` | 1 | — | −32768…32767 |
+| `uint32` / `int32` | 2 | starsze słowo w pierwszym rejestrze | 0…4294967295 / ze znakiem |
+| `uint32_swap` / `int32_swap` | 2 | młodsze słowo w pierwszym rejestrze | jw. |
+
+- Typy działają tylko dla FC3/FC4. Cewki i wejścia dyskretne są bitami.
+- Dla typów 32-bit liczba rejestrów musi być parzysta. Każda wartość ma jeden temat, nazwany numerem jej pierwszego rejestru.
+- Strefa nieczułości dla typów 32-bit jest liczona na całej wartości 32-bit. Zmiana dowolnego z dwóch słów wysyła wartość ponownie.
+- Rejestrów czytanych tylko jako część wartości 32-bit nie da się zapisać: komenda `/set` jest odrzucana z komunikatem „register is part of a 32-bit value”. Rejestr czytany też przez linię 16-bit da się zapisać.
+
+Przykład dla jednego przekaźnika MR-RO-4 (stan w rejestrze 16, liczniki w 18–23):
+
+```
+slave=101,3,16,1,,2s                 # stan przekaźnika: zapisywalny, odczyt co 2 s
+slave=101,3,18,6,,30s,int32_swap     # liczniki -> .../101/holding/18, 20, 22
+```
+
+**Pamięć:** po zmianie RAM 37,2 KB / 40 KB (90,8 %), CCMRAM 7,9 KB / 8 KB (96,6 %). Bufor pliku konfiguracyjnego (2 KB) jest w CCM. Sterta FreeRTOS ma po starcie ok. 1,1 KB wolnego (najmniej 928 B), więc nie mogła pożyczyć tego bufora.
+
+**Testy:**
+- Host: 11 nowych przypadków (limit linii, typy, za długa linia, kolejność słów, znak, strefa nieczułości 32-bit, blokada zapisu). Wszystkie przechodzą.
+- HIL boot + soak 1 min z dotychczasowym konfigiem (5 linii): 3000/3000 odczytów OK, 0 restartów.
+- HIL z konfigiem testowym `tools/hil/configs/hil-48-lines-all-types.cfg`: 48 linii, wszystkie typy, same odczyty z MR-DI-4 110–114. Po wgraniu na serwer z końcami linii CRLF plik ma 2000 B, czyli blisko limitu 2048 B. W docelowych konfigach komentarze trzeba pisać krótko.
+  - Pierwszy przebieg: 3346/3346 odczytów OK, ale **15 pominiętych slotów co 10 s**, choć magistrala była zajęta w ok. 50%. Przyczyna: 43 linie z odstępem 10 s były na termin w tej samej chwili. Ich seria (ok. 730 ms) wstrzymywała linie wejść 200 ms.
+  - Poprawka w `poll_sched.c`: linie z tym samym odstępem są przy starcie rozkładane równo w ramach odstępu, najdłużej w ciągu 10 s (SCHED_SPREAD_MAX). Stały rytm odpytywania utrzymuje potem te przesunięcia.
+  - Po poprawce: boot + soak 2 min PASS 16/16, 29 zapytań/s, 3518/3518 OK, 0 pominiętych slotów, 0 restartów.
+  - Wszystkie wejścia MR-DI-4 miały wartość 0, więc na sprzęcie nie widać różnicy między typami. Formatowanie typów sprawdzają testy hosta.
+
+## 5g. Pierwsza produkcyjna magistrala: cewki FC1 i ciche urządzenia (2026-12-12)
+
+Płytka zastąpiła bramkę Modbus TCP na magistrali z 9 modułami: 2× MR-DI-4, 5× MR-RO-4, 2× SDM-16RO. Konfig ma 46 linii przy 115200 8N1. Wyszły dwa problemy, których nie pokazała magistrala testowa.
+
+**1. Linia FC1/FC2 z wieloma cewkami publikowała cały bajt pod pierwszą cewką.**
+- Objaw: `modbus_processReply` (jak biblioteka ModbusMaster) pakuje cewki po 16 w jeden rejestr, a telemetria i zapisy traktują każdą wartość jako jedną cewkę. Linia `slave=102,1,824,8` po włączeniu cewki 828 publikowała `102/coil/824 = 16`, a `828` zostawało 0. Odczyt zwrotny zapisu nie potwierdzał więc stanu.
+- Linie z `count=1` działały, bo bit 0 to po prostu 0/1.
+- Poprawka: `modbus_unpackBits()` w `Modbus.c`. `ModbusTask.c` rozpakowuje odpowiedź FC1/FC2 na jedną wartość 0/1 na cewkę przed `telem_update`.
+- Testy: `fc01_eight_coils_unpacked_one_per_value` (dokładnie ta ramka z magistrali) i `unpack_bits_across_words`.
+- Na płytce: zapis `102/coil/828/set` 1, a potem 0. Zapis OK, stan `828 = 1` wrócił po 246 ms, `0` po 91 ms.
+
+**2. Moduł, który nie odpowiada, zajmował magistralę.**
+- Objaw: dwa MR-RO-4 nie odpowiadały wcale (0 B). Każde zapytanie czekało pełny timeout, ok. 104 ms przy `modbus_timeout_ms=100`. 16 linii zajmowało ok. 40% czasu magistrali. Wynik: 40–47 timeoutów i 73–93 pominięte sloty na 10 s oraz komunikat „Bus overloaded”.
+- Poprawka w `poll_sched`:
+  - `sched_result()` liczy kolejne zapytania bez żadnego bajtu odpowiedzi.
+  - Po `SCHED_SILENT_AFTER` = 3 takich zapytaniach linia jest odpytywana nie częściej niż co `SCHED_SILENT_RETRY` = 10 s. Linie, które i tak mają dłuższy odstęp, zostają przy swoim.
+  - Pierwsza odpowiedź przywraca normalny odstęp. Wyjątek, szum albo urwana ramka liczą się jako odpowiedź, bo urządzenie wtedy żyje.
+  - UART pokazuje `[MB] Slave N fcF reg R silent (3 polls without a reply)`. Raport co 10 s ma pole `silent lines N`.
+- Testy: `dead_slaves_back_off_and_free_the_bus` (dokładnie ten układ 46 linii), `answer_restores_the_period`, `silent_reported_once_and_any_reply_counts`.
+- Na płytce z tym samym konfigiem (`modbus_timeout_ms=100`): 8–16 timeoutów i 14–20 pominiętych slotów na 10 s, `silent lines 16`.
+
+**Wniosek dla konfigów:** zapytanie do martwego urządzenia musi trwać krócej niż najkrótszy odstęp odpytywania. Inaczej szybkie linie tracą slot przy każdej takiej próbie. Przy liniach co 100 ms trzeba więc dać `modbus_timeout_ms=50`. Moduły F&F i Aspar odpowiadają w kilka ms: całe zapytanie trwa ok. 17 ms razem z 10 ms przerwy. Symulacja z martwymi modułami i timeoutem 50 ms daje 0 pominiętych slotów. Na płytce (46 linii, timeout 50 ms, jeden moduł martwy): martwe zapytanie trwa 53–54 ms, 4–8 timeoutów na 10 s, 0 pominiętych slotów po pierwszych 10 s (2 w pierwszych 10 s, zanim linie przeszły w tryb rzadkiego odpytywania), 30–33 zapytania/s.
+
+Build: FLASH 162 116 B (61.8%), RAM 37 232 B (90.9%), CCMRAM 7 912 B.
 
 ## 6. Ryzyka
 

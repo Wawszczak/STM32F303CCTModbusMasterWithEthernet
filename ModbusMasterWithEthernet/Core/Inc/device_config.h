@@ -4,8 +4,9 @@
 #pragma once
 #include <stdint.h>
 
-#define MODBUS_MAX_SLAVES   16
+#define MODBUS_MAX_SLAVES   48   /* slave= lines, not devices: one device often needs several */
 #define MODBUS_MAX_REGS      8
+#define CONFIG_FILE_MAX   2048   /* bytes; a larger config file is refused, not cut short */
 
 #define MQTT_BROKER_MAXLEN  64
 #define MQTT_TOPIC_MAXLEN   64
@@ -19,11 +20,29 @@
 #define DEFAULT_TFTP_SERVER_IP  "192.0.2.10"
 #endif
 
+/* How the registers of a line are published (slave= 7th field). The 32-bit
+ * types take two registers per value, named after the openHAB Modbus binding:
+ * "int32"/"uint32" high word first, "*_swap" low word first. */
+typedef enum {
+    MB_TYPE_UINT16 = 0,   /* default */
+    MB_TYPE_INT16,
+    MB_TYPE_UINT32,
+    MB_TYPE_INT32,
+    MB_TYPE_UINT32_SWAP,
+    MB_TYPE_INT32_SWAP,
+} MbValueType;
+
+static inline uint8_t mb_type_width(uint8_t type)   /* registers per value */
+{
+    return (type >= MB_TYPE_UINT32) ? 2u : 1u;
+}
+
 typedef struct {
     uint8_t  id;
     uint8_t  function;
-    uint16_t start_reg;
     uint8_t  reg_count;
+    uint8_t  value_type;   /* MbValueType */
+    uint16_t start_reg;
     uint16_t deadband;   /* FC3/FC4: publish only when a value moved >= this far
                           * from the last published one; 0 = every change */
     uint32_t interval_ms;  /* how often this line is read (modbus_poll_interval if not given) */

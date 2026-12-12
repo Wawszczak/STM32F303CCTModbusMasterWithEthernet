@@ -57,10 +57,13 @@ MbwResult mbw_parse_topic(const DeviceConfig *cfg, const char *topic, MbWrite *w
     n = take_uint(p, (uint16_t)strlen(p), &reg);
     if (n == 0u || strcmp(p + n, "/set") != 0 || reg > 0xFFFFu) return MBW_BAD_TOPIC;
 
+    bool wide = false;
     for (uint8_t i = 0; i < cfg->slave_count; i++) {
         const ModbusSlaveConfig *sl = &cfg->slaves[i];
         if (sl->id != id || sl->function != read_fc) continue;
         if (reg < sl->start_reg || reg >= (uint32_t)sl->start_reg + sl->reg_count) continue;
+        /* FC6 writes one register: half of a 32-bit value is never meant */
+        if (mb_type_width(sl->value_type) != 1u) { wide = true; continue; }
         w->line = i;
         w->reg = (uint8_t)(reg - sl->start_reg);
         w->id = (uint8_t)id;
@@ -69,7 +72,7 @@ MbwResult mbw_parse_topic(const DeviceConfig *cfg, const char *topic, MbWrite *w
         w->value = 0;
         return MBW_OK;
     }
-    return MBW_NOT_CONFIGURED;
+    return wide ? MBW_WIDE : MBW_NOT_CONFIGURED;
 }
 
 MbwResult mbw_parse_value(const char *s, uint16_t len, MbWrite *w)
@@ -118,6 +121,7 @@ const char *mbw_result_str(MbwResult r)
         case MBW_READ_ONLY:      return "read-only table";
         case MBW_NOT_CONFIGURED: return "register not read by any slave= line";
         case MBW_BAD_VALUE:      return "bad value";
+        case MBW_WIDE:           return "register is part of a 32-bit value (read-only)";
         default:                 return "?";
     }
 }

@@ -253,6 +253,93 @@ static void deadband_zero_publishes_every_change(void)
     CHECK(telem_has_pending());
 }
 
+/* MR-RO-4 counters: openHAB "int32_swap" = low word in the first register */
+static void int32_swap_one_topic_per_pair(void)
+{
+    setup(1, 6);
+    cfg.slaves[0].id = 101; cfg.slaves[0].start_reg = 18;
+    cfg.slaves[0].value_type = MB_TYPE_INT32_SWAP;
+    uint16_t v[6] = {0x0001, 0x0002,          /* 0x00020001 = 131073 */
+                     0xFFFF, 0xFFFF,          /* -1 */
+                     0x0000, 0x8000};         /* INT32_MIN */
+    telem_update(0, v, 6);
+    CHECK_EQ(telem_publish_pending(fake_publish, NULL), 3);
+    CHECK_STR(log_[0].topic, "plant/dev1/101/holding/18");
+    CHECK_STR(log_[0].payload, "131073");
+    CHECK_STR(log_[1].topic, "plant/dev1/101/holding/20");
+    CHECK_STR(log_[1].payload, "-1");
+    CHECK_STR(log_[2].topic, "plant/dev1/101/holding/22");
+    CHECK_STR(log_[2].payload, "-2147483648");
+    CHECK_EQ(log_[2].reg, 2);                 /* value index, for publish_failed */
+}
+
+static void uint32_high_word_first_and_int16_signed(void)
+{
+    setup(2, 2);
+    cfg.slaves[0].value_type = MB_TYPE_UINT32;
+    cfg.slaves[1].value_type = MB_TYPE_INT16;
+    uint16_t a[2] = {0xFFFF, 0xFFFE};
+    uint16_t b[2] = {0xFFFB, 7};
+    telem_update(0, a, 2);
+    telem_update(1, b, 2);
+    CHECK_EQ(telem_publish_pending(fake_publish, NULL), 3);
+    CHECK_STR(log_[0].topic, "plant/dev1/1/holding/0");
+    CHECK_STR(log_[0].payload, "4294967294");
+    CHECK_STR(log_[1].topic, "plant/dev1/2/holding/100");
+    CHECK_STR(log_[1].payload, "-5");
+    CHECK_STR(log_[2].payload, "7");
+}
+
+/* a change in either half republishes the whole value, once */
+static void change_in_one_word_republishes_the_value(void)
+{
+    setup(1, 4);
+    cfg.slaves[0].value_type = MB_TYPE_UINT32_SWAP;
+    uint16_t v[4] = {10, 0, 20, 0};
+    telem_update(0, v, 4);
+    telem_publish_pending(fake_publish, NULL);
+    v[1] = 1;                                 /* high word of value 0 */
+    telem_update(0, v, 4);
+    CHECK_EQ(telem_publish_pending(fake_publish, NULL), 1);
+    CHECK_STR(log_[2].topic, "plant/dev1/1/holding/0");
+    CHECK_STR(log_[2].payload, "65546");
+    CHECK(!telem_has_pending());
+}
+
+static void deadband_on_32bit_values(void)
+{
+    setup(1, 2);
+    cfg.slaves[0].value_type = MB_TYPE_INT32;
+    cfg.slaves[0].deadband = 60;
+    uint16_t v[2] = {0x0000, 0xFFF0};         /* 65520 */
+    telem_update(0, v, 2);
+    telem_publish_pending(fake_publish, NULL);
+    v[0] = 0x0001; v[1] = 0x0020;             /* 65568: 48 more, across the word */
+    telem_update(0, v, 2);
+    CHECK(!telem_has_pending());
+    v[1] = 0x002C;                            /* 65580: 60 more */
+    telem_update(0, v, 2);
+    CHECK(telem_has_pending());
+    telem_publish_pending(fake_publish, NULL);
+    CHECK_STR(log_[1].payload, "65580");
+    v[0] = 0xFFFF; v[1] = 0xFFFF;             /* -1: far below */
+    telem_update(0, v, 2);
+    CHECK(telem_has_pending());
+}
+
+static void mark_dirty_counts_values_not_registers(void)
+{
+    setup(1, 4);
+    cfg.slaves[0].value_type = MB_TYPE_INT32;
+    read_line(0, 1);
+    telem_publish_pending(fake_publish, NULL);
+    telem_mark_dirty(0, 2);                   /* only values 0 and 1 exist */
+    CHECK(!telem_has_pending());
+    telem_mark_dirty(0, 1);
+    CHECK_EQ(telem_publish_pending(fake_publish, NULL), 1);
+    CHECK_STR(log_[2].topic, "plant/dev1/1/holding/2");
+}
+
 int main(void)
 {
     RUN(one_topic_per_register_with_plain_number);
@@ -269,5 +356,10 @@ int main(void)
     RUN(deadband_suppresses_small_changes);
     RUN(deadband_handles_signed_and_wrapping_values);
     RUN(deadband_zero_publishes_every_change);
+    RUN(int32_swap_one_topic_per_pair);
+    RUN(uint32_high_word_first_and_int16_signed);
+    RUN(change_in_one_word_republishes_the_value);
+    RUN(deadband_on_32bit_values);
+    RUN(mark_dirty_counts_values_not_registers);
     TEST_MAIN_END();
 }

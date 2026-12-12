@@ -34,3 +34,7 @@ void    modbus_constructPacket(Packet *packet, uint8_t id, uint8_t function,
 uint8_t modbus_constructRawFrame(uint8_t *frame, Packet *packet, uint16_t *writeRegisters);
 void    modbus_processReply(uint8_t *frame, uint8_t frameLength, Packet *packet,
                             uint16_t *readRegisters);
+/* FC01/FC02 replies come out of modbus_processReply packed 16 coils per
+ * register (bit 0 of word 0 = first coil). Spread n of them to one 0/1 value
+ * each, as the rest of the firmware (telemetry, writes) indexes coils. */
+void    modbus_unpackBits(const uint16_t *packed, uint16_t *out, uint8_t n);

@@ -17,6 +17,7 @@
  * No RTOS dependency, so it is unit-tested on the host.
  */
 #pragma once
+#include <stdbool.h>
 #include <stdint.h>
 #include "device_config.h"
 
@@ -26,9 +27,14 @@ typedef struct {
     uint8_t  count;
     uint32_t skipped;          /* slots missed because the bus was busy (overload) */
     uint32_t polls[MODBUS_MAX_SLAVES];   /* completed polls per line */
+    uint8_t  timeouts[MODBUS_MAX_SLAVES]; /* consecutive unanswered polls per line */
 } PollSched;
 
-/* All lines due at `now`, in order. Periods in ticks (0 is treated as 1). */
+/* Lines that share a period are spread evenly over it (but over at most
+ * SCHED_SPREAD_MAX ticks); the first of each group is due at `now`. */
+#define SCHED_SPREAD_MAX  10000u   /* ticks: 10 s at the 1 kHz FreeRTOS tick */
+
+/* Periods in ticks (0 is treated as 1). */
 void sched_init(PollSched *s, const uint32_t *period, uint8_t count, uint32_t now);
 
 /* Most overdue line that is due at `now`, or -1 and *wait = ticks until the
@@ -41,3 +47,16 @@ void sched_poke(PollSched *s, uint8_t line, uint32_t now);
 
 /* `line` has been polled; `now` is the time the poll finished. */
 void sched_done(PollSched *s, uint8_t line, uint32_t now);
+
+/* A slave that does not answer costs the whole reply timeout on every poll:
+ * a dead relay module read every 2 s on 8 lines took ~20 % of the bus and
+ * delayed the 100 ms input lines. After SCHED_SILENT_AFTER polls of a line in
+ * a row without any reply, that line is polled at most every
+ * SCHED_SILENT_RETRY ticks; the first reply restores its own period.
+ * Call before sched_done: answered = some reply came (an exception or a
+ * corrupt frame still means the slave is there). Returns true when this poll
+ * made the line silent (to log it once). */
+#define SCHED_SILENT_AFTER  3u
+#define SCHED_SILENT_RETRY  10000u   /* ticks: 10 s */
+bool sched_result(PollSched *s, uint8_t line, bool answered);
+bool sched_silent(const PollSched *s, uint8_t line);

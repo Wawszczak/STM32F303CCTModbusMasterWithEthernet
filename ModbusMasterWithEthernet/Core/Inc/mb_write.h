@@ -10,7 +10,8 @@
  * Only registers that a configured slave= line reads (FC1 for coils, FC3 for
  * holding) can be written: a typo in openHAB cannot reach a register nobody
  * configured, and the write is confirmed by reading that line right after.
- * "discrete" and "input" are read-only in Modbus.
+ * "discrete" and "input" are read-only in Modbus; so are registers read only
+ * by lines with a 32-bit type.
  */
 #pragma once
 #include "device_config.h"
@@ -33,6 +34,7 @@ typedef enum {
     MBW_READ_ONLY,        /* discrete / input */
     MBW_NOT_CONFIGURED,   /* no slave= line reads this register */
     MBW_BAD_VALUE,        /* payload not a valid value for the table */
+    MBW_WIDE,             /* only read as part of a 32-bit value: not writable */
 } MbwResult;
 
 /* Fill everything but `value` from the topic. */

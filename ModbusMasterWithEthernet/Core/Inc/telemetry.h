@@ -7,7 +7,10 @@
  *   Topic:   <prefix>/<slave>/<table>/<register>
  *            table = coil (FC1) | discrete (FC2) | holding (FC3) | input (FC4),
  *            the same names as the openHAB Modbus binding
- *   Payload: decimal value, e.g. "1234" (coil/discrete: "0" or "1")
+ *   Payload: decimal value, e.g. "1234" (coil/discrete: "0" or "1"); signed
+ *            for int16/int32 lines, e.g. "-5"
+ *   32-bit lines (slave= type int32, uint32, *_swap): one topic per register
+ *            pair, named after its first register.
  *   Availability: <prefix>/status = "online" / "offline" (retained, LWT)
  *
  * Only values that changed since the last publish are sent (by at least the
@@ -26,7 +29,10 @@
 #include <stdbool.h>
 
 #define TELEM_TOPIC_MAX    128u
-#define TELEM_PAYLOAD_MAX  8u
+#define TELEM_PAYLOAD_MAX  12u   /* "-2147483648" + NUL */
+
+/* `reg` below is the index of a value within its line: the register index for
+ * 16-bit lines, register pair index for 32-bit lines. */
 
 /* Publish one value. Return 0 if the MQTT client accepted it (queued),
  * non-zero if it refused (out of request slots / buffer). `line`/`reg` come
@@ -52,5 +58,5 @@ int      telem_publish_pending(telem_publish_fn fn, void *arg);
 /* "<prefix>/status" (exposed for nettask.c and tests). */
 void     telem_status_topic(char *topic);
 /* Topic and payload for one value (exposed for tests). Returns payload length. */
-int      telem_format(uint8_t line, uint8_t reg, uint16_t value,
+int      telem_format(uint8_t line, uint8_t reg, uint32_t value,
                       char *topic, char *payload);

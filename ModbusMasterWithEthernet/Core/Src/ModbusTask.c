@@ -270,7 +270,7 @@ static void modbus_task(void *arg) {
     uint32_t gap_us = cfg->modbus_poll_delay_ms * 1000u;
     if (gap_us < t35_us(cfg)) gap_us = t35_us(cfg);
 
-    uint32_t period[MODBUS_MAX_SLAVES];
+    static uint32_t period[MODBUS_MAX_SLAVES];    /* RAM, not this stack */
     for (uint8_t i = 0; i < cfg->slave_count; i++)
         period[i] = pdMS_TO_TICKS(cfg->slaves[i].interval_ms);
     sched_init(&sched, period, cfg->slave_count, xTaskGetTickCount());
@@ -364,6 +364,11 @@ static void modbus_task(void *arg) {
             if (r == MB_OK) {
                 uint16_t regs[MODBUS_MAX_REGS] = {0};
                 modbus_processReply(rx_frame, got, &pkt, regs);
+                if (pkt.successful_requests > 0u && sl->function <= 2u) {
+                    uint16_t packed[(MODBUS_MAX_REGS + 15u) / 16u];   /* one coil per value */
+                    memcpy(packed, regs, sizeof(packed));
+                    modbus_unpackBits(packed, regs, sl->reg_count);
+                }
                 if (pkt.successful_requests > 0u) {
                     telem_update(line, regs, sl->reg_count);
                     for (uint8_t i = 0; confirm[line] && i < sl->reg_count; i++)
@@ -402,6 +407,14 @@ static void modbus_task(void *arg) {
                 fails[line] = 0;
             }
 
+            /* no byte at all = nobody there; anything else (exception, noise,
+             * a torn frame) means the slave is alive */
+            if (sched_result(&sched, line, !(r == MB_TIMEOUT && got == 0u)))
+                printf("[MB] Slave %u fc%u reg %u silent (%u polls without a reply): "
+                       "now read every %lu s until it answers\n",
+                       sl->id, sl->function, sl->start_reg, SCHED_SILENT_AFTER,
+                       (unsigned long)(SCHED_SILENT_RETRY / 1000u));
+
             prev_end = t_end;
             prev_id = sl->id;
             sched_done(&sched, line, xTaskGetTickCount());
@@ -410,13 +423,17 @@ static void modbus_task(void *arg) {
         if ((int32_t)(xTaskGetTickCount() - report_at) >= 0) {
             report_at += pdMS_TO_TICKS(10000);
             uint32_t polls = 0;
-            for (uint8_t i = 0; i < sched.count; i++) polls += sched.polls[i];
+            unsigned silent = 0;
+            for (uint8_t i = 0; i < sched.count; i++) {
+                polls += sched.polls[i];
+                if (sched_silent(&sched, i)) silent++;
+            }
             printf("[MB] 10 s: %lu polls/s (ok %lu, timeout %lu, uart err %lu, bad %lu), slots missed %lu, "
-                   "writes ok %lu failed %lu\n",
+                   "writes ok %lu failed %lu, silent lines %u\n",
                    (unsigned long)((polls - polls_reported) / 10u), (unsigned long)n_ok,
                    (unsigned long)n_timeout, (unsigned long)n_uart, (unsigned long)n_bad,
                    (unsigned long)(sched.skipped - skipped_reported),
-                   (unsigned long)n_wr_ok, (unsigned long)n_wr_fail);
+                   (unsigned long)n_wr_ok, (unsigned long)n_wr_fail, silent);
             n_ok = n_timeout = n_uart = n_bad = n_wr_ok = n_wr_fail = 0;
             if (sched.skipped != skipped_reported) {
                 printf("[MB] Bus overloaded: %lu polls/s done, %lu slots missed in 10 s -- lower the "

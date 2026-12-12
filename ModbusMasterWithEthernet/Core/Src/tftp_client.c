@@ -86,8 +86,12 @@ static void tftp_recv_cb(void *arg, struct udp_pcb *pcb, struct pbuf *p,
     }
 
     uint16_t data_len = (uint16_t)(p->tot_len - 4u);
-    if ((uint16_t)(s->buf_used + data_len) > s->buf_size) {
-        data_len = (uint16_t)(s->buf_size - s->buf_used);
+    if ((uint32_t)s->buf_used + data_len > s->buf_size) {
+        /* never hand back a file cut short: a truncated config would run */
+        printf("[TFTP] %s is larger than %u bytes\n", s->filename, (unsigned)s->buf_size);
+        pbuf_free(p);
+        tftp_finish(s, TFTP_ERR_TOO_LARGE);
+        return;
     }
     pbuf_copy_partial(p, s->buf + s->buf_used, data_len, 4);
     s->buf_used = (uint16_t)(s->buf_used + data_len);
@@ -166,7 +170,7 @@ int tftp_client_fetch(const ip_addr_t *server, const char *filename,
         s->abandoned = 1u;
         tcpip_callback(tftp_cleanup_cb, s);
         printf("[TFTP] Timeout fetching %s\n", filename);
-        return -2;
+        return TFTP_ERR_TIMEOUT;
     }
 
     int16_t result = s->result;

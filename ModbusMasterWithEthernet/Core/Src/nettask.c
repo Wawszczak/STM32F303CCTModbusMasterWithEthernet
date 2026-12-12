@@ -63,7 +63,7 @@ static struct netif       gnetif;
 static EventGroupHandle_t gNetEvents;
 static mqtt_client_t     *gMqtt;
 static ip_addr_t          gBrokerIp;
-static DeviceConfig       gConfig CCM_BSS;
+static DeviceConfig       gConfig;   /* RAM: CCM holds the config file buffer */
 /* lwIP heap (LWIP_RAM_HEAP_POINTER in lwipopts.h), CPU-only -> CCM-RAM */
 unsigned char lwip_ram_heap[LWIP_RAM_HEAP_BYTES] __attribute__((aligned(MEM_ALIGNMENT))) CCM_BSS;
 static char               gMqttClientId[32];
@@ -390,7 +390,9 @@ static void NetTask(void *arg) {
     tftp_server_str[sizeof(tftp_server_str) - 1u] = '\0';
 
     /* ---- Fetch config via TFTP, retry up to TFTP_MAX_RETRIES times ---- */
-    static uint8_t cfg_buf[1024] CCM_BSS;   /* filled by tftp_client by memcpy, not DMA */
+    /* CCM: no DMA into it (tftp_client copies). The FreeRTOS heap has only
+     * ~1 KB left at this point, so it cannot lend these 2 KB. */
+    static uint8_t cfg_buf[CONFIG_FILE_MAX] CCM_BSS;
     int cfg_len = 0;
     for (uint8_t attempt = 0; attempt < TFTP_MAX_RETRIES; attempt++) {
         HAL_IWDG_Refresh(&hiwdg);
@@ -399,9 +401,14 @@ static void NetTask(void *arg) {
                (unsigned)(attempt + 1u), (unsigned)TFTP_MAX_RETRIES);
 
         cfg_len = tftp_client_fetch(&tftp_server, cfg_filename,
-                                    cfg_buf, sizeof(cfg_buf),
+                                    cfg_buf, CONFIG_FILE_MAX,
                                     TFTP_FETCH_TIMEOUT_MS);
         if (cfg_len > 0) break;
+        if (cfg_len == TFTP_ERR_TOO_LARGE) {
+            printf("[NET] Config file %s is over %u bytes: shorten it (comments, "
+                   "spaces), resetting\r\n", cfg_filename, (unsigned)CONFIG_FILE_MAX);
+            NVIC_SystemReset();
+        }
 
         if (attempt + 1u < TFTP_MAX_RETRIES) {
             for (uint32_t t = 0; t < (TFTP_RETRY_DELAY_MS / 200u); t++) {
@@ -423,6 +430,9 @@ static void NetTask(void *arg) {
         printf("[NET] Config parse failed, resetting\r\n");
         NVIC_SystemReset();
     }
+    printf("[NET] Config %d B, %u slave lines; heap free %u B (lowest %u B)\r\n",
+           cfg_len, (unsigned)gConfig.slave_count, (unsigned)xPortGetFreeHeapSize(),
+           (unsigned)xPortGetMinimumEverFreeHeapSize());
 
     /* Fallback for missing topic prefix: use device MAC */
     if (gConfig.mqtt_topic_prefix[0] == '\0') {

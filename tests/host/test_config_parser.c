@@ -113,18 +113,85 @@ static void start_register_out_of_range_rejected(void)
     CHECK_EQ(c.slaves[0].start_reg, 65534);
 }
 
-static void slave_list_capped(void)
+static void build_slaves(char *s, int n)
 {
-    DeviceConfig c;
-    char s[1024] = "mqtt_broker=1.2.3.4\n";
-    for (int i = 1; i <= MODBUS_MAX_SLAVES + 4; i++) {
+    strcpy(s, "mqtt_broker=1.2.3.4\n");
+    for (int i = 1; i <= n; i++) {
         char line[32];
         snprintf(line, sizeof line, "slave=%d,3,0,1\n", i);
         strcat(s, line);
     }
+}
+
+static void slave_list_full_accepted(void)
+{
+    DeviceConfig c;
+    static char s[CONFIG_FILE_MAX];
+    build_slaves(s, MODBUS_MAX_SLAVES);
+    CHECK(strlen(s) < CONFIG_FILE_MAX);
     CHECK_EQ(parse(s, &c), 0);
     CHECK_EQ(c.slave_count, MODBUS_MAX_SLAVES);
     CHECK_EQ(c.slaves[MODBUS_MAX_SLAVES - 1].id, MODBUS_MAX_SLAVES);
+}
+
+/* silently dropping lines would leave outputs dead with no error: refuse */
+static void too_many_slave_lines_refused(void)
+{
+    DeviceConfig c;
+    static char s[CONFIG_FILE_MAX];
+    build_slaves(s, MODBUS_MAX_SLAVES + 1);
+    CHECK_EQ(parse(s, &c), -1);
+}
+
+static void value_types(void)
+{
+    DeviceConfig c;
+    const char *s =
+        "mqtt_broker=1.2.3.4\n"
+        "slave=1,3,0,2\n"
+        "slave=2,3,0,2,,,uint16\n"
+        "slave=3,4,0,2,,,INT16\n"
+        "slave=4,3,18,6,,30s,int32_swap\n"
+        "slave=5,3,0,2,,,uint32\n"
+        "slave=6,3,0,2,,,int32\n"
+        "slave=7,4,0,8,,,uint32_swap\n";
+    CHECK_EQ(parse(s, &c), 0);
+    CHECK_EQ(c.slave_count, 7);
+    CHECK_EQ(c.slaves[0].value_type, MB_TYPE_UINT16);
+    CHECK_EQ(c.slaves[1].value_type, MB_TYPE_UINT16);
+    CHECK_EQ(c.slaves[2].value_type, MB_TYPE_INT16);
+    CHECK_EQ(c.slaves[3].value_type, MB_TYPE_INT32_SWAP);
+    CHECK_EQ(c.slaves[3].interval_ms, 30000);
+    CHECK_EQ(c.slaves[4].value_type, MB_TYPE_UINT32);
+    CHECK_EQ(c.slaves[5].value_type, MB_TYPE_INT32);
+    CHECK_EQ(c.slaves[6].value_type, MB_TYPE_UINT32_SWAP);
+}
+
+static void bad_value_types_rejected(void)
+{
+    DeviceConfig c;
+    const char *s =
+        "mqtt_broker=1.2.3.4\n"
+        "slave=1,3,0,3,,,int32\n"        /* odd count: half a value */
+        "slave=2,1,0,2,,,int16\n"        /* coils are bits */
+        "slave=3,2,0,2,,,uint32\n"       /* discrete inputs too */
+        "slave=4,3,0,2,,,float32\n"      /* unknown type */
+        "slave=5,3,0,2,,,int32,\n"       /* eighth field */
+        "slave=6,3,0,2,,,uint16\n";
+    CHECK_EQ(parse(s, &c), 0);
+    CHECK_EQ(c.slave_count, 1);
+    CHECK_EQ(c.slaves[0].id, 6);
+}
+
+static void overlong_line_skipped_not_split(void)
+{
+    DeviceConfig c;
+    char s[400] = "mqtt_broker=1.2.3.4\n# ";
+    for (int i = 0; i < 200; i++) strcat(s, "x");
+    strcat(s, "\nslave=9,3,0,1\n");
+    CHECK_EQ(parse(s, &c), 0);
+    CHECK_EQ(c.slave_count, 1);
+    CHECK_EQ(c.slaves[0].id, 9);
 }
 
 static void long_broker_truncated_and_terminated(void)
@@ -334,7 +401,11 @@ int main(void)
     RUN(invalid_slave_id_and_count_rejected);
     RUN(write_or_unknown_function_rejected);
     RUN(start_register_out_of_range_rejected);
-    RUN(slave_list_capped);
+    RUN(slave_list_full_accepted);
+    RUN(too_many_slave_lines_refused);
+    RUN(value_types);
+    RUN(bad_value_types_rejected);
+    RUN(overlong_line_skipped_not_split);
     RUN(long_broker_truncated_and_terminated);
     RUN(invalid_port_keeps_default);
     RUN(length_limits_parsing);

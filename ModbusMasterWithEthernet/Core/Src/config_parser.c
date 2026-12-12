@@ -84,25 +84,40 @@ static int split_fields(char *s, char **f, int max_fields) {
     }
 }
 
+/* "uint16" "int16" "uint32" "int32" "uint32_swap" "int32_swap" (openHAB names) */
+static bool parse_type(const char *s, uint8_t *type) {
+    static const char *const names[] = {"uint16", "int16", "uint32", "int32",
+                                        "uint32_swap", "int32_swap"};
+    for (uint8_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+        if (ieq(s, names[i])) { *type = i; return true; }
+    return false;
+}
+
 /* One "slave=" value; returns false if the line must be skipped. */
 static bool parse_slave(char *val, ModbusSlaveConfig *sl) {
-    char *f[6];
-    int n = split_fields(val, f, 6);
-    if (n < 4 || n > 6) return false;
+    char *f[7];
+    int n = split_fields(val, f, 7);
+    if (n < 4 || n > 7) return false;
     uint32_t id, func, start, count, deadband = 0, interval = 0;
+    uint8_t type = MB_TYPE_UINT16;
     const char *e;
     if (!parse_uint(f[0], &e, &id) || *e) return false;
     if (!parse_uint(f[1], &e, &func) || *e) return false;
     if (!parse_uint(f[2], &e, &start) || *e) return false;
     if (!parse_uint(f[3], &e, &count) || *e) return false;
     if (n >= 5 && f[4][0] != '\0' && (!parse_uint(f[4], &e, &deadband) || *e)) return false;
-    if (n == 6 && f[5][0] != '\0' && !parse_interval(f[5], &interval)) return false;
+    if (n >= 6 && f[5][0] != '\0' && !parse_interval(f[5], &interval)) return false;
+    if (n == 7 && f[6][0] != '\0' && !parse_type(f[6], &type)) return false;
     /* Only read functions 1-4: ModbusTask polls with no write buffer, so a
      * write function here would send garbage write frames to the slave. */
     if (id < 1u || id > 247u || func < 1u || func > 4u ||
         count < 1u || count > MODBUS_MAX_REGS || start + count - 1u > 0xFFFFu ||
         deadband > 0xFFFFu)
         return false;
+    /* coils / discrete inputs are bits; a 32-bit value needs whole register pairs */
+    if (type != MB_TYPE_UINT16 && func < 3u) return false;
+    if (count % mb_type_width(type) != 0u) return false;
+    sl->value_type  = type;
     sl->id          = (uint8_t)id;
     sl->function    = (uint8_t)func;
     sl->start_reg   = (uint16_t)start;
@@ -127,6 +142,7 @@ int config_parse(const char *buf, uint16_t len, DeviceConfig *cfg) {
 
     char line[128];
     uint16_t pos = 0;
+    uint16_t extra_slaves = 0;   /* slave= lines beyond MODBUS_MAX_SLAVES */
 
     while (pos < len) {
         /* Extract one line */
@@ -137,7 +153,10 @@ int config_parse(const char *buf, uint16_t len, DeviceConfig *cfg) {
             line_len++;
         }
 
-        if (line_len > 0 && line_len < (uint16_t)sizeof(line)) {
+        if (line_len >= (uint16_t)sizeof(line)) {
+            printf("[CFG] Line longer than %u characters, skipped: %.40s...\n",
+                   (unsigned)sizeof(line) - 1u, buf + pos);
+        } else if (line_len > 0) {
             memcpy(line, buf + pos, line_len);
             line[line_len] = '\0';
             rtrim(line);
@@ -213,8 +232,7 @@ int config_parse(const char *buf, uint16_t len, DeviceConfig *cfg) {
 
                     } else if (strcmp(key, "slave") == 0) {
                         if (cfg->slave_count >= MODBUS_MAX_SLAVES)
-                            printf("[CFG] More than %u slave lines, ignoring: %s\n",
-                                   (unsigned)MODBUS_MAX_SLAVES, val);
+                            extra_slaves++;
                         else if (parse_slave((char *)val, &cfg->slaves[cfg->slave_count]))
                             cfg->slave_count++;
                         else
@@ -231,6 +249,11 @@ int config_parse(const char *buf, uint16_t len, DeviceConfig *cfg) {
 
     if (cfg->mqtt_broker[0] == '\0') {
         printf("[CFG] Error: mqtt_broker missing\n");
+        return -1;
+    }
+    if (extra_slaves) {
+        printf("[CFG] Error: %u slave lines, at most %u are supported\n",
+               (unsigned)(cfg->slave_count + extra_slaves), (unsigned)MODBUS_MAX_SLAVES);
         return -1;
     }
     if (cfg->slave_count == 0) {

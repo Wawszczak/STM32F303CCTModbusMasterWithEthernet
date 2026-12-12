@@ -13,7 +13,16 @@ static DeviceConfig cfg(void)
     c.slaves[1] = (ModbusSlaveConfig){ .id = 20,  .function = 1, .start_reg = 0,  .reg_count = 4 };
     c.slaves[2] = (ModbusSlaveConfig){ .id = 20,  .function = 3, .start_reg = 100, .reg_count = 2 };
     c.slaves[3] = (ModbusSlaveConfig){ .id = 30,  .function = 4, .start_reg = 0,  .reg_count = 2 };
-    c.slave_count = 4;
+    /* MR-RO-4 style: relay state 16 (16-bit) and counters 18..23 (int32_swap) */
+    c.slaves[4] = (ModbusSlaveConfig){ .id = 101, .function = 3, .start_reg = 16, .reg_count = 1 };
+    c.slaves[5] = (ModbusSlaveConfig){ .id = 101, .function = 3, .start_reg = 18, .reg_count = 6,
+                                       .value_type = MB_TYPE_INT32_SWAP };
+    /* same register read by a 32-bit and a 16-bit line: the 16-bit one wins */
+    c.slaves[6] = (ModbusSlaveConfig){ .id = 102, .function = 3, .start_reg = 0, .reg_count = 2,
+                                       .value_type = MB_TYPE_UINT32 };
+    c.slaves[7] = (ModbusSlaveConfig){ .id = 102, .function = 3, .start_reg = 1, .reg_count = 1,
+                                       .value_type = MB_TYPE_INT16 };
+    c.slave_count = 8;
     return c;
 }
 
@@ -112,6 +121,19 @@ static void coil_values(void)
     CHECK_EQ(val(5, "TOGGLE", &v), MBW_BAD_VALUE);
 }
 
+static void values_of_32bit_lines_are_not_writable(void)
+{
+    MbWrite w;
+    CHECK_EQ(topic("modbus/0219002a0001/101/holding/16/set", &w), MBW_OK);   /* relay */
+    CHECK_EQ(w.line, 4); CHECK_EQ(w.reg, 0);
+    CHECK_EQ(topic("modbus/0219002a0001/101/holding/18/set", &w), MBW_WIDE);
+    CHECK_EQ(topic("modbus/0219002a0001/101/holding/19/set", &w), MBW_WIDE);
+    CHECK_EQ(topic("modbus/0219002a0001/101/holding/17/set", &w), MBW_NOT_CONFIGURED);
+    CHECK_EQ(topic("modbus/0219002a0001/102/holding/1/set", &w), MBW_OK);
+    CHECK_EQ(w.line, 7); CHECK_EQ(w.reg, 0);
+    CHECK_EQ(topic("modbus/0219002a0001/102/holding/0/set", &w), MBW_WIDE);
+}
+
 int main(void)
 {
     RUN(holding_topic_maps_to_fc6_and_line);
@@ -120,5 +142,6 @@ int main(void)
     RUN(malformed_topics_rejected);
     RUN(register_values);
     RUN(coil_values);
+    RUN(values_of_32bit_lines_are_not_writable);
     TEST_MAIN_END();
 }

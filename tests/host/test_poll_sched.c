@@ -24,20 +24,46 @@ static uint32_t simulate(PollSched *s, uint32_t t0, uint32_t duration, uint32_t 
     return now;
 }
 
-static void all_due_at_start_in_order(void)
+static void equal_periods_spread_over_the_period(void)
 {
     PollSched s;
-    uint32_t p[3] = {100, 100, 100};
-    sched_init(&s, p, 3, 1000);
+    uint32_t p[4] = {300, 300, 300, 1000};
+    sched_init(&s, p, 4, 1000);
+    CHECK_EQ(s.due[0], 1000);
+    CHECK_EQ(s.due[1], 1100);
+    CHECK_EQ(s.due[2], 1200);
+    CHECK_EQ(s.due[3], 1000);                 /* alone in its group */
     uint32_t wait;
     CHECK_EQ(sched_pick(&s, 1000, &wait), 0);
     sched_done(&s, 0, 1001);
-    CHECK_EQ(sched_pick(&s, 1001, &wait), 1);
-    sched_done(&s, 1, 1002);
-    CHECK_EQ(sched_pick(&s, 1002, &wait), 2);
-    sched_done(&s, 2, 1003);
-    CHECK_EQ(sched_pick(&s, 1003, &wait), -1);
-    CHECK_EQ(wait, 97);                       /* line 0 due again at 1100 */
+    CHECK_EQ(sched_pick(&s, 1001, &wait), 3);
+    sched_done(&s, 3, 1002);
+    CHECK_EQ(sched_pick(&s, 1002, &wait), -1);
+    CHECK_EQ(wait, 98);                       /* line 1 at 1100 */
+}
+
+/* long periods are spread over 10 s at most: every line read soon after start */
+static void long_periods_spread_over_ten_seconds(void)
+{
+    PollSched s;
+    uint32_t p[4] = {3600000, 3600000, 3600000, 3600000};
+    sched_init(&s, p, 4, 0);
+    CHECK_EQ(s.due[3], 7500);
+}
+
+/* HIL 2026-12-11: 5 input lines at 200 ms plus 43 lines every 10 s, all due at
+ * once, missed 15 slots every 10 s at half the bus capacity. Spread: none. */
+static void slow_group_does_not_hold_back_fast_lines(void)
+{
+    PollSched s;
+    uint32_t p[48];
+    for (int i = 0; i < 48; i++) p[i] = i < 5 ? 200 : 10000;
+    uint32_t polls[MODBUS_MAX_SLAVES], gap[MODBUS_MAX_SLAVES];
+    sched_init(&s, p, 48, 0);
+    simulate(&s, 0, 120000, 17, polls, gap);
+    CHECK_EQ(s.skipped, 0);
+    for (int i = 0; i < 5; i++) CHECK(gap[i] <= 200 + 17);
+    CHECK_EQ(polls[47], 12);
 }
 
 static void rates_follow_periods(void)
@@ -154,9 +180,96 @@ static void poke_makes_line_due_now(void)
     CHECK_EQ(sched_pick(&s, 11, &wait), -1);
 }
 
+/* Bus where the lines in `dead` never answer: a poll costs `cost` ticks, or
+ * `cost_timeout` for a dead line (the whole reply timeout). Reports the polls
+ * per line; skipped slots are in s->skipped. */
+static uint32_t simulate_dead(PollSched *s, uint32_t t0, uint32_t duration, uint32_t cost,
+                              uint32_t cost_timeout, uint64_t dead, uint32_t *polls)
+{
+    uint32_t now = t0;
+    for (int i = 0; i < MODBUS_MAX_SLAVES; i++) polls[i] = 0;
+    while ((uint32_t)(now - t0) < duration) {
+        uint32_t wait = 0;
+        int line = sched_pick(s, now, &wait);
+        if (line < 0) { now += wait; continue; }
+        bool d = (dead >> line) & 1u;
+        polls[line]++;
+        now += d ? cost_timeout : cost;
+        sched_result(s, (uint8_t)line, !d);
+        sched_done(s, (uint8_t)line, now);
+    }
+    return now;
+}
+
+/* The F1 bus as found on 2026-12-12: 2 input lines at 100 ms, 20 relay
+ * states at 2 s, 20 counter lines at 30 s, 4 coil lines at 2 s; relay modules
+ * 108 and 109 (lines 26-41) dead. Without the back-off this was 73-93 missed
+ * slots per 10 s on the board (modbus_timeout_ms=100). A dead poll must also
+ * be shorter than the input period, or the input line misses a slot on every
+ * one: with modbus_timeout_ms=50 it takes ~54 ms. */
+static void dead_slaves_back_off_and_free_the_bus(void)
+{
+    PollSched s;
+    uint32_t p[46], polls[MODBUS_MAX_SLAVES];
+    p[0] = p[1] = 100;
+    for (int i = 2; i < 42; i += 2) { p[i] = 2000; p[i + 1] = 30000; }
+    for (int i = 42; i < 46; i++) p[i] = 2000;
+    uint64_t dead = 0;
+    for (int i = 26; i < 42; i++) dead |= 1ull << i;
+    sched_init(&s, p, 46, 0);
+    /* first 100 s: the dead lines go silent after 3 polls (90 s at 30 s) */
+    uint32_t now = simulate_dead(&s, 0, 100000, 17, 54, dead, polls);
+    for (int i = 26; i < 42; i++) CHECK(sched_silent(&s, (uint8_t)i));
+    CHECK(!sched_silent(&s, 0));
+    /* then 5 minutes: no slot missed, input lines on time, dead ones probed
+     * every 10 s (2 s lines) or keep their 30 s period */
+    uint32_t skipped = s.skipped;
+    simulate_dead(&s, now, 300000, 17, 54, dead, polls);
+    CHECK_EQ(s.skipped - skipped, 0);
+    CHECK(polls[0] >= 2990 && polls[1] >= 2990);
+    CHECK(polls[26] >= 29 && polls[26] <= 31);     /* 108 relay state: 300 s / 10 s */
+    CHECK(polls[27] >= 9 && polls[27] <= 11);      /* 108 counters stay at 30 s */
+    CHECK(polls[2] >= 149);                        /* live relay state still every 2 s */
+}
+
+static void answer_restores_the_period(void)
+{
+    PollSched s;
+    uint32_t p[1] = {2000}, polls[MODBUS_MAX_SLAVES];
+    sched_init(&s, p, 1, 0);
+    uint32_t now = simulate_dead(&s, 0, 60000, 17, 104, 1, polls);
+    CHECK(sched_silent(&s, 0));
+    CHECK(polls[0] <= 3 + 6 + 1);                  /* 3 at 2 s, then every 10 s */
+    /* the module is reset and answers again: read within 10 s, then every 2 s */
+    simulate_dead(&s, now, 10000, 17, 104, 0, polls);
+    CHECK(polls[0] >= 1);
+    CHECK(!sched_silent(&s, 0));
+    simulate_dead(&s, now + 10000, 20000, 17, 104, 0, polls);
+    CHECK(polls[0] >= 9 && polls[0] <= 11);
+}
+
+static void silent_reported_once_and_any_reply_counts(void)
+{
+    PollSched s;
+    uint32_t p[1] = {100};
+    sched_init(&s, p, 1, 0);
+    CHECK(!sched_result(&s, 0, false));
+    CHECK(!sched_result(&s, 0, false));
+    CHECK(sched_result(&s, 0, false));             /* 3rd in a row: goes silent, log it */
+    CHECK(sched_silent(&s, 0));
+    CHECK(!sched_result(&s, 0, false));            /* not reported again */
+    CHECK(!sched_result(&s, 0, true));             /* exception/noise = alive */
+    CHECK(!sched_silent(&s, 0));
+    CHECK(!sched_result(&s, 0, false));            /* the count starts over */
+    CHECK(!sched_silent(&s, 0));
+    CHECK(!sched_result(&s, 9, false));            /* bad line ignored */
+}
+
 int main(void)
 {
-    RUN(all_due_at_start_in_order);
+    RUN(equal_periods_spread_over_the_period);
+    RUN(long_periods_spread_over_ten_seconds);
+    RUN(slow_group_does_not_hold_back_fast_lines);
     RUN(rates_follow_periods);
     RUN(idle_bus_is_not_flooded);
     RUN(no_drift_with_slow_replies);
@@ -165,5 +278,8 @@ int main(void)
     RUN(tick_wraparound);
     RUN(zero_period_and_bad_line_safe);
     RUN(poke_makes_line_due_now);
+    RUN(dead_slaves_back_off_and_free_the_bus);
+    RUN(answer_restores_the_period);
+    RUN(silent_reported_once_and_any_reply_counts);
     TEST_MAIN_END();
 }

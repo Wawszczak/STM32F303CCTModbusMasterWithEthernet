@@ -27,7 +27,7 @@
  *   modbus_timeout_ms=<n>     reply deadline, 10-5000 (default 500), on top of
  *                             the time the frames themselves take on the wire
  *       out-of-range or malformed values are logged and the default is kept
- *   slave=<id>,<func>,<start_reg>,<reg_count>[,<deadband>[,<interval>]]
+ *   slave=<id>,<func>,<start_reg>,<reg_count>[,<deadband>[,<interval>[,<type>]]]
  *       id 1-247, func 1-4 (read functions only), reg_count 1-MODBUS_MAX_REGS,
  *       start_reg + reg_count - 1 <= 65535; invalid lines are skipped.
  *       deadband 0-65535 (default 0, FC3/FC4 only): a register is published
@@ -35,6 +35,14 @@
  *       (modulo 65536, so it works for signed and unsigned registers)
  *       interval: as modbus_poll_interval; an empty field keeps the default,
  *       e.g. slave=110,3,16,4,,20Hz
+ *       type (FC3/FC4 only): uint16 (default), int16, or a 32-bit value in two
+ *       registers: int32 / uint32 (high word first), int32_swap / uint32_swap
+ *       (low word first) -- the openHAB Modbus binding's names. reg_count must
+ *       be even for 32-bit types; each value is published under its first
+ *       register, e.g. slave=101,3,18,6,,30s,int32_swap -> .../holding/18, 20, 22.
+ *       Lines with a 32-bit type cannot be written to.
+ *   At most MODBUS_MAX_SLAVES slave lines; extra lines are an error (the
+ *   config is refused), as is a file over CONFIG_FILE_MAX bytes.
  *
  * Lines beginning with '#' are ignored.
  */

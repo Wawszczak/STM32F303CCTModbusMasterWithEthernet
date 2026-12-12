@@ -13,8 +13,20 @@ void sched_init(PollSched *s, const uint32_t *period, uint8_t count, uint32_t no
     s->skipped = 0;
     for (uint8_t i = 0; i < count; i++) {
         s->period[i] = period[i] ? period[i] : 1u;
-        s->due[i] = now;
         s->polls[i] = 0;
+        s->timeouts[i] = 0;
+    }
+    /* Lines with the same period would otherwise stay due at the same instant
+     * for good: 20 relay lines every 2 s are a 340 ms burst that holds back the
+     * 100 ms input lines each time. Spread each such group evenly over its
+     * period (over SCHED_SPREAD_MAX at most, so that every line is still read
+     * soon after start); fixed cadences then keep the spacing. */
+    for (uint8_t i = 0; i < count; i++) {
+        uint32_t m = 0, j = 0;
+        for (uint8_t k = 0; k < count; k++)
+            if (s->period[k] == s->period[i]) { m++; if (k < i) j++; }
+        uint32_t window = s->period[i] < SCHED_SPREAD_MAX ? s->period[i] : SCHED_SPREAD_MAX;
+        s->due[i] = now + (uint32_t)((uint64_t)window * j / m);
     }
 }
 
@@ -40,6 +52,7 @@ void sched_done(PollSched *s, uint8_t line, uint32_t now)
     if (line >= s->count) return;
     s->polls[line]++;
     uint32_t p = s->period[line];
+    if (sched_silent(s, line) && p < SCHED_SILENT_RETRY) p = SCHED_SILENT_RETRY;
     uint32_t next = s->due[line] + p;
     int32_t behind = diff(now, next);
     if (behind > 0) {
@@ -51,6 +64,19 @@ void sched_done(PollSched *s, uint8_t line, uint32_t now)
         next = now;
     }
     s->due[line] = next;
+}
+
+bool sched_silent(const PollSched *s, uint8_t line)
+{
+    return line < s->count && s->timeouts[line] >= SCHED_SILENT_AFTER;
+}
+
+bool sched_result(PollSched *s, uint8_t line, bool answered)
+{
+    if (line >= s->count) return false;
+    if (answered) { s->timeouts[line] = 0; return false; }
+    if (s->timeouts[line] < 0xFFu) s->timeouts[line]++;
+    return s->timeouts[line] == SCHED_SILENT_AFTER;
 }
 
 void sched_poke(PollSched *s, uint8_t line, uint32_t now)

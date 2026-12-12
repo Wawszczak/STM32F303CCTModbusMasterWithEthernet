@@ -70,6 +70,29 @@ static void fc01_reply_parsed(void)
     CHECK_EQ(regs[0], 0xA5);
 }
 
+/* SDM-16RO on the F1 bus: 8 coils from 824, only coil 828 on -> reply byte 0x10.
+ * Each coil must become its own 0/1 value (it used to land in value 0 as 16). */
+static void fc01_eight_coils_unpacked_one_per_value(void)
+{
+    Packet p = {0};
+    uint16_t regs[8] = {0}, coils[8];
+    modbus_constructPacket(&p, 102, READ_COIL_STATUS, 824, 8);
+    uint8_t r[16] = {102, 0x01, 0x01, 0x10};
+    uint8_t n = add_crc(r, 4);
+    modbus_processReply(r, n, &p, regs);
+    CHECK_EQ(p.successful_requests, 1);
+    modbus_unpackBits(regs, coils, 8);
+    for (int i = 0; i < 8; i++) CHECK_EQ(coils[i], i == 4 ? 1 : 0);
+}
+
+static void unpack_bits_across_words(void)
+{
+    const uint16_t packed[2] = {0x8001, 0x0002};   /* coils 0, 15, 17 */
+    uint16_t out[18];
+    modbus_unpackBits(packed, out, 18);
+    for (int i = 0; i < 18; i++) CHECK_EQ(out[i], (i == 0 || i == 15 || i == 17) ? 1 : 0);
+}
+
 /* 9..15 coils need 2 data bytes (ceil(N/8)), not 1 */
 static void fc01_nine_coils_two_bytes(void)
 {
@@ -239,6 +262,8 @@ int main(void)
     RUN(fc03_reply_parsed);
     RUN(fc01_reply_parsed);
     RUN(fc01_nine_coils_two_bytes);
+    RUN(fc01_eight_coils_unpacked_one_per_value);
+    RUN(unpack_bits_across_words);
     RUN(fc15_ten_coils_frame);
     RUN(bad_crc_counts_failure);
     RUN(exception_reply_counted);

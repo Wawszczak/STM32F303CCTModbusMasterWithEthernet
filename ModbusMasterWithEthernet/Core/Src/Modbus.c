@@ -156,6 +156,11 @@ static void process_F1_F2(uint8_t *frame, uint8_t frameLength, Packet *packet,
     processSuccess(packet);
 }
 
+void modbus_unpackBits(const uint16_t *packed, uint16_t *out, uint8_t n) {
+    for (uint8_t i = 0; i < n; i++)
+        out[i] = (uint16_t)((packed[i / 16u] >> (i % 16u)) & 1u);
+}
+
 static void process_F3_F4(uint8_t *frame, uint8_t frameLength, Packet *packet,
                           uint16_t *readRegisters) {
     if (frame[2] != (packet->data * 2) || frameLength != 5u + packet->data * 2u) {
