@@ -17,6 +17,15 @@
  *                           {"req":"108,9,1","result":"bad request","error":"..."}
  *                         One request at a time: a second one sent before the
  *                         answer to the first is dropped (and logged).
+ *   <prefix>/cmd/write    payload "<slave>,<fc>,<address>,<value>"
+ *                         writes any register or coil of any slave, whether a
+ *                         slave= line reads it or not (setting up a device:
+ *                         address, baud rate...). fc 5 (coil, value 0 or 1) or
+ *                         6 (holding register, 0-65535 or -32768..-1 as int16).
+ *                         One attempt, no retry. The answer on <prefix>/reply/write:
+ *                           {"req":"1,6,256,108","result":"ok","ms":9}
+ *                           {"req":"1,6,999,1","result":"exception","code":2,"ms":9}
+ *                         Shares the one-at-a-time slot with cmd/read.
  *   <prefix>/cmd/reboot   payload "reboot": publishes status "offline" and
  *                         restarts the device, which then fetches its config
  *                         file again (the way to apply a changed config).
@@ -46,14 +55,17 @@ typedef enum {
     DIAG_READ,
     DIAG_REBOOT,
     DIAG_UPDATE,
+    DIAG_WRITE,
     DIAG_UNKNOWN,      /* <prefix>/cmd/<something else> */
 } DiagCmd;
 
+/* A diagnostic request: a read (function 1-4) or a write (5 or 6). */
 typedef struct {
     uint8_t  id;        /* slave address 1-247 */
-    uint8_t  function;  /* 1-4 */
-    uint8_t  count;     /* registers or bits */
+    uint8_t  function;  /* 1-4 read, 5 coil write, 6 register write */
+    uint8_t  count;     /* registers or bits (reads; 1 for writes) */
     uint16_t address;
+    uint16_t value;     /* writes: register value, or 0xFF00 / 0 for a coil */
 } DiagRead;
 
 /* Which command `topic` is. */
@@ -63,12 +75,14 @@ void        diag_filter(const char *prefix, char *out, size_t size);
 void        diag_reply_topic(const char *prefix, const char *name, char *out, size_t size);
 /* Payload (not NUL-terminated) -> request. NULL if fine, else the reason. */
 const char *diag_parse_read(const char *payload, uint16_t len, DiagRead *r);
+/* "<slave>,<fc>,<address>,<value>", fc 5 or 6. NULL if fine, else the reason. */
+const char *diag_parse_write(const char *payload, uint16_t len, DiagRead *r);
 bool        diag_reboot_ok(const char *payload, uint16_t len);
 /* Firmware file name: [A-Za-z0-9._-], ends in ".fw", no leading dot, shorter
  * than DIAG_PAYLOAD_MAX. Copied NUL-terminated into out. NULL if fine. */
 const char *diag_parse_update(const char *payload, uint16_t len, char *out, size_t size);
 
-/* Answer to a read. result: "ok" (values[0..n-1]), "exception" (detail = its
+/* Answer to a read or a write (r->function 5/6: no values). result: "ok" (values[0..n-1]), "exception" (detail = its
  * code), "timeout" / "bad reply" / "uart error" (detail = bytes received).
  * Returns the length (always < size, truncated JSON if size is too small). */
 int diag_format_read(char *out, size_t size, const DiagRead *r, const char *result,

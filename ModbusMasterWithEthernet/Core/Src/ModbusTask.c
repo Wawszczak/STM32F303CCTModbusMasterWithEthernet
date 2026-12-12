@@ -266,6 +266,45 @@ static void wait_bus_quiet(uint32_t gap_us)
     }
 }
 
+/* One diagnostic write (cmd/write): any slave, any address, FC5/FC6, one
+ * attempt -- whoever sends it sees the answer and decides. */
+static void diag_write(const DeviceConfig *cfg, const DiagRead *rd, uint8_t *tx, uint8_t *rx,
+                       uint32_t gap_us)
+{
+    Packet pkt;
+    memset(&pkt, 0, sizeof(pkt));
+    modbus_constructPacket(&pkt, rd->id, rd->function, rd->address, rd->value);
+    uint16_t v = rd->value;
+    uint8_t tx_len = modbus_constructRawFrame(tx, &pkt, &v);
+    uint32_t timeout_ms = cfg->modbus_timeout_ms +
+                          ((uint32_t)(tx_len + 8u) * s_char_us + 999u) / 1000u;
+    uint8_t got;
+    wait_bus_quiet(gap_us);
+    TickType_t t0 = xTaskGetTickCount();
+    MbResult r = transact(tx, tx_len, rx, 8u, timeout_ms, &got);
+    uint32_t ms = (uint32_t)(xTaskGetTickCount() - t0) * portTICK_PERIOD_MS;
+
+    const char *res;
+    uint16_t detail = got;
+    if (r == MB_OK) {
+        modbus_processReply(rx, got, &pkt, NULL);
+        if (pkt.successful_requests > 0u) {
+            res = "ok";
+        } else if (pkt.exception_errors > 0u) {
+            res = "exception";
+            detail = got >= 3u ? rx[2] : 0u;
+        } else {
+            res = "bad reply";
+        }
+    } else {
+        res = r == MB_TIMEOUT ? "timeout" : r == MB_TX_FAIL ? "TX failed" : "uart error";
+    }
+    printf("[DIAG] Write slave %u %s %u = %u: %s (%lu ms)\n", rd->id,
+           rd->function == 5u ? "coil" : "holding", rd->address,
+           rd->function == 5u ? (rd->value ? 1u : 0u) : rd->value, res, (unsigned long)ms);
+    if (s_read_done) s_read_done(rd, res, detail, NULL, 0, ms);
+}
+
 /* One diagnostic read: any slave, any address, FC1-4. */
 static void diag_read(const DeviceConfig *cfg, const DiagRead *rd, uint8_t *tx, uint8_t *rx,
                       uint32_t gap_us)
@@ -397,8 +436,9 @@ static void modbus_task(void *arg) {
             }
             (void)sl;
         } else if (xQueueReceive(s_rq, &rd, 0) == pdTRUE) {
-            /* ---- diagnostic read: after writes, ahead of scheduled reads ---- */
-            diag_read(cfg, &rd, tx_frame, rx_frame, gap_us);
+            /* ---- diagnostic read/write: after writes, ahead of scheduled reads ---- */
+            if (rd.function >= 5u) diag_write(cfg, &rd, tx_frame, rx_frame, gap_us);
+            else                   diag_read(cfg, &rd, tx_frame, rx_frame, gap_us);
             prev_end = xTaskGetTickCount();
             prev_id = rd.id;
         } else if ((pick = sched_pick(&sched, xTaskGetTickCount(), &wait)) < 0) {

@@ -21,6 +21,7 @@ DiagCmd diag_topic(const char *prefix, const char *topic)
     if (strcmp(name, "read") == 0) return DIAG_READ;
     if (strcmp(name, "reboot") == 0) return DIAG_REBOOT;
     if (strcmp(name, "update") == 0) return DIAG_UPDATE;
+    if (strcmp(name, "write") == 0) return DIAG_WRITE;
     return DIAG_UNKNOWN;
 }
 
@@ -91,6 +92,41 @@ const char *diag_parse_read(const char *s, uint16_t len, DiagRead *r)
     r->function = (uint8_t)fc;
     r->address = (uint16_t)addr;
     r->count = (uint8_t)count;
+    r->value = 0;
+    return NULL;
+}
+
+const char *diag_parse_write(const char *s, uint16_t len, DiagRead *r)
+{
+    trim(&s, &len);
+    if (len == 0u) return "empty request, expected slave,fc,address,value";
+    if (len >= DIAG_PAYLOAD_MAX) return "request too long";
+    const char *p = s, *end = s + len;
+    uint32_t id, fc, addr, v;
+    if (!field(&p, end, &id) || !field(&p, end, &fc) || !field(&p, end, &addr))
+        return "expected slave,fc,address,value";
+    while (p < end && *p == ' ') p++;
+    bool neg = p < end && *p == '-';
+    if (neg) p++;
+    if (!field(&p, end, &v) || p < end || end[-1] == ',')
+        return "expected slave,fc,address,value";
+    if (id < 1u || id > 247u) return "slave must be 1-247";
+    if (fc != 5u && fc != 6u) return "fc must be 5 (coil) or 6 (holding register)";
+    if (addr > 0xFFFFu) return "address must be 0-65535";
+    if (fc == 5u) {
+        if (neg || v > 1u) return "a coil takes 0 or 1";
+        v = v ? 0xFF00u : 0u;
+    } else if (neg) {
+        if (v < 1u || v > 32768u) return "value must be 0-65535 or -32768..-1";
+        v = 0x10000u - v;
+    } else if (v > 0xFFFFu) {
+        return "value must be 0-65535 or -32768..-1";
+    }
+    r->id = (uint8_t)id;
+    r->function = (uint8_t)fc;
+    r->address = (uint16_t)addr;
+    r->count = 1u;
+    r->value = (uint16_t)v;
     return NULL;
 }
 
@@ -139,12 +175,16 @@ int diag_format_read(char *out, size_t size, const DiagRead *r, const char *resu
 {
     Out o = { out, size, 0 };
     out[0] = '\0';
+    bool wr = r->function == 5u || r->function == 6u;
+    unsigned shown = r->function == 5u ? (r->value ? 1u : 0u) : wr ? r->value : r->count;
     put(&o, "{\"req\":\"%u,%u,%u,%u\",\"result\":\"%s\"", r->id, r->function,
-        r->address, r->count, result);
+        r->address, shown, result);
     if (strcmp(result, "ok") == 0) {
-        put(&o, ",\"values\":[");
-        for (uint8_t i = 0; i < n; i++) put(&o, i ? ",%u" : "%u", values[i]);
-        put(&o, "]");
+        if (!wr) {
+            put(&o, ",\"values\":[");
+            for (uint8_t i = 0; i < n; i++) put(&o, i ? ",%u" : "%u", values[i]);
+            put(&o, "]");
+        }
     } else if (strcmp(result, "exception") == 0) {
         put(&o, ",\"code\":%u", detail);
     } else {

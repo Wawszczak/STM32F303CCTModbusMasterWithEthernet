@@ -121,6 +121,45 @@ static void error_answers(void)
     CHECK(strstr(out, "\"req\":\"012345678901234567890123456789012345678901234567...\"") != NULL);
 }
 
+static const char *wparse(const char *s, DiagRead *r)
+{
+    return diag_parse_write(s, (uint16_t)strlen(s), r);
+}
+
+static void write_requests(void)
+{
+    DiagRead r;
+    CHECK_EQ(diag_topic(P, P "/cmd/write"), DIAG_WRITE);
+    CHECK(wparse("1,6,256,108", &r) == NULL);
+    CHECK_EQ(r.id, 1); CHECK_EQ(r.function, 6); CHECK_EQ(r.address, 256); CHECK_EQ(r.value, 108);
+    CHECK(wparse(" 108 , 5 , 0 , 1 \r\n", &r) == NULL);
+    CHECK_EQ(r.function, 5); CHECK_EQ(r.value, 0xFF00);
+    CHECK(wparse("108,5,3,0", &r) == NULL);
+    CHECK_EQ(r.value, 0);
+    CHECK(wparse("1,6,0,65535", &r) == NULL);
+    CHECK_EQ(r.value, 65535);
+    CHECK(wparse("1,6,0,-1", &r) == NULL);
+    CHECK_EQ(r.value, 65535);
+    CHECK(wparse("1,6,0,-32768", &r) == NULL);
+    CHECK_EQ(r.value, 0x8000);
+    const char *bad[] = { "", "1,6,256", "1,6,256,", "1,6,256,1,2", "1,3,256,1", "1,4,0,1",
+                          "0,6,0,1", "248,6,0,1", "1,6,65536,1", "1,6,0,65536", "1,6,0,-32769",
+                          "1,6,0,-0", "1,5,0,2", "1,5,0,-1", "1;6;0;1", "1,6,0,x" };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++)
+        CHECK(wparse(bad[i], &r) != NULL);
+}
+
+static void write_answers(void)
+{
+    char out[DIAG_REPLY_MAX];
+    DiagRead r = { .id = 1, .function = 6, .address = 256, .count = 1, .value = 108 };
+    diag_format_read(out, sizeof out, &r, "ok", 0, NULL, 0, 9);
+    CHECK_STR(out, "{\"req\":\"1,6,256,108\",\"result\":\"ok\",\"ms\":9}");
+    r.function = 5; r.address = 0; r.value = 0xFF00;
+    diag_format_read(out, sizeof out, &r, "exception", 2, NULL, 0, 7);
+    CHECK_STR(out, "{\"req\":\"1,5,0,1\",\"result\":\"exception\",\"code\":2,\"ms\":7}");
+}
+
 static void update_payload(void)
 {
     char f[DIAG_PAYLOAD_MAX];
@@ -140,6 +179,8 @@ int main(void)
     RUN(bad_read_requests);
     RUN(reboot_payload);
     RUN(update_payload);
+    RUN(write_requests);
+    RUN(write_answers);
     RUN(read_answers);
     RUN(error_answers);
     TEST_MAIN_END();

@@ -509,6 +509,7 @@ Build: FLASH 162 116 B (61.8%), RAM 37 232 B (90.9%), CCMRAM 7 912 B.
 | Temat | Treść | Działanie |
 |---|---|---|
 | `<prefix>/cmd/read` | `slave,fc,adres[,liczba]`, fc 1–4 | odczyt dowolnego rejestru, także spoza konfigu; do 16 rejestrów albo 64 cewek |
+| `<prefix>/cmd/write` | `slave,fc,adres,wartość`, fc 5 (cewka 0/1) albo 6 (rejestr 0–65535 lub −32768..−1) | zapis dowolnego rejestru, także spoza konfigu (np. ustawienie adresu i prędkości nowego modułu); jedna próba bez powtórzeń; odpowiedź na `reply/write` (`ok`, `exception` z kodem, `timeout`, `bad request`) |
 | `<prefix>/reply/read` | JSON | `{"req":"103,3,16,4","result":"ok","values":[0,0,0,0],"ms":7}`; inne wyniki: `timeout` (z liczbą bajtów), `exception` (z kodem), `bad request` (z opisem) |
 | `<prefix>/cmd/reboot` | dokładnie `reboot` | publikuje `offline`, restart, ponowne pobranie konfigu z TFTP |
 | `<prefix>/log` | linie logu | kopia wyjścia UART z czasem od startu `[s.ms]`, QoS 0; **tylko z `mqtt_log=1`** (od 12.12 domyślnie wyłączone, zob. niżej) |

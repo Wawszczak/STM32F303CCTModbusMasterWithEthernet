@@ -25,6 +25,6 @@ bool ModbusTask_SubmitWrite(const MbWrite *w);
 typedef void (*mb_read_done_fn)(const DiagRead *r, const char *result, uint16_t detail,
                                 const uint16_t *values, uint8_t n, uint32_t ms);
 
-/* Queue a diagnostic read; `done` gets the result. One at a time: false if
+/* Queue a diagnostic read or write (function 5/6); `done` gets the result. One at a time: false if
  * the previous one has not started yet, or the task is not running. */
 bool ModbusTask_SubmitRead(const DiagRead *r, mb_read_done_fn done);

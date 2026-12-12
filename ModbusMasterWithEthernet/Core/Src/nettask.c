@@ -199,6 +199,29 @@ static void handle_admin(DiagCmd cmd) {
         }
         break;
     }
+    case DIAG_WRITE: {
+        if (gReadBusy) {
+            printf("[DIAG] Write %.*s dropped: the previous request is still running\r\n",
+                   (int)gAdmLen, gAdmPayload);
+            break;
+        }
+        DiagRead wr;
+        const char *err = gAdmTooLong ? "request too long"
+                                      : diag_parse_write(gAdmPayload, gAdmLen, &wr);
+        gReadBusy = true;
+        gReplyName = "write";
+        if (err) {
+            printf("[DIAG] Bad write request: %s\r\n", err);
+            diag_format_error(gReply, sizeof gReply, gAdmPayload, gAdmLen, err);
+            gReplyReady = true;
+            (void)tcpip_callbackmsg_trycallback(gPublishMsg);
+        } else if (!ModbusTask_SubmitRead(&wr, read_done)) {
+            diag_format_error(gReply, sizeof gReply, gAdmPayload, gAdmLen, "Modbus task not running");
+            gReplyReady = true;
+            (void)tcpip_callbackmsg_trycallback(gPublishMsg);
+        }
+        break;
+    }
     case DIAG_REBOOT:
         if (!gAdmTooLong && diag_reboot_ok(gAdmPayload, gAdmLen)) {
             printf("[SYS] Reboot requested over MQTT\r\n");
@@ -227,7 +250,7 @@ static void handle_admin(DiagCmd cmd) {
         break;
     }
     case DIAG_UNKNOWN:
-        printf("[MQTT] Unknown command %s (known: read, reboot, update)\r\n", gCmdTopic);
+        printf("[MQTT] Unknown command %s (known: read, write, reboot, update)\r\n", gCmdTopic);
         break;
     default:
         break;
