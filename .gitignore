@@ -32,3 +32,6 @@ __pycache__/
 
 # per-device TFTP configs (home network addresses)
 device-configs/
+
+# bootloader build output (tools/build-boot.ps1)
+bootloader/build/

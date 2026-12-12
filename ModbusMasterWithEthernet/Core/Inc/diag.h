@@ -20,6 +20,14 @@
  *   <prefix>/cmd/reboot   payload "reboot": publishes status "offline" and
  *                         restarts the device, which then fetches its config
  *                         file again (the way to apply a changed config).
+ *   <prefix>/cmd/update   payload "<file>.fw": fetches that firmware file from
+ *                         the TFTP server (the one the config comes from),
+ *                         writes it into the download area, checks it and
+ *                         reboots into the bootloader, which installs it
+ *                         (fw_image.h). Polling goes on during the download.
+ *                         The answer, before the reboot, on <prefix>/reply/update:
+ *                           {"file":"gw-v1.3.fw","result":"ok","version":"v1.3","bytes":105840,"ms":3120}
+ *                           {"file":"gw-v1.3.fw","result":"error","error":"image CRC mismatch ..."}
  *
  * The log (printf) goes to syslog and optionally <prefix>/log, see netlog.h.
  */
@@ -30,13 +38,14 @@
 
 #define DIAG_MAX_REGS     16u    /* FC3/FC4 */
 #define DIAG_MAX_BITS     64u    /* FC1/FC2 */
-#define DIAG_PAYLOAD_MAX  32u    /* longest accepted request payload */
+#define DIAG_PAYLOAD_MAX  48u    /* longest accepted request payload (+1) */
 #define DIAG_REPLY_MAX   256u    /* longest answer: 64 coils as "0," plus the rest */
 
 typedef enum {
     DIAG_NONE = 0,     /* not <prefix>/cmd/... */
     DIAG_READ,
     DIAG_REBOOT,
+    DIAG_UPDATE,
     DIAG_UNKNOWN,      /* <prefix>/cmd/<something else> */
 } DiagCmd;
 
@@ -55,6 +64,9 @@ void        diag_reply_topic(const char *prefix, const char *name, char *out, si
 /* Payload (not NUL-terminated) -> request. NULL if fine, else the reason. */
 const char *diag_parse_read(const char *payload, uint16_t len, DiagRead *r);
 bool        diag_reboot_ok(const char *payload, uint16_t len);
+/* Firmware file name: [A-Za-z0-9._-], ends in ".fw", no leading dot, shorter
+ * than DIAG_PAYLOAD_MAX. Copied NUL-terminated into out. NULL if fine. */
+const char *diag_parse_update(const char *payload, uint16_t len, char *out, size_t size);
 
 /* Answer to a read. result: "ok" (values[0..n-1]), "exception" (detail = its
  * code), "timeout" / "bad reply" / "uart error" (detail = bytes received).

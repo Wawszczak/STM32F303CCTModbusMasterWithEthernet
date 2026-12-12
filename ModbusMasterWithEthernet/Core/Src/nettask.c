@@ -28,6 +28,8 @@
 #include "netif/ethernet.h"
 #include "lwip/prot/ethernet.h"
 #include "lwip/etharp.h"
+#include "lwip/sys.h"
+#include "lwip/timeouts.h"
 #include "lwip/udp.h"
 
 #include "ethernetif_ksz8851.h"
@@ -43,6 +45,7 @@
 #include "diag.h"
 #include "logbuf.h"
 #include "netlog.h"
+#include "fw_update.h"
 #include "ccmram.h"
 #include <string.h>
 #include <stdio.h>
@@ -64,6 +67,7 @@ extern IWDG_HandleTypeDef hiwdg;
 #define MQTT_RECONNECT_MS       5000u   /* minimum time between reconnect attempts */
 #define REBOOT_DELAY_MS         1000u   /* after "offline" and the last log lines went out */
 #define LOG_MSGS_PER_ROUND      4u      /* log messages per publishing round, after telemetry */
+#define LOG_FLUSH_MS            50u     /* syslog: logbuf emptied at least this often */
 #define PUBLISH_CHECK_MS        100u    /* fallback poll for pending telemetry */
 
 /* -------------------------------------------------------------------------- */
@@ -148,7 +152,11 @@ static char          gReply[DIAG_REPLY_MAX];
 static volatile bool gReplyReady;
 static volatile bool gReadBusy;
 static volatile bool gRebootRequested;
-static char          gReplyTopic[MQTT_TOPIC_MAXLEN + 16];
+static const char   *gReplyName = "read";       /* <prefix>/reply/<name> of gReply */
+/* <prefix>/cmd/update: the tcpip thread sets the file, NetTask downloads it */
+static char          gUpdateFile[DIAG_PAYLOAD_MAX];
+static volatile bool gUpdateRequested;
+static ip_addr_t     gTftpServer;               /* where config and firmware come from */
 static char          gLogTopic[MQTT_TOPIC_MAXLEN + 16];
 /* syslog (netlog.h): the pcb is used only in the tcpip thread */
 static struct udp_pcb *gSyslogPcb;
@@ -178,6 +186,7 @@ static void handle_admin(DiagCmd cmd) {
         const char *err = gAdmTooLong ? "request too long"
                                       : diag_parse_read(gAdmPayload, gAdmLen, &rd);
         gReadBusy = true;
+        gReplyName = "read";
         if (err) {
             printf("[DIAG] Bad read request: %s\r\n", err);
             diag_format_error(gReply, sizeof gReply, gAdmPayload, gAdmLen, err);
@@ -198,8 +207,27 @@ static void handle_admin(DiagCmd cmd) {
             printf("[SYS] Reboot ignored: the payload must be \"reboot\"\r\n");
         }
         break;
+    case DIAG_UPDATE: {
+        if (gReadBusy || gUpdateRequested) {
+            printf("[FW] Update request dropped: a read or an update is still running\r\n");
+            break;
+        }
+        const char *err = gAdmTooLong ? "file name too long"
+                                      : diag_parse_update(gAdmPayload, gAdmLen, gUpdateFile, sizeof gUpdateFile);
+        gReadBusy = true;                        /* gReply is ours until the answer is out */
+        gReplyName = "update";
+        if (err) {
+            printf("[FW] Bad update request: %s\r\n", err);
+            diag_format_error(gReply, sizeof gReply, gAdmPayload, gAdmLen, err);
+            gReplyReady = true;
+            (void)tcpip_callbackmsg_trycallback(gPublishMsg);
+        } else {
+            gUpdateRequested = true;             /* NetTask runs it: it blocks */
+        }
+        break;
+    }
     case DIAG_UNKNOWN:
-        printf("[MQTT] Unknown command %s (known: read, reboot)\r\n", gCmdTopic);
+        printf("[MQTT] Unknown command %s (known: read, reboot, update)\r\n", gCmdTopic);
         break;
     default:
         break;
@@ -303,11 +331,70 @@ static int publish_value(uint8_t line, uint8_t reg, const char *topic,
     return e == ERR_OK ? 0 : -1;   /* ERR_MEM: no request slot / ring buffer space yet */
 }
 
-static void do_syslog_open(void *ctx) {
+/* Where the log goes can change at boot: DHCP option 7 right after DHCP,
+ * then syslog_server= from the config. NetTask sets these, the tcpip thread
+ * applies them (it alone touches the pcb and gSyslogIp). */
+static ip_addr_t      gSyslogNewIp;
+static u16_t          gSyslogNewPort;
+static volatile bool  gSyslogNewOn;
+
+static void publish_log(void);
+
+/* tcpip thread, every LOG_FLUSH_MS while syslog is on. At boot NetTask is
+ * busy (TFTP, config) and posts nothing: without this the 1 KB logbuf
+ * fills and the config lines are lost. */
+static bool gLogTimer;                          /* tcpip thread only */
+
+static void log_flush_timer(void *ctx) {
     (void)ctx;
-    gSyslogPcb = udp_new();
-    gSyslogOn = gSyslogPcb != NULL;
-    if (!gSyslogOn) printf("[NET] syslog: udp_new failed, log on UART only\r\n");
+    publish_log();
+    gLogTimer = gSyslogOn;
+    if (gLogTimer) sys_timeout(LOG_FLUSH_MS, log_flush_timer, NULL);
+}
+
+static void do_syslog_set(void *ctx) {
+    (void)ctx;
+    if (gSyslogNewOn && gSyslogPcb == NULL) {
+        gSyslogPcb = udp_new();
+        if (gSyslogPcb == NULL) printf("[NET] syslog: udp_new failed, log on UART only\r\n");
+    }
+    gSyslogIp = gSyslogNewIp;
+    gSyslogPort = gSyslogNewPort;
+    gSyslogOn = gSyslogNewOn && gSyslogPcb != NULL;
+    if (gSyslogOn && !gLogTimer) {
+        gLogTimer = true;
+        sys_timeout(LOG_FLUSH_MS, log_flush_timer, NULL);
+    }
+}
+
+static void syslog_set(const char *ip, u16_t port, const char *src) {
+    if (ip && ipaddr_aton(ip, &gSyslogNewIp)) {
+        gSyslogNewPort = port;
+        gSyslogNewOn = true;
+        printf("[NET] Log to syslog %s:%u (%s)\r\n", ip, (unsigned)port, src);
+    } else {
+        gSyslogNewOn = false;
+    }
+    tcpip_callback(do_syslog_set, NULL);
+}
+
+/* tcpip thread. Sending to a host whose MAC address lwIP does not know yet
+ * loses all but the last datagram of a burst (one packet waits per ARP
+ * entry): the start of the boot log, and a burst after each ARP entry
+ * expiry. So ask first and keep the lines in logbuf until the answer. */
+static bool syslog_ready(void) {
+    const ip4_addr_t *hop = ip_2_ip4(&gSyslogIp);
+    if (!ip4_addr_netcmp(hop, netif_ip4_addr(&gnetif), netif_ip4_netmask(&gnetif)))
+        hop = netif_ip4_gw(&gnetif);
+    struct eth_addr *ea;
+    const ip4_addr_t *ipr;
+    if (etharp_find_addr(&gnetif, hop, &ea, &ipr) >= 0) return true;
+    static u32_t asked;
+    if (asked == 0u || sys_now() - asked >= 1000u) {   /* one request a second */
+        asked = sys_now() | 1u;
+        (void)etharp_query(&gnetif, hop, NULL);
+    }
+    return false;
 }
 
 /* One datagram per line (RFC 5424). A line that finds no pbuf is lost. */
@@ -334,6 +421,7 @@ static void syslog_send(const char *buf, uint16_t n) {
 static void publish_log(void) {
     bool mqtt = gConfig.mqtt_log && gMqtt && mqtt_client_is_connected(gMqtt);
     if (!gSyslogOn && !mqtt) return;             /* MQTT only and offline: keep the lines */
+    if (gSyslogOn && !syslog_ready()) return;    /* lines wait for the ARP answer */
     char buf[LOGBUF_MSG_MAX];
     for (unsigned i = 0; i < LOG_MSGS_PER_ROUND; i++) {
         uint16_t n = logbuf_peek(buf, sizeof buf);
@@ -351,11 +439,14 @@ static void publish_log(void) {
 /* Answer to a read first (rare, someone waits for it), then telemetry, then log. */
 static void publish_pending(void) {
     if (gMqtt && mqtt_client_is_connected(gMqtt)) {
-        if (gReplyReady &&
-            mqtt_publish(gMqtt, gReplyTopic, gReply, (u16_t)strlen(gReply), 1, 0,
-                         mqtt_pub_cb, (void *)UINTPTR_MAX) == ERR_OK) {
-            gReplyReady = false;
-            gReadBusy = false;
+        if (gReplyReady) {
+            char topic[MQTT_TOPIC_MAXLEN + 16];
+            diag_reply_topic(gConfig.mqtt_topic_prefix, gReplyName, topic, sizeof topic);
+            if (mqtt_publish(gMqtt, topic, gReply, (u16_t)strlen(gReply), 1, 0,
+                             mqtt_pub_cb, (void *)UINTPTR_MAX) == ERR_OK) {
+                gReplyReady = false;
+                gReadBusy = false;
+            }
         }
         (void)telem_publish_pending(publish_value, NULL);
     }
@@ -503,6 +594,10 @@ static void NetTask(void *arg) {
         }
     }
     printf("[NET] DHCP bound\r\n");
+    /* Log to syslog from here on if DHCP names a server (option 7): the
+     * config fetch below and its errors then reach it too. The config may
+     * still change or turn it off. */
+    if (dhcp_get_log_server()) syslog_set(dhcp_get_log_server(), SYSLOG_PORT_DEFAULT, "DHCP option 7");
 
     uint8_t *mac = gnetif.hwaddr;
 
@@ -532,6 +627,8 @@ static void NetTask(void *arg) {
      * disabled again — see the comment in lwipopts.h. ---- */
     ip_addr_t tftp_server;
     char tftp_server_str[16];
+    fwu_log_bootloader();
+    printf("[BOOT] Firmware: %s (built " __DATE__ " " __TIME__ ")\r\n", fwu_version());
     const char *opt66 = dhcp_get_tftp_server();
     const char *src = (opt66 && ipaddr_aton(opt66, &tftp_server)) ? opt66 : NULL;
     if (src) {
@@ -616,19 +713,21 @@ static void NetTask(void *arg) {
             if (gConfig.syslog_server[0]) { ls = gConfig.syslog_server; ls_src = "config"; }
             else if ((ls = dhcp_get_log_server()) != NULL) ls_src = "DHCP option 7";
         }
-        if (ls && ipaddr_aton(ls, &gSyslogIp)) {
-            gSyslogPort = gConfig.syslog_port;
-            printf("[NET] Log to syslog %s:%u (%s)%s\r\n", ls, (unsigned)gSyslogPort, ls_src,
-                   gConfig.mqtt_log ? " and MQTT" : "");
-            tcpip_callback(do_syslog_open, NULL);
+        const char *dl = dhcp_get_log_server();
+        if (ls && gConfig.syslog_server[0] &&
+            !(dl && strcmp(dl, ls) == 0 && gConfig.syslog_port == SYSLOG_PORT_DEFAULT)) {
+            syslog_set(ls, gConfig.syslog_port, ls_src);          /* config wins over DHCP */
+        } else if (ls) {
+            /* already on since DHCP (see above) */
         } else {
+            if (gSyslogNewOn) syslog_set(NULL, 0, NULL);            /* syslog_server=off */
             printf("[NET] No syslog server (%s): log on the serial port%s\r\n",
                    gConfig.syslog_off ? "syslog_server=off" : "no syslog_server=, no DHCP option 7",
                    gConfig.mqtt_log ? " and MQTT" : " only");
             if (!gConfig.mqtt_log) logbuf_disable();
         }
     }
-    diag_reply_topic(gConfig.mqtt_topic_prefix, "read", gReplyTopic, sizeof gReplyTopic);
+    gTftpServer = tftp_server;
     snprintf(gLogTopic, sizeof gLogTopic, "%s/log", gConfig.mqtt_topic_prefix);
 
     /* ---- Start Modbus polling task ---- */
@@ -672,6 +771,19 @@ static void NetTask(void *arg) {
                          (gSyslogOn || (gConfig.mqtt_log && mqtt_connected));
         if ((mqtt_connected && (telem_has_pending() || gSubPending || gReplyReady)) || log_ready)
             (void)tcpip_callbackmsg_trycallback(gPublishMsg);
+
+        if (gUpdateRequested) {
+            /* gReply is free: gReadBusy has been held since the request */
+            int r = fwu_run(&gTftpServer, gUpdateFile, gReply, sizeof gReply);
+            gReplyReady = true;
+            (void)tcpip_callbackmsg_trycallback(gPublishMsg);
+            gUpdateRequested = false;
+            if (r == 0) {
+                /* let the answer go out first (up to 3 s), then reboot to install */
+                for (unsigned i = 0; i < 30u && gReplyReady; i++) vTaskDelay(pdMS_TO_TICKS(100));
+                gRebootRequested = true;
+            }
+        }
 
         if (gRebootRequested) {
             tcpip_callback(do_announce_reboot, NULL);

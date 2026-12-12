@@ -63,7 +63,7 @@ static void bad_read_requests(void)
     CHECK(parse("108,3,0x10", &r) != NULL);
     CHECK(parse("99999999999,3,0", &r) != NULL);
     CHECK(parse("1,3,0,1                                ", &r) == NULL);  /* trailing spaces trimmed */
-    CHECK(parse("1,3,0,000000000000000000000000000001", &r) != NULL);     /* too long */
+    CHECK(parse("1,3,0,0000000000000000000000000000000000000000000001", &r) != NULL);  /* too long */
     CHECK_EQ(r.id, 1);                                          /* untouched by failures */
 }
 
@@ -116,9 +116,21 @@ static void error_answers(void)
     CHECK_STR(out, "{\"req\":\"108,9,1\",\"result\":\"bad request\",\"error\":\"fc must be 1-4 (read functions)\"}");
     diag_format_error(out, sizeof out, "a\"b\\c\n", 6, "x");
     CHECK_STR(out, "{\"req\":\"a?b?c?\",\"result\":\"bad request\",\"error\":\"x\"}");
-    const char *longp = "0123456789012345678901234567890123456789";
-    diag_format_error(out, sizeof out, longp, 40, "request too long");
-    CHECK(strstr(out, "\"req\":\"01234567890123456789012345678901...\"") != NULL);
+    const char *longp = "012345678901234567890123456789012345678901234567890123456789";
+    diag_format_error(out, sizeof out, longp, 60, "request too long");
+    CHECK(strstr(out, "\"req\":\"012345678901234567890123456789012345678901234567...\"") != NULL);
+}
+
+static void update_payload(void)
+{
+    char f[DIAG_PAYLOAD_MAX];
+    CHECK(diag_topic("modbus/x", "modbus/x/cmd/update") == DIAG_UPDATE);
+    CHECK(diag_parse_update(" gw-v1.3_rc1.fw\r\n", 17, f, sizeof f) == NULL);
+    CHECK_STR(f, "gw-v1.3_rc1.fw");
+    const char *bad[] = { "", "gw.bin", ".fw", "../x.fw", "a b.fw", "x/y.fw", ".hidden.fw",
+                          "0123456789012345678901234567890123456789012345.fw" };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++)
+        CHECK(diag_parse_update(bad[i], (uint16_t)strlen(bad[i]), f, sizeof f) != NULL);
 }
 
 int main(void)
@@ -127,6 +139,7 @@ int main(void)
     RUN(read_requests);
     RUN(bad_read_requests);
     RUN(reboot_payload);
+    RUN(update_payload);
     RUN(read_answers);
     RUN(error_answers);
     TEST_MAIN_END();

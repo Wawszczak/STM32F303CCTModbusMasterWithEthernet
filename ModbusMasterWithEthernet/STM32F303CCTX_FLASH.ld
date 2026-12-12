@@ -47,7 +47,8 @@ MEMORY
 {
   CCMRAM    (xrw)    : ORIGIN = 0x10000000,   LENGTH = 8K
   RAM    (xrw)    : ORIGIN = 0x20000000,   LENGTH = 40K
-  FLASH    (rx)    : ORIGIN = 0x8000000,   LENGTH = 256K
+  /* 0x08000000: 4 KB bootloader; 0x08020000: update download area (fw_image.h) */
+  FLASH    (rx)    : ORIGIN = 0x8001000,   LENGTH = 124K
 }
 
 /* Sections */

@@ -14,22 +14,23 @@ Urządzenie wraca do szafy z automatyką. Od tej chwili każdy dostęp przez ST-
 
 ## Cel 1: zdalne wgrywanie firmware
 
-**Propozycja: osobny bootloader na początku flash** (szacunkowo 24–32 KB), z własnym minimalnym stosem sieciowym: KSZ8851, DHCP i klient TFTP. Kod może być wspólny z aplikacją. Aplikacja zostaje przesunięta za bootloader.
+**Stan 2026-12-12: zrobione** (szczegóły w `docs/automatyzacja-build-test.md`, sekcja 5i). Zrealizowany jest inny wariant niż pierwotnie proponowany bootloader z własnym stosem sieciowym. Przejście na `-Os` zmniejszyło aplikację do ok. 110 KB, więc zmieściło się pobieranie do zapasowej połowy flash:
 
-**Przebieg:**
-1. Aplikacja dostaje polecenie, np. `<prefix>/cmd/update` z nazwą pliku, albo widzi w konfigu `firmware=<plik>` z inną wersją niż własna.
-2. Aplikacja zostawia znacznik (rejestr backup albo zarezerwowane słowo RAM) i się restartuje.
-3. Bootloader pobiera obraz przez TFTP i sprawdza rozmiar, CRC i wersję. Dopiero potem kasuje i zapisuje aplikację, a na końcu weryfikuje ją po zapisie.
-4. Jeśli obraz jest uszkodzony albo zapis się przerwie, bootloader zostaje aktywny i ponawia pobieranie. Urządzenia nie da się w ten sposób zablokować.
-5. Na tym etapie bootloadera nie aktualizujemy zdalnie, tylko przez ST-LINK.
+- 4 KB bootloadera bez sieci, który tylko kopiuje i uruchamia;
+- 124 KB na działającą aplikację (slot A);
+- 124 KB na pobrany obraz (slot B).
 
-**Do ustalenia:**
-- **Raportowanie wersji:** wersja firmware i bootloadera w `<prefix>/status` albo w statystykach (cel 3).
-- **Przerwa w odpytywaniu:** na czas aktualizacji (kilkanaście sekund) magistrala nie jest odpytywana. Wyjścia trzymają swój stan, ale w tym czasie nie przychodzą zmiany wejść.
-- **Podpis obrazu:** w produkcie potrzebny, np. weryfikacja Ed25519 w bootloaderze, kilka KB kodu. W domu wystarczy CRC.
-- **Alternatywy:**
-  - Pobieranie do zapasowego obszaru flash wymagałoby aplikacji poniżej ok. 110 KB, więc to nierealne.
-  - Zewnętrzna pamięć SPI flash oznacza zmianę sprzętu.
+**Przebieg aktualizacji:**
+1. Polecenie `<prefix>/cmd/update <plik>.fw`.
+2. Aplikacja pobiera plik przez TFTP do slotu B i sprawdza go. Odpytywanie w tym czasie trwa dalej.
+3. Restart. Bootloader kopiuje obraz do slotu A, sprawdza CRC i uruchamia nową wersję. Przerwa w odpytywaniu trwa ok. 6 s instalacji plus zwykły start.
+4. Zanik zasilania w dowolnym momencie powtarza kopiowanie przy następnym starcie. Uszkodzony obraz nigdy nie jest kopiowany.
+
+**Co jest odłożone:**
+- **Podpis obrazu (Ed25519).** Na razie wystarcza CRC. Do zrobienia przed produktem: każdy, kto może publikować na brokerze i ma plik na serwerze TFTP, może wgrać firmware.
+- **Powrót do poprzedniej wersji.** Kopiowanie nadpisuje slot A. Jeśli nowa wersja nie wstaje, ratunkiem jest ST-LINK. Pomogłaby zamiana slotów zamiast kopiowania, z potwierdzeniem przez aplikację.
+- **Aktualizacja samego bootloadera.** Na razie tylko przez ST-LINK.
+- **Rezerwa flash.** Zostało ok. 12 KB do limitu 122 KB obrazu. Większe funkcje będą wymagały odchudzenia albo zmiany podziału flash.
 
 ## Cel 2: dowolne zapytanie do dowolnego slave'a (diagnostyka)
 

@@ -531,6 +531,11 @@ Build: FLASH 162 116 B (61.8%), RAM 37 232 B (90.9%), CCMRAM 7 912 B.
 - **Wyłączenie:** `syslog_server=off` wyłącza syslog nawet wtedy, gdy DHCP podaje serwer.
 - **Brak sysloga i MQTT:** bufor logu jest wtedy wyłączony i nie zajmuje cykli.
 - **Niezależność od MQTT:** syslog nie czeka na połączenie z brokerem. Jeśli MQTT chwilowo nie przyjmie fragmentu logu, ten fragment idzie tylko do sysloga.
+- **Log startu (poprawka 2026-12-12 wieczorem).** Wcześniej z pierwszych ok. 4 KB logu do sysloga docierała jedna linia i `[LOG] … bytes lost`. Były dwie przyczyny:
+  1. **Wysyłka przed odpowiedzią ARP.** lwIP trzyma jeden pakiet na niepełny wpis ARP, więc z całej paczki zostawała ostatnia linia. To samo działo się po każdym wygaśnięciu wpisu ARP. Teraz linie czekają w buforze, aż adres MAC serwera (albo bramy) będzie znany. Zapytanie ARP idzie najwyżej raz na sekundę.
+  2. **Za późny start sysloga.** Ruszał dopiero po konfigu, a w czasie pobierania konfigu nikt nie opróżniał bufora. Teraz syslog startuje zaraz po DHCP, jeśli jest opcja 7, a konfig może go potem przestawić albo wyłączyć. Dodatkowo timer lwIP opróżnia bufor co 50 ms.
+  - Wynik na płytce 2 (porównanie UART z przechwyconym ruchem UDP 514): wszystkie linie startu docierają, łącznie z `[BOOT] RST`, `[BOOT] Firmware` i `[CFG] Loaded`.
+  - Przy bardzo długim czekaniu na DHCP (moduł 1 czekał 40 s) linie `DHCP wait` mogą nadal przepełnić 1 KB. Wtedy giną właśnie one, a reszta startu dochodzi.
 
 **Odbiór na serwerze: syslog-ng w kontenerze na 192.0.2.20** (UDP 514). Oba konfigi (F1 i moduł paneli) mają `syslog_server=192.0.2.20`. Docelowo można zamiast tego ustawić w DHCP (Unifi) opcję 7 na ten adres, a wtedy urządzenia nie potrzebują wpisu w konfigu.
 
@@ -567,6 +572,11 @@ log { source(s_modbus_gw); filter(f_modbus_gw); destination(d_modbus_gw); };
 - Poprawka: teraz łańcuch jest kopiowany przez `pbuf_clone`, a oryginał zostaje nietknięty.
 - Sprawdzenie na F1 (-Os): 3 starty bez asercji, magistrala 30 odpytań/s, test poleceń admin 15/15. Jedyny FAIL to test logu na MQTT, który jest teraz domyślnie wyłączony.
 
+**MR-DI-4 potrzebują przerwy ≥ 10 ms (płytka 2, 2026-12-12).** Przy `modbus_poll_delay_ms=5` około 18% zapytań do MR-DI-4 zostawało bez odpowiedzi (0 bajtów, bez błędów UART), za każdym razem przy zapytaniu wysłanym 5 ms po poprzedniej odpowiedzi.
+- Skutek: 228 pominiętych slotów na minutę, a moduły na przemian wypadały do odczytu co 10 s i wracały.
+- Przy 10 ms: 2 × 60 s po 3000 odpowiedzi, 0 timeoutów, 0 pominiętych slotów, 50 odpytań/s.
+- Przy okazji pierwszy test `cmd/reboot` na sprzęcie: płytka zrestartowała się, pobrała konfig na nowo i wróciła.
+
 **Optymalizacja** (ten sam kod, flash = text + data):
 
 | | -O0 (Debug) | -Og | -O1 | -O2 | -Os |
@@ -588,6 +598,61 @@ log { source(s_modbus_gw); filter(f_modbus_gw); destination(d_modbus_gw); };
   - Nieobecny slave daje timeout po 53 ms, a nieistniejący rejestr wyjątek 2.
   - Działa odrzucanie błędnych, nakładających się i nieznanych poleceń.
 - **Do sprawdzenia:** restart przez MQTT nie był jeszcze testowany na sprzęcie (`f1_admin.py --reboot`).
+
+## 5i. Aktualizacja firmware przez sieć (2026-12-12)
+
+**Podział flash (`Core/Inc/fw_image.h`, strona 2 KB):**
+
+| Adres | Rozmiar | Zawartość |
+|---|---|---|
+| 0x08000000 | 4 KB | bootloader (`bootloader/boot.c`, 1,8 KB): kopiuje pobrany obraz i uruchamia aplikację |
+| 0x08001000 | 124 KB | slot A: działająca aplikacja (linker `STM32F303CCTX_FLASH.ld`, `VECT_TAB_OFFSET 0x1000`) |
+| 0x08020000 | 124 KB | slot B: pierwsza strona to nagłówek, potem obraz do 122 KB |
+| 0x0803F000 | 4 KB | wolne |
+
+**Build:**
+- Aplikacja mieści się tylko w `-Os`, więc `.cproject` ma teraz `-Os` także w konfiguracji Debug. `build.ps1` poprawia starsze makefile'e z `-O0`.
+- Build tworzy obok ELF-a pliki `.bin` i `.fw`. Plik `.fw` robi `tools/mkfw.py`: 64 B nagłówka (magic, długość, CRC32 obrazu, wersja z `git describe`, CRC nagłówka) i obraz.
+- `mkfw.py` odrzuca obraz zlinkowany pod 0x08000000. Urządzenie też.
+- Bootloader buduje `tools/build-boot.ps1` do `bootloader/build/boot.elf`.
+
+**Pierwsze wgranie przez ST-LINK** (raz na płytkę; potem wystarczy sieć):
+```
+STM32_Programmer_CLI -c port=SWD mode=UR -e all -w bootloader\build\boot.elf -v -w ModbusMasterWithEthernet\Debug\ModbusMasterWithEthernet.elf -v -rst
+```
+- **Uwaga:** płytka ze starym układem (aplikacja od 0x08000000, bez bootloadera) nie zaktualizuje się przez sieć. Tak jest dziś z modułem 1 na F1. Trzeba ją raz wgrać tym poleceniem.
+- Sam ELF aplikacji, wgrany przez ST-LINK albo z CubeIDE, nie rusza bootloadera. CubeIDE trzeba tylko pilnować, żeby nie robiło mass erase. Jeśli zrobi, płytka zostaje bez bootloadera i wtedy trzeba wgrać go ponownie.
+
+**Aktualizacja:**
+1. Wrzuć `<nazwa>.fw` na serwer TFTP, ten sam, z którego urządzenie bierze konfig.
+2. Wyślij `mosquitto_pub -t <prefix>/cmd/update -m <nazwa>.fw`. Nazwa: litery, cyfry, `.`, `_`, `-`, końcówka `.fw`, najwyżej 47 znaków.
+3. Odpowiedź przychodzi na `<prefix>/reply/update`, np. `{"file":"…","result":"ok","version":"…","bytes":…,"ms":…}` albo `"result":"error"` z powodem. Możliwe powody to brak pliku na serwerze TFTP, błąd CRC i obraz zlinkowany pod zły adres.
+4. Po `ok` urządzenie zgłasza status `offline` i się restartuje. Bootloader instaluje obraz w ok. 6 s, z miganiem zielonej diody.
+5. Po starcie w logu jest linia `[BOOT] Firmware: <wersja>`. Wersja `not from an update (ST-LINK)` oznacza obraz wgrany inaczej niż przez aktualizację.
+
+**Bezpieczeństwo działania:**
+- **Pobieranie:** nagłówek jest sprawdzany, zanim cokolwiek zostanie skasowane. Wektory sprawdzane są po pierwszych 8 bajtach obrazu, CRC po zapisie, z odczytu flash.
+- **Nagłówek w slocie B** zapisywany jest na końcu, a magic na samym końcu. Przerwane pobieranie nie zostawia więc niczego do instalacji i działa stara wersja.
+- **Bootloader** sprawdza CRC slotu B jeszcze raz, kopiuje, sprawdza CRC slotu A i dopiero wtedy oznacza nagłówek jako zainstalowany. Reset w trakcie powtarza kopiowanie.
+- **SP706** jest karmiony między krokami. W bootloaderze nie ma przerwań, sieci ani zmiennych w RAM.
+- **Testy hosta** (`test_fw_image.c`): symulowany flash z regułami STM32F3, w tym zaniki zasilania w każdym momencie pobierania (co 13 operacji) i kopiowania (co 97 operacji), uszkodzone, ucięte i źle zlinkowane pliki oraz zużyty slot A. Opcjonalnie `test_fw_image <plik.fw>` sprawdza prawdziwy plik.
+
+**Sprawdzenie na płytce 2 (2026-12-12):**
+- Bootloader i aplikacja z nowego adresu wystartowały: MQTT działa, panele odpytywane.
+- Obraz wpisany do slotu B przez ST-LINK został zainstalowany przy starcie, a wersja się zmieniła.
+- Reset po 2,5 s instalacji: przy następnym starcie instalacja zaczęła się od nowa i zakończyła poprawnie.
+- `cmd/update` ze złą nazwą zwraca `bad request`, a brakujący plik zwraca błąd TFTP. Płytka pracuje dalej, odczyty działają.
+- **Pełna aktualizacja przez sieć** (`cmd/update modbus-gw-ota-test-2.fw` z serwera TFTP .194):
+  - pobranie i sprawdzenie 110 KB w 3,9 s, odpowiedź `ok` z wersją;
+  - instalacja przez bootloader w 6,1 s, a po ok. 19 s od polecenia status `online` i wersja `ota-test-2`;
+  - przerwa w odpytywaniu ok. 14 s: 1 s na pożegnanie, 6 s instalacji i 6,4 s startu, w tym 3 s autonegocjacji Ethernetu i DHCP.
+- **Log aktualizacji w syslogu.** Linie aplikacji sprzed restartu (`[FW] Update …`, `[TFTP] Fetched …`) i cały start po instalacji docierają do sysloga. Sam bootloader nie ma sieci, więc jego linie (`Installing update …`) są tylko na UART. Zostawia jednak wynik w rejestrze zapasowym RTC (BKP0R, przeżywa reset, nie przeżywa zaniku zasilania). Nowa aplikacja zapisuje go do logu jako `[BOOT] Bootloader installed the update from slot B` albo jako komunikat o odrzuconym lub nieudanym obrazie, a potem rejestr czyści. Sprawdzone na płytce 2: linia jest w syslogu tylko po instalacji, po zwykłym resecie jej nie ma.
+- **Odpytywanie w czasie pobierania** trwa, ale kasowanie stron flash wstrzymuje procesor na dziesiątki ms. Na płytce 2 w ciągu 4 s pobierania było 6 błędów UART i 1 timeout przy 200 odpytaniach. Zapisy wyjść w tym oknie mogą wymagać ponowienia. Jeśli to będzie przeszkadzać, można wstrzymywać Modbus na czas pobierania.
+
+**Ograniczenia:**
+- Brak podpisu obrazu (roadmapa, cel 1).
+- Brak powrotu do poprzedniej wersji.
+- `system_stm32f3xx.c` i skrypt linkera mają zmiany poza blokami USER CODE. Regeneracja projektu w CubeMX może je nadpisać i wtedy aplikacja przestanie startować za bootloaderem. Po każdej regeneracji trzeba sprawdzić `VECT_TAB_OFFSET` i `ORIGIN` w skrypcie linkera.
 
 ## 6. Ryzyka
 

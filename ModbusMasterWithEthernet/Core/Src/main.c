@@ -22,6 +22,7 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "logbuf.h"
 #include "nettask.h"
 #include "FreeRTOS.h"
 #include "task.h"
@@ -166,6 +167,7 @@ int main(void)
         (csr & RCC_CSR_PINRSTF)   ? " PIN"   : "",
         (csr & RCC_CSR_OBLRSTF)   ? " OBL"   : "");
     HAL_UART_Transmit(&huart2, (uint8_t *)rbuf, (uint16_t)rn, 1000);
+    logbuf_write(rbuf + 2, (uint16_t)(rn - 2));   /* to syslog too, without the blank line */
   }
   /* USER CODE END 2 */
 

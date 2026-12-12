@@ -18,7 +18,7 @@ LWIP_SRC := $(addprefix $(LWIP)/core/, init.c def.c inet_chksum.c ip.c mem.c mem
 NETSIM_CFLAGS := -std=gnu11 -g -O1 -Wall -Wno-unused-parameter -Wno-address $(SAN) -DT_TIMEOUT_S=120 \
                  -Inetsim -Istubs -I. -I$(LWIP)/include -I$(INC)
 
-TESTS := test_config_parser test_poll_sched test_mb_write test_modbus test_dhcp_options test_ksz8851 test_telemetry test_diag test_logbuf test_netlog netsim
+TESTS := test_config_parser test_poll_sched test_mb_write test_modbus test_dhcp_options test_ksz8851 test_telemetry test_diag test_logbuf test_netlog test_fw_image netsim
 
 all: run
 
@@ -45,6 +45,8 @@ $(OUT)/test_logbuf: test_logbuf.c $(SRC)/logbuf.c $(INC)/logbuf.h test.h | $(OUT
 	$(CC) $(CFLAGS) '-DLOGBUF_LOCK()=' '-DLOGBUF_UNLOCK()=' -o $@ test_logbuf.c $(SRC)/logbuf.c
 $(OUT)/test_netlog: test_netlog.c $(SRC)/netlog.c $(INC)/netlog.h test.h | $(OUT)
 	$(CC) $(CFLAGS) -o $@ test_netlog.c $(SRC)/netlog.c
+$(OUT)/test_fw_image: test_fw_image.c $(SRC)/fw_image.c $(INC)/fw_image.h test.h | $(OUT)
+	$(CC) $(CFLAGS) -o $@ test_fw_image.c $(SRC)/fw_image.c
 $(OUT)/netsim: netsim.c ksz_mock.c ksz_mock.h netsim/lwipopts.h $(SRC)/ksz8851.c $(SRC)/dhcp_options.c $(INC)/lwipopts.h test.h | $(OUT)
 	$(CC) $(NETSIM_CFLAGS) -o $@ netsim.c ksz_mock.c $(SRC)/ksz8851.c $(SRC)/dhcp_options.c $(LWIP_SRC) -lm
 

@@ -26,17 +26,19 @@ typedef struct {
     struct udp_pcb    *pcb;
     ip_addr_t          server_ip;
     char               filename[64];
-    uint8_t           *buf;
+    uint8_t           *buf;         /* tftp_client_fetch: into this buffer */
     uint16_t           buf_size;
-    uint16_t           buf_used;
+    tftp_sink_fn       sink;        /* tftp_client_stream: to this sink */
+    void              *sink_ctx;
+    uint32_t           received;    /* file bytes so far */
     uint16_t           expected_block;
     SemaphoreHandle_t  done_sem;
     volatile uint8_t   abandoned;   /* set on timeout so tcpip thread frees state */
-    int16_t            result;
+    int32_t            result;
 } TftpState;
 
 /* Called from tcpip thread only. Closes PCB and signals/frees state. */
-static void tftp_finish(TftpState *s, int16_t result) {
+static void tftp_finish(TftpState *s, int32_t result) {
     s->result = result;
     if (s->pcb) { udp_remove(s->pcb); s->pcb = NULL; }
     if (s->abandoned) {
@@ -57,6 +59,29 @@ static void tftp_cleanup_cb(void *arg) {
     vPortFree(s);
 }
 
+static void send_ack(TftpState *s, uint16_t block) {
+    struct pbuf *ack = pbuf_alloc(PBUF_TRANSPORT, 4, PBUF_RAM);
+    if (!ack) return;
+    uint8_t *d = (uint8_t *)ack->payload;
+    d[0] = 0; d[1] = TFTP_OP_ACK;
+    d[2] = (uint8_t)(block >> 8);
+    d[3] = (uint8_t)(block & 0xFF);
+    udp_send(s->pcb, ack);   /* uses connected TID address */
+    pbuf_free(ack);
+}
+
+/* Tell the server to stop (error code 0, "not defined"). */
+static void send_error(TftpState *s, const char *msg) {
+    uint16_t n = (uint16_t)strlen(msg);
+    struct pbuf *e = pbuf_alloc(PBUF_TRANSPORT, (u16_t)(5u + n), PBUF_RAM);
+    if (!e) return;
+    uint8_t *d = (uint8_t *)e->payload;
+    d[0] = 0; d[1] = TFTP_OP_ERROR; d[2] = 0; d[3] = 0;
+    memcpy(d + 4, msg, n + 1u);
+    udp_send(s->pcb, e);
+    pbuf_free(e);
+}
+
 /* LwIP UDP receive callback — runs in tcpip thread. */
 static void tftp_recv_cb(void *arg, struct udp_pcb *pcb, struct pbuf *p,
                          const ip_addr_t *addr, u16_t port) {
@@ -72,13 +97,20 @@ static void tftp_recv_cb(void *arg, struct udp_pcb *pcb, struct pbuf *p,
     uint16_t block_num = (uint16_t)((header[2] << 8) | header[3]);
 
     if (opcode == TFTP_OP_ERROR) {
-        printf("[TFTP] Server error %u\n", (unsigned)block_num);
+        printf("[TFTP] Server error %u%s\n", (unsigned)block_num,
+               block_num == 1u ? " (file not found)" : "");
         pbuf_free(p);
-        tftp_finish(s, -1);
+        tftp_finish(s, block_num == 1u ? TFTP_ERR_NOT_FOUND : -1);
         return;
     }
     if (opcode != TFTP_OP_DATA) { pbuf_free(p); return; }
-    if (block_num != s->expected_block) { pbuf_free(p); return; }  /* duplicate */
+    if (block_num != s->expected_block) {
+        /* The server sent this block again: our ACK was lost. Repeat it, or
+         * the transfer would stall until the server gives up. */
+        if ((uint16_t)(block_num + 1u) == s->expected_block) send_ack(s, block_num);
+        pbuf_free(p);
+        return;
+    }
 
     /* On first block: connect PCB to server TID so LwIP filters future packets */
     if (block_num == 1u) {
@@ -86,32 +118,31 @@ static void tftp_recv_cb(void *arg, struct udp_pcb *pcb, struct pbuf *p,
     }
 
     uint16_t data_len = (uint16_t)(p->tot_len - 4u);
-    if ((uint32_t)s->buf_used + data_len > s->buf_size) {
-        /* never hand back a file cut short: a truncated config would run */
-        printf("[TFTP] %s is larger than %u bytes\n", s->filename, (unsigned)s->buf_size);
-        pbuf_free(p);
-        tftp_finish(s, TFTP_ERR_TOO_LARGE);
-        return;
+    if (s->sink) {
+        if (data_len && s->sink(s->sink_ctx, s->received, p, 4u, data_len) < 0) {
+            pbuf_free(p);
+            send_error(s, "rejected");
+            tftp_finish(s, TFTP_ERR_SINK);
+            return;
+        }
+    } else {
+        if (s->received + data_len > s->buf_size) {
+            /* never hand back a file cut short: a truncated config would run */
+            printf("[TFTP] %s is larger than %u bytes\n", s->filename, (unsigned)s->buf_size);
+            pbuf_free(p);
+            tftp_finish(s, TFTP_ERR_TOO_LARGE);
+            return;
+        }
+        pbuf_copy_partial(p, s->buf + s->received, data_len, 4);
     }
-    pbuf_copy_partial(p, s->buf + s->buf_used, data_len, 4);
-    s->buf_used = (uint16_t)(s->buf_used + data_len);
+    s->received += data_len;
     pbuf_free(p);
 
-    /* Send ACK */
-    struct pbuf *ack = pbuf_alloc(PBUF_TRANSPORT, 4, PBUF_RAM);
-    if (ack) {
-        uint8_t *d = (uint8_t *)ack->payload;
-        d[0] = 0; d[1] = TFTP_OP_ACK;
-        d[2] = (uint8_t)(block_num >> 8);
-        d[3] = (uint8_t)(block_num & 0xFF);
-        udp_send(s->pcb, ack);   /* uses connected TID address */
-        pbuf_free(ack);
-    }
-
+    send_ack(s, block_num);
     s->expected_block++;
 
     if (data_len < TFTP_BLOCK_SIZE) {
-        tftp_finish(s, (int16_t)s->buf_used);
+        tftp_finish(s, (int32_t)s->received);
     }
 }
 
@@ -146,8 +177,8 @@ static void tftp_start_rrq(void *arg) {
     printf("[TFTP] RRQ sent for %s\n", s->filename);
 }
 
-int tftp_client_fetch(const ip_addr_t *server, const char *filename,
-                      uint8_t *buf, uint16_t max_len, uint32_t timeout_ms) {
+static int32_t tftp_run(const ip_addr_t *server, const char *filename, uint8_t *buf,
+                        uint16_t max_len, tftp_sink_fn sink, void *ctx, uint32_t timeout_ms) {
     TftpState *s = (TftpState *)pvPortMalloc(sizeof(TftpState));
     if (!s) return -1;
     memset(s, 0, sizeof(*s));
@@ -155,6 +186,8 @@ int tftp_client_fetch(const ip_addr_t *server, const char *filename,
     s->server_ip      = *server;
     s->buf            = buf;
     s->buf_size       = max_len;
+    s->sink           = sink;
+    s->sink_ctx       = ctx;
     s->expected_block = 1u;
     s->result         = -1;
     strncpy(s->filename, filename, sizeof(s->filename) - 1u);
@@ -173,9 +206,19 @@ int tftp_client_fetch(const ip_addr_t *server, const char *filename,
         return TFTP_ERR_TIMEOUT;
     }
 
-    int16_t result = s->result;
+    int32_t result = s->result;
     vSemaphoreDelete(s->done_sem);
     vPortFree(s);
-    printf("[TFTP] Fetched %d bytes\n", (int)result);
+    printf("[TFTP] Fetched %ld bytes\n", (long)result);
     return result;
+}
+
+int tftp_client_fetch(const ip_addr_t *server, const char *filename,
+                      uint8_t *buf, uint16_t max_len, uint32_t timeout_ms) {
+    return (int)tftp_run(server, filename, buf, max_len, NULL, NULL, timeout_ms);
+}
+
+int32_t tftp_client_stream(const ip_addr_t *server, const char *filename,
+                           tftp_sink_fn sink, void *ctx, uint32_t timeout_ms) {
+    return tftp_run(server, filename, NULL, 0, sink, ctx, timeout_ms);
 }

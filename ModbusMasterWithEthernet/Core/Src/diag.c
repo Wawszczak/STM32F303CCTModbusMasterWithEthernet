@@ -20,6 +20,7 @@ DiagCmd diag_topic(const char *prefix, const char *topic)
     if (name == NULL) return DIAG_NONE;
     if (strcmp(name, "read") == 0) return DIAG_READ;
     if (strcmp(name, "reboot") == 0) return DIAG_REBOOT;
+    if (strcmp(name, "update") == 0) return DIAG_UPDATE;
     return DIAG_UNKNOWN;
 }
 
@@ -97,6 +98,24 @@ bool diag_reboot_ok(const char *s, uint16_t len)
 {
     trim(&s, &len);
     return len == 6u && memcmp(s, "reboot", 6u) == 0;
+}
+
+const char *diag_parse_update(const char *s, uint16_t len, char *out, size_t size)
+{
+    trim(&s, &len);
+    if (len == 0u) return "expected a firmware file name";
+    if ((size_t)len + 1u > size) return "file name too long";
+    if (len < 4u || memcmp(s + len - 3u, ".fw", 3u) != 0) return "file name must end in .fw";
+    if (s[0] == '.') return "file name must not start with a dot";
+    for (uint16_t i = 0; i < len; i++) {
+        char c = s[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+              c == '.' || c == '_' || c == '-'))
+            return "file name: only letters, digits, '.', '_' and '-'";
+    }
+    memcpy(out, s, len);
+    out[len] = '\0';
+    return NULL;
 }
 
 /* snprintf that keeps track of the position and never runs past `size` */
