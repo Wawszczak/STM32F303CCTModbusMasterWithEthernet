@@ -12,7 +12,34 @@ MAC_RE = re.compile(r"^([0-9A-F]{2})-([0-9A-F]{2})-([0-9A-F]{2})-([0-9A-F]{2})-(
 BAUDS = (1200, 2400, 4800, 9600, 14400, 19200, 38400, 57600, 115200, 230400)
 TYPES = ("uint16", "int16", "int32", "uint32", "int32_swap", "uint32_swap")
 MAX_SLAVE_LINES = 64        # MODBUS_MAX_SLAVES in the firmware
+MAX_REGS = 8                # MODBUS_MAX_REGS: registers (or coils) one slave= line reads
 CONFIG_FILE_MAX = 2048      # CONFIG_FILE_MAX in the firmware
+LINE_MAX = 127              # longer lines are skipped by the firmware (char line[128])
+TOPIC_PREFIX_MAX = 63       # MQTT_TOPIC_MAXLEN - 1
+INTERVAL_MIN_MS, INTERVAL_MAX_MS = 10, 3600000
+DEFAULT_INTERVAL_MS = 1000  # MODBUS_INTERVAL_DEFAULT_MS
+DEFAULT_POLL_DELAY_MS = 5   # MODBUS_POLL_DELAY_DEFAULT_MS
+DEFAULT_TIMEOUT_MS = 500    # MODBUS_TIMEOUT_DEFAULT_MS
+WIDE_TYPES = ("int32", "uint32", "int32_swap", "uint32_swap")
+_INTERVAL_RE = re.compile(r"^(\d+)(ms|s|min|hz)?$", re.I)
+
+
+def parse_interval(text: str) -> int | None:
+    """'250', '250ms', '5s', '2min', '20Hz' -> milliseconds, None if the firmware refuses it
+    (parse_interval() in config_parser.c, including its rounding of Hz)."""
+    m = _INTERVAL_RE.match((text or "").strip())
+    if not m:
+        return None
+    v, unit = int(m.group(1)), (m.group(2) or "ms").lower()
+    if unit == "ms":
+        ms = v
+    elif unit == "s":
+        ms = v * 1000
+    elif unit == "min":
+        ms = v * 60000
+    else:
+        ms = (1000 + v // 2) // v if v else 0
+    return ms if INTERVAL_MIN_MS <= ms <= INTERVAL_MAX_MS else None
 
 
 def norm_mac(mac: str) -> str | None:
@@ -45,6 +72,31 @@ class SlaveLine:
     type: str = ""
     comment: str = ""
 
+    def problems(self) -> list[str]:
+        """Why the firmware would skip this line (parse_slave() in config_parser.c)."""
+        p = []
+        if not 1 <= self.slave <= 247:
+            p.append("slave id 1-247")
+        if self.func not in (1, 2, 3, 4):
+            p.append("function 1-4 (reads only)")
+        if not 1 <= self.count <= MAX_REGS:
+            p.append(f"count 1-{MAX_REGS}")
+        if self.start < 0 or self.start + self.count - 1 > 65535:
+            p.append("address past 65535")
+        if self.deadband is not None and not 0 <= self.deadband <= 65535:
+            p.append("deadband 0-65535")
+        if self.interval and parse_interval(self.interval) is None:
+            p.append("interval: e.g. 250ms, 5s, 2min, 20Hz (10 ms - 1 h)")
+        t = self.type.lower()
+        if t and t not in TYPES:
+            p.append("type: " + ", ".join(TYPES))
+        elif t in WIDE_TYPES:
+            if self.func not in (3, 4):
+                p.append("32-bit types need FC3 or FC4")
+            elif self.count % 2:
+                p.append("32-bit types need an even count")
+        return p
+
     def render(self) -> str:
         parts = [str(self.slave), str(self.func), str(self.start), str(self.count)]
         tail = ["" if self.deadband is None else str(self.deadband), self.interval, self.type]
@@ -72,6 +124,9 @@ class GatewayConfig:
     slaves: list[SlaveLine] = field(default_factory=list)
     header: str = ""                      # leading comment block, kept as is
     unknown: list[str] = field(default_factory=list)   # lines we do not model, kept
+    bad_values: list[str] = field(default_factory=list)  # global keys with a non-number value
+    source_size: int = 0                  # bytes of the parsed text (0: built in code)
+    crlf: bool = False                    # the file had CRLF line ends: keep them (size!)
 
     GLOBAL_KEYS = ("mqtt_broker", "mqtt_port", "mqtt_topic_prefix", "mqtt_qos", "mqtt_retain",
                    "mqtt_log", "syslog_server", "modbus_baud", "modbus_parity",
@@ -81,19 +136,32 @@ class GatewayConfig:
                 "modbus_baud": 115200, "modbus_parity": "N", "modbus_stop_bits": 1}
 
     def errors(self) -> list[str]:
-        e = []
-        try:
-            ipaddress.IPv4Address(self.mqtt_broker)
-        except ValueError:
-            e.append("mqtt_broker: an IPv4 address is needed (the gateway has no DNS)")
+        """What makes the firmware refuse the file or skip a line (config_parser.c)."""
+        e = list(self.bad_values)
+        if not self.mqtt_broker:
+            e.append("mqtt_broker: required")
+        else:
+            try:
+                ipaddress.IPv4Address(self.mqtt_broker)
+            except ValueError:
+                e.append("mqtt_broker: an IPv4 address is needed (the gateway has no DNS)")
         if not 1 <= self.mqtt_port <= 65535:
             e.append("mqtt_port: 1-65535")
-        if self.mqtt_topic_prefix and not re.fullmatch(r"[A-Za-z0-9_\-/]{1,63}", self.mqtt_topic_prefix):
-            e.append("mqtt_topic_prefix: letters, digits, _ - /, at most 63 characters")
-        if self.syslog_server and self.syslog_server != "off":
-            host = self.syslog_server.split(":")[0]
+        if self.mqtt_qos not in (0, 1):
+            e.append("mqtt_qos: 0 or 1")
+        if self.mqtt_retain not in (0, 1):
+            e.append("mqtt_retain: 0 or 1")
+        if self.mqtt_log not in (0, 1):
+            e.append("mqtt_log: 0 or 1")
+        if self.mqtt_topic_prefix and not re.fullmatch(r"[A-Za-z0-9_\-/]{1,%d}" % TOPIC_PREFIX_MAX,
+                                                        self.mqtt_topic_prefix):
+            e.append(f"mqtt_topic_prefix: letters, digits, _ - /, at most {TOPIC_PREFIX_MAX} characters")
+        if self.syslog_server and self.syslog_server not in ("off", "0"):
+            host, _, port = self.syslog_server.partition(":")
             try:
                 ipaddress.IPv4Address(host)
+                if port and not (port.isdigit() and 1 <= int(port) <= 65535):
+                    raise ValueError
             except ValueError:
                 e.append("syslog_server: IPv4[:port] or off")
         if self.modbus_baud not in BAUDS:
@@ -102,6 +170,8 @@ class GatewayConfig:
             e.append("modbus_parity: N, E or O")
         if self.modbus_stop_bits not in (1, 2):
             e.append("modbus_stop_bits: 1 or 2")
+        if self.modbus_poll_interval and parse_interval(self.modbus_poll_interval) is None:
+            e.append("modbus_poll_interval: e.g. 500ms, 2s, 20Hz (10 ms - 1 h)")
         if self.modbus_poll_delay_ms is not None and not 2 <= self.modbus_poll_delay_ms <= 60000:
             e.append("modbus_poll_delay_ms: 2-60000")
         if self.modbus_timeout_ms is not None and not 10 <= self.modbus_timeout_ms <= 5000:
@@ -109,14 +179,43 @@ class GatewayConfig:
         if self.stats_interval_s is not None and not 10 <= self.stats_interval_s <= 3600:
             e.append("stats_interval_s: 10-3600")
         if len(self.slaves) > MAX_SLAVE_LINES:
-            e.append(f"at most {MAX_SLAVE_LINES} slave lines")
+            e.append(f"{len(self.slaves)} slave lines, at most {MAX_SLAVE_LINES}")
         for s in self.slaves:
-            if not 1 <= s.slave <= 247 or s.func not in (1, 2, 3, 4) or s.count < 1 \
-                    or s.start + s.count - 1 > 65535 or (s.type and s.type not in TYPES):
-                e.append(f"bad line: {s.render()}")
-        if len(self.render().encode()) > CONFIG_FILE_MAX:
-            e.append(f"file over {CONFIG_FILE_MAX} bytes")
+            p = s.problems()
+            if p:
+                e.append(f"{s.render()}: {'; '.join(p)}")
+        for line in self.unknown:
+            if line.split("=", 1)[0].strip() == "slave":
+                e.append(f"{line}: not slave=<id>,<fc>,<start>,<count>[,<deadband>[,<interval>[,<type>]]]")
+        for line in self.render().splitlines():
+            if len(line) > LINE_MAX and not line.lstrip().startswith("#"):   # comments: harmless
+                e.append(f"line longer than {LINE_MAX} characters: {line[:40]}...")
+        size = self.size()
+        if size > CONFIG_FILE_MAX:
+            e.append(f"file is {size} bytes, at most {CONFIG_FILE_MAX}")
         return e
+
+    def warnings(self) -> list[str]:
+        """Accepted by the firmware, but probably not what was meant."""
+        w = []
+        if not self.slaves:
+            w.append("no slave= lines: the current firmware refuses such a file and restarts")
+        for line in self.unknown:
+            key = line.split("=", 1)[0].strip()
+            if key == "slave" or line.startswith("#"):
+                continue
+            if "=" not in line:
+                w.append(f"ignored by the gateway (no '='): {line}")
+            else:
+                w.append(f"unknown key, ignored by the gateway: {key}")
+        for s in self.slaves:
+            if s.deadband and s.func in (1, 2):
+                w.append(f"{s.render()}: deadband is ignored for coils and discrete inputs")
+        return w
+
+    def size(self) -> int:
+        """Bytes of the file as written (CRLF counts two)."""
+        return len(self.render().encode())
 
     def render(self) -> str:
         out = [self.header.rstrip("\n")] if self.header.strip() else []
@@ -127,15 +226,25 @@ class GatewayConfig:
             out.append(f"{k}={v}")
         out += self.unknown
         for s in self.slaves:
-            if s.comment:
-                out.append(f"# {s.comment}")
+            out += [f"# {c}" for c in s.comment.splitlines()]
             out.append(s.render())
-        return "\n".join(out) + "\n"
+        nl = "\r\n" if self.crlf else "\n"
+        return nl.join(out) + nl
+
+
+PARITY_NAMES = {"n": "N", "none": "N", "e": "E", "even": "E", "o": "O", "odd": "O"}
+
+
+def _uint(text: str) -> int:
+    """Digits only, like parse_uint() in the firmware ('+5', '-1', '0x10' are refused)."""
+    if not text.isdigit():
+        raise ValueError(text)
+    return int(text)
 
 
 def parse(text: str) -> GatewayConfig:
-    cfg = GatewayConfig()
-    header, in_header, pending_comment = [], True, ""
+    cfg = GatewayConfig(crlf="\r\n" in text, source_size=len(text.encode()))
+    header, in_header, pending = [], True, []
     for raw in text.splitlines():
         line = raw.strip()
         if not line:
@@ -145,7 +254,7 @@ def parse(text: str) -> GatewayConfig:
             if in_header:
                 header.append(raw)
             else:
-                pending_comment = line.lstrip("#").strip()
+                pending.append(line.lstrip("#").strip())
             continue
         in_header = False
         key, _, val = line.partition("=")
@@ -153,24 +262,32 @@ def parse(text: str) -> GatewayConfig:
         if key == "slave":
             f = [x.strip() for x in val.split(",")]
             try:
+                if not 4 <= len(f) <= 7:
+                    raise ValueError
                 cfg.slaves.append(SlaveLine(
-                    int(f[0]), int(f[1]), int(f[2]), int(f[3]),
-                    int(f[4]) if len(f) > 4 and f[4] else None,
+                    _uint(f[0]), _uint(f[1]), _uint(f[2]), _uint(f[3]),
+                    _uint(f[4]) if len(f) > 4 and f[4] else None,
                     f[5] if len(f) > 5 else "", f[6] if len(f) > 6 else "",
-                    pending_comment))
-            except (ValueError, IndexError):
-                cfg.unknown.append(line)
-            pending_comment = ""
-        elif key in GatewayConfig.GLOBAL_KEYS:
+                    "\n".join(pending)))
+            except ValueError:
+                cfg.unknown += [f"# {c}" for c in pending] + [line]
+            pending = []
+            continue
+        cfg.unknown += [f"# {c}" for c in pending]     # a comment above a setting: keep it
+        pending = []
+        if key in GatewayConfig.GLOBAL_KEYS:
             cur = getattr(cfg, key)
+            if key == "modbus_parity":
+                val = PARITY_NAMES.get(val.lower(), val)
             if isinstance(cur, int) or key in ("modbus_poll_delay_ms", "modbus_timeout_ms", "stats_interval_s"):
                 try:
-                    setattr(cfg, key, int(val))
+                    setattr(cfg, key, _uint(val))
                 except ValueError:
-                    cfg.unknown.append(line)
+                    cfg.bad_values.append(f"{key}: not a number: {val}")
             else:
                 setattr(cfg, key, val)
         else:
             cfg.unknown.append(line)
+    cfg.unknown += [f"# {c}" for c in pending]
     cfg.header = "\n".join(header)
     return cfg

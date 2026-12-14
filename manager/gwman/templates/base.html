@@ -4,13 +4,14 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{% block title %}Gateways{% endblock %} · gwman</title>
-<link rel="stylesheet" href="/static/app.css">
+<link rel="stylesheet" href="/static/app.css?v={{ asset_v }}">
 </head>
 <body>
 <header>
   <a class="brand" href="/">gwman</a>
   <nav>
-    <a href="/">Gateways</a>
+    <a href="/">Dashboard</a>
+    <a href="/plans">Bus plans</a>
     <a href="/logs">Logs</a>
     <a href="/settings">Settings</a>
   </nav>
@@ -27,7 +28,7 @@
 {% block body %}{% endblock %}
 </main>
 <script>window.CSRF = "{{ csrf }}";</script>
-<script src="/static/app.js"></script>
+<script src="/static/app.js?v={{ asset_v }}"></script>
 {% block scripts %}{% endblock %}
 </body>
 </html>

@@ -27,16 +27,140 @@
     };
   }
 
+  // Register tools on the gateway page: slave picker, device type presets, read and write
+  const profEl = document.getElementById('profiles');
+  const PROFILES = profEl ? JSON.parse(profEl.textContent) : {};
+  const READ_MAX = {1: 64, 2: 64, 3: 16, 4: 16};
+  const FC_NAME = {1: 'coil', 2: 'discrete input', 3: 'holding register', 4: 'input register',
+                   5: 'coil', 6: 'holding register'};
+
+  const slaveOf = f => {
+    const pick = f.querySelector('.slavepick'), other = f.querySelector('.slaveother');
+    return pick.value || other.value;
+  };
+  const typeOf = f => {
+    const t = f.querySelector('.typepick');
+    return t ? t.value : '';
+  };
+
+  function setupSlave(f, onChange) {
+    const pick = f.querySelector('.slavepick'), other = f.querySelector('.slaveother');
+    const sync = () => {
+      other.hidden = !!pick.value;
+      other.required = !pick.value;
+      const opt = pick.selectedOptions[0];
+      const t = f.querySelector('.typepick');
+      if (t) t.value = (opt && opt.dataset.type) || '';
+      onChange();
+    };
+    pick.addEventListener('change', sync);
+    sync();
+  }
+
+  async function post(url, form, extra) {
+    const body = new URLSearchParams(new FormData(form));
+    body.set('csrf', window.CSRF);
+    body.set('slave', slaveOf(form));
+    for (const [k, v] of Object.entries(extra || {})) body.set(k, v);
+    const r = await fetch(url, {method: 'POST', body});
+    return r.json();
+  }
+
+  function showReply(out, d, fc, addr) {
+    if (d.result !== 'ok') {
+      out.innerHTML = '<p class="lvl error">' + esc(d.result || 'error') + (d.error ? ': ' + esc(d.error) : '') +
+        (d.detail !== undefined ? ' (' + esc(d.detail) + ')' : '') + '</p>' +
+        (d.req ? '<p class="muted small mono">' + esc(d.req) + '</p>' : '');
+      return;
+    }
+    let h = '<p class="lvl ok">ok' + (d.ms !== undefined ? ' · ' + esc(d.ms) + ' ms' : '') +
+            ' <span class="muted small mono">' + esc(d.req || '') + '</span></p>';
+    if (d.values && d.values.length) {
+      const bits = fc <= 2;
+      h += '<table class="list compact"><thead><tr><th>Address</th><th>Value</th>' + (bits ? '' : '<th>Hex</th><th>Signed</th>') + '</tr></thead><tbody>';
+      d.values.forEach((v, i) => {
+        const s = v > 32767 ? v - 65536 : v;
+        h += '<tr><td class="mono">' + (addr + i) + '</td><td class="mono">' + (bits ? (v ? '1 · ON' : '0 · OFF') : v) + '</td>' +
+             (bits ? '' : '<td class="mono">0x' + Number(v).toString(16).toUpperCase().padStart(4, '0') + '</td><td class="mono">' + s + '</td>') + '</tr>';
+      });
+      h += '</tbody></table>';
+    }
+    out.innerHTML = h;
+  }
+
   const rf = document.getElementById('readform');
   if (rf) {
+    const fc = rf.elements.fc, addr = rf.elements.addr, count = rf.elements.count;
+    const presetRow = rf.querySelector('.presetrow'), preset = rf.querySelector('.preset');
+    const note = rf.querySelector('.typenote'), cmax = rf.querySelector('.cmax');
+    const limit = () => { count.max = READ_MAX[fc.value]; cmax.textContent = 'max ' + count.max; };
+    const applyType = () => {
+      const p = PROFILES[rf.elements.type.value];
+      note.textContent = p ? p.note : '';
+      const reads = p ? p.reads : [];
+      presetRow.hidden = !reads.length;
+      preset.innerHTML = '<option value="">custom: fields below</option>' +
+        reads.map((r, i) => '<option value="' + i + '">' + esc(r.label) + ' (FC' + r.fc + ', ' + r.addr + (r.count > 1 ? '+' + r.count : '') + ')</option>').join('');
+      if (reads.length) { preset.value = '0'; applyPreset(); }
+    };
+    const applyPreset = () => {
+      const p = PROFILES[rf.elements.type.value];
+      const r = p && p.reads[preset.value];
+      if (!r) return;
+      fc.value = r.fc; addr.value = r.addr; count.value = r.count; limit();
+    };
+    preset.addEventListener('change', applyPreset);
+    rf.elements.type.addEventListener('change', applyType);
+    fc.addEventListener('change', () => { preset.value = ''; limit(); });
+    for (const el of [addr, count]) el.addEventListener('input', () => { preset.value = ''; });
+    setupSlave(rf, applyType);
+    limit();
     rf.addEventListener('submit', async ev => {
       ev.preventDefault();
       const out = document.getElementById('readout');
       out.textContent = '…';
-      const body = new URLSearchParams(new FormData(rf));
-      body.set('csrf', window.CSRF);
-      const r = await fetch('/api/gw/' + rf.dataset.mac + '/read', {method: 'POST', body});
-      out.textContent = JSON.stringify(await r.json());
+      const f = +fc.value, a = +addr.value;
+      try { showReply(out, await post('/api/gw/' + rf.dataset.mac + '/read', rf), f, a); }
+      catch (e) { out.textContent = String(e); }
+    });
+  }
+
+  const wf = document.getElementById('writeform');
+  if (wf) {
+    const fc = wf.elements.fc, addr = wf.elements.addr, regval = wf.querySelector('.regval'),
+          coil = wf.querySelector('.coilval'), warn = wf.querySelector('.outwarn');
+    const outputLabel = () => {
+      const p = PROFILES[typeOf(wf)];
+      if (!p || addr.value === '') return '';
+      const a = +addr.value, f = +fc.value;
+      const o = p.outputs.find(o => o.fc === f && o.addr <= a && a < o.addr + (o.count || 1));
+      return o ? p.name + ': ' + o.label : '';
+    };
+    const sync = () => {
+      const isCoil = fc.value === '5';
+      coil.hidden = !isCoil; regval.hidden = isCoil; regval.required = !isCoil;
+      const o = outputLabel();
+      warn.hidden = !o;
+      warn.textContent = o ? '▲ This drives an output (' + o + '): a device connected to it switches.' : '';
+    };
+    fc.addEventListener('change', sync);
+    addr.addEventListener('input', sync);
+    setupSlave(wf, sync);
+    wf.addEventListener('submit', async ev => {
+      ev.preventDefault();
+      const out = document.getElementById('writeout');
+      const f = fc.value, value = f === '5' ? coil.value : regval.value;
+      const req = [slaveOf(wf), f, addr.value, value].map(Number).join(',');
+      const o = outputLabel();
+      const text = 'Write to the device?\n\n' +
+        'Slave: ' + slaveOf(wf) + '\nFunction: ' + f + ' (' + FC_NAME[f] + ')\nAddress: ' + addr.value +
+        '\nValue: ' + value + (f === '5' ? (value === '1' ? ' (ON)' : ' (OFF)') : '') +
+        (o ? '\n\nWARNING: this drives an output (' + o + ').' : '') +
+        '\n\nOne attempt, sent now through ' + (document.title.split(' · ')[0]) + '.';
+      if (!confirm(text)) { out.textContent = 'Not sent.'; return; }
+      out.textContent = '…';
+      try { showReply(out, await post('/api/gw/' + wf.dataset.mac + '/write', wf, {value, confirm: req}), +f, +addr.value); }
+      catch (e) { out.textContent = String(e); }
     });
   }
 
@@ -54,3 +178,11 @@
     f.addEventListener('input', apply); w.addEventListener('change', apply);
   }
 })();
+
+// Plan page: a device type with its own lines hides the custom line fields
+for (const f of document.querySelectorAll('form.adddev')) {
+  const t = f.querySelector('.addtype'), c = f.querySelector('.custom');
+  const sync = () => { c.hidden = !!t.value; };
+  t.addEventListener('change', sync);
+  sync();
+}

@@ -71,6 +71,9 @@ class Settings:
     mqtt_password: str = ""
     topic_root: str = "modbus"             # new gateways get <root>/<mac without dashes>
     openhab_token: str = ""                # REST API token, needed with OIDC login only
+    default_response_ms: float = 6.0       # bus load model: a device's reply time
+    response_ms: dict = field(default_factory=dict)   # "<topic prefix>:<slave>" -> ms
+    device_types: dict = field(default_factory=dict)  # "<topic prefix>:<slave>" -> profile id
     extra: dict = field(default_factory=dict)
 
 

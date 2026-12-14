@@ -40,6 +40,10 @@ z `config_parser.h` / `device_config.h`:
 Testy: przypadki graniczne każdego limitu, istniejące konfigi F2/DI jako wzór poprawnego pliku
 (przepisane do testów z fikcyjnymi adresami).
 
+**Stan (2026-12-14): zrobione, testy w `tests/test_cfgfile.py`.** Strona bramki pokazuje kartę
+„Config check” (błędy i ostrzeżenia). Panel czyta i zapisuje plik bajtowo, więc zachowuje końce
+linii (CRLF) i liczy rzeczywisty rozmiar. Niesprawdzone w kontenerze.
+
 ### Etap 2. Obciążenie magistral i planowanie rozkładu urządzeń (`gwman/busload.py`)
 
 Liczy się z samego `.cfg` i sysloga, bez zmian w firmware. Dlatego stoi zaraz po walidacji,
@@ -77,6 +81,46 @@ która dostarcza parser i limity.
 
 Testy na danych syntetycznych. Wyniki dla dwóch istniejących configów domowych (F1 57,6%,
 F2 29,4%) sprawdzone ręcznie poza repo: model daje dokładnie te liczby.
+
+**Stan (2026-12-14): funkcje 1–3 zrobione, testy w `tests/test_busload.py` i `tests/test_web.py`.**
+- **Strona bramki:** karta „Bus load” z rozbiciem na urządzenia, czasem odpowiedzi do ustawienia i ostatnią linią `[MB] Stats`.
+- **Lista bramek:** kolumna z obciążeniem.
+- **Planowanie:** strona „Bus plans”; czas odpowiedzi domyślny ustawia się w „Settings”.
+- **Pomijane linie:** model nie liczy linii, które firmware pominie.
+- **Niesprawdzone:** w kontenerze i z prawdziwym logiem Stats.
+
+**Poprawki UI po przeklikaniu (2026-12-14)**, z części etapów 4 i 5 (testy w `tests/test_web.py` i `tests/test_lines.py`):
+- **Strona główna:** dashboard zamiast tabeli: kafle (bramki online, najbardziej obciążona magistrala,
+  urządzenia i odpytania/s, stan MQTT), karty bramek z paskiem obciążenia, lista „Needs attention”
+  (kolizje linii, nowe i offline bramki, obciążenie, timeouty ze Stats) i ostatnie ostrzeżenia z logów.
+- **Ustawienia bramki** widoczne na jej stronie, z przyciskiem „Edit”.
+- **Typ urządzenia** per slave (`gwman/profiles/*.json`: generic, MR-DI-4, MR-RO-4, SDM-16RO,
+  tylko ogólne dane producenta). Wybierany w tabeli „Bus load” i zapisywany w ustawieniach
+  (`device_types`). Daje czas odpowiedzi do modelu, gotowe rejestry do odczytu i oznaczenie wyjść przy zapisie.
+- **Odczyt:** formularz z wyborem slave'a (na razie z linii `slave=` konfigu plus „other…”;
+  po skanie z etapu 5 z listy wykrytych), typu urządzenia albo pól własnych, funkcji z listy,
+  adresu i liczby (limit 16 rejestrów albo 64 bitów). Wynik jako tabela: dziesiętnie, hex, ze znakiem.
+- **Zapis (`cmd/write`):** osobny formularz (FC5 cewka ON/OFF, FC6 rejestr). Okno potwierdzenia
+  pokazuje slave'a, funkcję, adres i wartość, a dla wyjść z profilu dodatkowe ostrzeżenie.
+  Serwer wysyła zapis tylko z polem `confirm` równym dokładnie żądaniu.
+- **Przypisanie linii:** karta „Line” na stronie bramki (przeniesienie albo kopia linii innej
+  bramki, `<stary MAC>.cfg.moved`, `.bak`, ostrzeżenie o kolizji). Na planie przycisk
+  „Assign to gateway” zapisuje magistralę jako `<MAC>.cfg` wybranej bramki.
+- Linki do CSS i JS mają wersję pliku, więc przeglądarka nie trzyma starego skryptu.
+- **Stan magistrali na dashboardzie** opiera się na rzeczywistości, nie na modelu
+  (`busload.health()`, z ostatniej linii `[MB] Stats`):
+  - główny wskaźnik to odsetek nieudanych odpytań (timeout + uart err + bad);
+  - obok: liczba wyciszonych linii (`silent lines` ze Stats, a w starszym firmware z linii
+    `[MB] Slave N … silent` i `answering again` w logu, z listą których), pominięte sloty
+    i rzeczywiste wypełnienie magistrali. Wypełnienie liczy dobre odpytania po średnim czasie
+    z modelu, a nieudane po pełnym timeoucie; znacznik na pasku pokazuje wartość z modelu;
+  - poziom: błąd przy wyciszonej linii, ≥1% błędów lub wypełnieniu >90%; ostrzeżenie przy
+    jakimkolwiek błędzie, pominiętym slocie lub wypełnieniu >80%; bez linii Stats „no Stats yet”.
+- **Edycja planu:** przy każdej magistrali „Add a device”: adres i typ urządzenia, którego profil
+  daje linie `slave=` (MR-DI-4 wejścia co 100 ms, MR-RO-4 stany co 2 s, SDM-16RO wyjścia co 2 s),
+  albo jedna linia wpisana ręcznie. Do tego przycisk ✕ usuwający urządzenie i „Edit config”
+  z pełnym tekstem configu magistrali (sprawdzanym jak przez bramkę). Wszystko trafia do dziennika planu.
+- **Niesprawdzone:** w kontenerze; odczyt i zapis z prawdziwą bramką.
 
 ### Etap 3. Lista urządzeń i `<prefix>/info`
 

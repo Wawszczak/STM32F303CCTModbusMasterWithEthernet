@@ -5,16 +5,20 @@ import asyncio
 import contextlib
 import json
 import logging
+import re
 from pathlib import Path
+from urllib.parse import urlencode
 
 from fastapi import Depends, FastAPI, Form, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import (HTMLResponse, JSONResponse, RedirectResponse, Response,
+                               StreamingResponse)
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
-from . import cfgfile, logs
+from . import busload, cfgfile, devtypes, lines, logs
 from .auth import COOKIE, Auth, AuthError, Session
 from .mqttc import Mqtt
+from .plans import PlanError, PlanStore
 from .registry import Registry
 from .settings import Options, SettingsStore
 
@@ -33,6 +37,8 @@ class App:
         self.logs = logs.LogStore(opt.log_dir)
         self.auth = Auth(opt)
         self.mqtt = Mqtt(self.registry.on_mqtt_status)
+        self.plans = PlanStore(opt.data)
+        self.profiles = devtypes.load_profiles()
         self.logs.listeners.add(self._on_log)
 
     def _on_log(self, e: logs.Entry) -> None:
@@ -48,16 +54,46 @@ class App:
 
     def read_cfg(self, mac: str) -> cfgfile.GatewayConfig | None:
         p = self.cfg_path(mac)
-        return cfgfile.parse(p.read_text(encoding="utf-8")) if p.exists() else None
+        return cfgfile.parse(self.cfg_text(mac)) if p.exists() else None
+
+    def cfg_text(self, mac: str) -> str:
+        """The file as it is: bytes decoded, line ends kept (CRLF counts in the size)."""
+        return self.cfg_path(mac).read_bytes().decode("utf-8", "replace")
 
     def write_cfg(self, mac: str, cfg: cfgfile.GatewayConfig) -> None:
         p = self.cfg_path(mac)
         if p.exists():                      # one step back, for mistakes
-            p.with_suffix(".cfg.bak").write_text(p.read_text(encoding="utf-8"), encoding="utf-8")
+            p.with_suffix(".cfg.bak").write_bytes(p.read_bytes())
         tmp = p.with_suffix(".tmp")
-        tmp.write_text(cfg.render(), encoding="utf-8")
+        tmp.write_bytes(cfg.render().encode("utf-8"))
         tmp.replace(p)
         self.refresh_prefixes()
+
+    @staticmethod
+    def _per_slave(d: dict, prefix: str) -> dict[int, object]:
+        out = {}
+        for k, v in d.items():
+            p, _, sl = k.rpartition(":")
+            if p == prefix and sl.isdigit():
+                out[int(sl)] = v
+        return out
+
+    def device_types(self, prefix: str) -> dict[int, str]:
+        return {k: v for k, v in self._per_slave(self.settings.value.device_types, prefix).items()
+                if v in self.profiles}
+
+    def responses(self, prefix: str) -> dict[int, float]:
+        """Reply time per slave: its own value, else its device type's."""
+        out = {sl: self.profiles[t].response_ms for sl, t in self.device_types(prefix).items()}
+        out.update({sl: float(v) for sl, v in self._per_slave(self.settings.value.response_ms, prefix).items()})
+        return out
+
+    def bus_load(self, mac: str, cfg: cfgfile.GatewayConfig | None = None) -> busload.BusLoad | None:
+        cfg = cfg or self.read_cfg(mac)
+        if not cfg or not cfg.slaves:
+            return None
+        prefix = cfg.mqtt_topic_prefix or self.prefix(mac)
+        return busload.compute(cfg, self.responses(prefix), self.settings.value.default_response_ms)
 
     def prefix(self, mac: str) -> str:
         cfg = self.read_cfg(mac)
@@ -136,9 +172,13 @@ def create_app(opt: Options) -> FastAPI:
                         secure=request.url.scheme == "https", max_age=12 * 3600)
         return resp
 
+    def asset_v() -> str:
+        """Changes with the static files, so a browser never keeps an old app.js."""
+        return str(int(max(f.stat().st_mtime for f in (HERE / "static").iterdir())))
+
     def page(request: Request, name: str, **ctx):
         s: Session = request.state.session
-        ctx.update(request=request, user=s.user, csrf=s.csrf, opt=core.opt,
+        ctx.update(request=request, user=s.user, csrf=s.csrf, opt=core.opt, asset_v=asset_v(),
                    mqtt_ok=core.mqtt.connected, mqtt_error=core.mqtt.error)
         return tpl.TemplateResponse(request, name, ctx)
 
@@ -173,7 +213,54 @@ def create_app(opt: Options) -> FastAPI:
     # -- gateways ---------------------------------------------------------
     @web.get("/", response_class=HTMLResponse)
     async def index(request: Request):
-        return page(request, "index.html", rows=core.registry.all())
+        rows = core.registry.all()
+        cfgs = {g.mac: core.read_cfg(g.mac) for g, st in rows if st != "bare"}
+        loads = {m: core.bus_load(m, c) if c else None for m, c in cfgs.items()}
+        measured = {g.mac: busload.parse_stats(g.bus_stats) for g, _ in rows}
+        healths = {m: busload.health(c, loads.get(m), measured.get(m),
+                                     len(core.registry.get(m).silent)) for m, c in cfgs.items()}
+        prefixes = {m: core.prefix(m) for m in cfgs}
+        counts = {k: sum(1 for _, st in rows if st == k) for k in ("online", "offline", "configured", "bare")}
+        attention = []
+        for line, macs in lines.collisions(core.opt.tftp_dir).items():
+            attention.append(("error", None, f"line {line} is in {len(macs)} config files: " + ", ".join(macs)))
+        for g, st in rows:
+            who = g.name or g.mac
+            if st == "bare":
+                attention.append(("warn", g, f"{who}: new gateway, no config"))
+            elif st == "offline":
+                attention.append(("error", g, f"{who}: offline"))
+            h, l = healths.get(g.mac), loads.get(g.mac)
+            if h and h.level in ("warn", "error"):
+                attention.append((h.level, g, f"{who}: " + ", ".join(h.reasons)))
+            if g.silent:
+                attention.append(("error", g, f"{who}: silent " + "; ".join(g.silent)))
+            if l and l.problems:
+                attention.append(("error", g, f"{who}: " + "; ".join(l.problems)))
+            elif l and l.notes and not (h and h.real_pct is not None):
+                attention.append(("warn", g, f"{who}: model " + "; ".join(l.notes)))
+        attention.sort(key=lambda a: a[0] != "error")
+        names = {g.host: g.name or g.mac for g, _ in rows}
+        events = sorted((e for q in core.logs.recent.values() for e in q
+                         if e.level in ("warning", "warn", "err", "crit", "alert", "emerg")),
+                        key=lambda e: e.received)[-10:][::-1]
+        hs = list(healths.values())
+        known = [h for h in hs if h.level != "unknown"]
+        polls = sum(m.ok + m.failed for m in measured.values() if m)
+        failed = sum(m.failed for m in measured.values() if m)
+        busiest = max(((h.real_pct if h.real_pct is not None else h.model_pct or 0, h, mac)
+                       for mac, h in healths.items()), default=None, key=lambda x: x[0])
+        return page(request, "index.html", rows=rows, loads=loads, measured=measured, prefixes=prefixes,
+                    healths=healths, counts=counts, attention=attention, names=names,
+                    events=[e.as_dict() for e in events],
+                    total=dict(buses=len(hs), clean=sum(1 for h in known if h.level == "ok"),
+                               warn=sum(1 for h in known if h.level == "warn"),
+                               bad=sum(1 for h in known if h.level == "error"),
+                               unknown=len(hs) - len(known),
+                               error_pct=100.0 * failed / polls if polls else None, failed=failed,
+                               silent=sum(h.silent for h in hs),
+                               busiest=busiest, busiest_gw=core.registry.get(busiest[2]) if busiest else None,
+                               devices=sum(len(l.devices) for l in loads.values() if l)))
 
     def gateway_or_404(mac: str):
         g = core.registry.get(mac)
@@ -184,10 +271,72 @@ def create_app(opt: Options) -> FastAPI:
     @web.get("/gw/{mac}", response_class=HTMLResponse)
     async def gateway(request: Request, mac: str):
         g = gateway_or_404(mac)
-        cfg_text = core.cfg_path(g.mac).read_text(encoding="utf-8") if core.registry.has_cfg(g.mac) else ""
+        cfg_text = core.cfg_text(g.mac) if core.registry.has_cfg(g.mac) else ""
         recent = [e.as_dict() for e in list(core.logs.recent.get(g.host, []))[-200:]]
+        cfg = cfgfile.parse(cfg_text) if cfg_text else None
+        prefix = core.prefix(g.mac)
+        types = core.device_types(prefix)
+        slaves = sorted({s.slave for s in cfg.slaves}) if cfg else []
+        devices = [dict(slave=sl, type=types.get(sl, ""),
+                        lines=sum(1 for s in cfg.slaves if s.slave == sl)) for sl in slaves]
+        all_lines = lines.lines(core.opt.tftp_dir)
+        others = [(m, ln, core.registry.get(m)) for m, ln in all_lines.items() if m != g.mac]
+        twins = [m for m, ln in all_lines.items() if m != g.mac and cfg_text and ln == prefix]
         return page(request, "gateway.html", g=g, state=g.state(bool(cfg_text)), cfg_text=cfg_text,
-                    prefix=core.prefix(g.mac), recent=recent)
+                    prefix=prefix, recent=recent, cfg=cfg, devices=devices, types=types, others=others, twins=twins,
+                    profiles=core.profiles, functions=devtypes.FUNCTIONS,
+                    profiles_json=json.dumps({k: p.as_dict() for k, p in core.profiles.items()}).replace("</", "<\\/"),
+                    write_functions=devtypes.WRITE_FUNCTIONS, read_max=devtypes.READ_MAX,
+                    msg=request.query_params.get("msg", ""), err=request.query_params.get("err", ""),
+                    cfg_errors=cfg.errors() if cfg else [], cfg_warnings=cfg.warnings() if cfg else [],
+                    load=core.bus_load(g.mac, cfg) if cfg else None,
+                    measured=busload.parse_stats(g.bus_stats))
+
+    @web.post("/gw/{mac}/response")
+    async def gw_response(mac: str, slave: int = Form(...), ms: str = Form("")):
+        """Reply time of one device, for the bus load model."""
+        g = gateway_or_404(mac)
+        key = f"{core.prefix(g.mac)}:{slave}"
+        rs = dict(core.settings.value.response_ms)
+        try:
+            v = float(ms.replace(",", ".")) if ms.strip() else None
+        except ValueError:
+            v = None
+        if v is None or not 0 <= v <= 5000:
+            rs.pop(key, None)
+        else:
+            rs[key] = v
+        core.settings.save(response_ms=rs)
+        return RedirectResponse(f"/gw/{g.mac}#load", status_code=303)
+
+    @web.post("/gw/{mac}/type")
+    async def gw_type(mac: str, slave: int = Form(...), type: str = Form("")):
+        """Device type of one slave: presets for reads, output warnings for writes, reply time."""
+        g = gateway_or_404(mac)
+        key = f"{core.prefix(g.mac)}:{slave}"
+        ts = dict(core.settings.value.device_types)
+        if type in core.profiles:
+            ts[key] = type
+        else:
+            ts.pop(key, None)
+        core.settings.save(device_types=ts)
+        return RedirectResponse(f"/gw/{g.mac}#devices", status_code=303)
+
+    def gw_back(mac: str, msg: str = "", err: str = "", anchor: str = ""):
+        q = urlencode({k: v for k, v in (("msg", msg), ("err", err)) if v})
+        return RedirectResponse(f"/gw/{mac}" + (f"?{q}" if q else "") + anchor, status_code=303)
+
+    @web.post("/gw/{mac}/line")
+    async def gw_line(mac: str, src: str = Form(...), mode: str = Form("move"), overwrite: str = Form("")):
+        """Assign another config's line to this gateway: move (old board goes bare) or copy."""
+        g = gateway_or_404(mac)
+        try:
+            op = lines.copy if mode == "copy" else lines.move
+            msg = op(core.opt.tftp_dir, src, g.mac, overwrite=bool(overwrite))
+        except lines.LineError as ex:
+            return gw_back(g.mac, err=str(ex), anchor="#line")
+        core.refresh_prefixes()
+        return gw_back(g.mac, msg=msg + ". Restart the gateway to load it.", anchor="#line")
 
     @web.post("/gw/{mac}/name")
     async def rename(mac: str, name: str = Form("")):
@@ -243,6 +392,8 @@ def create_app(opt: Options) -> FastAPI:
         errors = cfg.errors()
         if errors:
             return page(request, "error.html", message="Config not saved: " + "; ".join(errors))
+        old = core.read_cfg(g.mac)          # a browser always sends CRLF: keep the file's own line ends
+        cfg.crlf = old.crlf if old else False
         core.write_cfg(g.mac, cfg)
         return RedirectResponse(f"/gw/{g.mac}?saved=1", status_code=303)
 
@@ -256,19 +407,234 @@ def create_app(opt: Options) -> FastAPI:
         return RedirectResponse(f"/gw/{g.mac}?rebooting=1", status_code=303)
 
     @web.post("/api/gw/{mac}/read")
-    async def read_reg(mac: str, req: str = Form(...)):
+    async def read_reg(mac: str, slave: str = Form(""), fc: str = Form("3"), addr: str = Form("0"),
+                       count: str = Form("1"), req: str = Form("")):
         """Read registers through the gateway (cmd/read): never writes to the bus."""
         g = gateway_or_404(mac)
         try:
-            return await core.mqtt.command(core.prefix(g.mac), "read", req.strip(), timeout=5)
+            payload = devtypes.read_request(*(req.split(",") + ["1"])[:4]) if req else \
+                devtypes.read_request(slave, fc, addr, count)
+        except devtypes.RequestError as ex:
+            return JSONResponse({"result": "bad request", "error": str(ex)}, status_code=400)
+        try:
+            return await core.mqtt.command(core.prefix(g.mac), "read", payload, timeout=5)
         except RuntimeError as ex:
-            return JSONResponse({"result": "error", "error": str(ex)}, status_code=503)
+            return JSONResponse({"result": "error", "req": payload, "error": str(ex)}, status_code=503)
+
+    @web.post("/api/gw/{mac}/write")
+    async def write_reg(mac: str, slave: str = Form(""), fc: str = Form("6"), addr: str = Form(""),
+                        value: str = Form(""), confirm: str = Form("")):
+        """Write one coil or register (cmd/write). Sent only with confirm = the exact request,
+        which the page asks for in a dialog that shows slave, function, address and value."""
+        g = gateway_or_404(mac)
+        try:
+            payload = devtypes.write_request(slave, fc, addr, value)
+        except devtypes.RequestError as ex:
+            return JSONResponse({"result": "bad request", "error": str(ex)}, status_code=400)
+        if confirm != payload:
+            return JSONResponse({"result": "not confirmed", "req": payload,
+                                 "error": "the write was not confirmed"}, status_code=400)
+        log.warning("write %s on %s (%s)", payload, g.mac, core.prefix(g.mac))
+        try:
+            return await core.mqtt.command(core.prefix(g.mac), "write", payload, timeout=5)
+        except RuntimeError as ex:
+            return JSONResponse({"result": "error", "req": payload, "error": str(ex)}, status_code=503)
 
     @web.post("/gw/{mac}/forget")
     async def forget(mac: str):
         g = gateway_or_404(mac)
         core.registry.forget(g.mac)
         return RedirectResponse("/", status_code=303)
+
+    # -- bus plans -----------------------------------------------------------
+    def plan_or_404(pid: str):
+        try:
+            return core.plans.load(pid)
+        except PlanError:
+            raise HTTPException(404, "no such plan")
+
+    def back(pid: str, msg: str = "", err: str = ""):
+        q = urlencode({k: v for k, v in (("msg", msg), ("err", err)) if v})
+        return RedirectResponse(f"/plans/{pid}" + (f"?{q}" if q else ""), status_code=303)
+
+    @web.get("/plans", response_class=HTMLResponse)
+    async def plans_page(request: Request):
+        return page(request, "plans.html", plans=core.plans.list())
+
+    @web.post("/plans")
+    async def plan_new(name: str = Form("")):
+        """A new plan starts as a copy of every gateway's current config."""
+        plan = core.plans.new(name or "plan")
+        s = core.settings.value
+        plan.default_response_ms = s.default_response_ms
+        for g, st in core.registry.all():
+            cfg = core.read_cfg(g.mac)
+            if st == "bare" or cfg is None:
+                continue
+            b = plan.add_bus(g.name or cfg.mqtt_topic_prefix or g.mac, cfg, g.mac)
+            for sl, ms in core.responses(cfg.mqtt_topic_prefix or core.prefix(g.mac)).items():
+                plan.response_ms[f"{b.id}:{sl}"] = ms
+        core.plans.save(plan)
+        return back(plan.id)
+
+    @web.get("/plans/{pid}", response_class=HTMLResponse)
+    async def plan_page(request: Request, pid: str, msg: str = "", err: str = ""):
+        plan = plan_or_404(pid)
+        measured = {}
+        for b in plan.buses:
+            g = core.registry.get(b.mac) if b.mac else None
+            if g:
+                measured[b.id] = busload.parse_stats(g.bus_stats)
+        gws = [(g, st) for g, st in core.registry.all()]
+        return page(request, "plan.html", plan=plan, rows=plan.evaluate(), measured=measured, gws=gws,
+                    profiles=core.profiles, functions=devtypes.FUNCTIONS, data_types=cfgfile.TYPES,
+                    msg=msg, err=err, bauds=cfgfile.BAUDS, warn_pct=busload.WARN_PCT,
+                    error_pct=busload.ERROR_PCT, max_lines=cfgfile.MAX_SLAVE_LINES)
+
+    @web.post("/plans/{pid}/move")
+    async def plan_move(pid: str, slave: int = Form(...), src: str = Form(...), dst: str = Form(...)):
+        plan = plan_or_404(pid)
+        try:
+            msg = plan.move(slave, src, dst)
+        except PlanError as ex:
+            return back(pid, err=str(ex))
+        core.plans.save(plan)
+        return back(pid, msg=msg)
+
+    @web.post("/plans/{pid}/response")
+    async def plan_response(pid: str, bus: str = Form(...), slave: int = Form(...), ms: str = Form("")):
+        plan = plan_or_404(pid)
+        try:
+            plan.set_response(bus, slave, float(ms.replace(",", ".")) if ms.strip() else None)
+        except (PlanError, ValueError) as ex:
+            return back(pid, err=str(ex))
+        core.plans.save(plan)
+        return back(pid)
+
+    @web.post("/plans/{pid}/bus")
+    async def plan_add_bus(request: Request, pid: str):
+        plan = plan_or_404(pid)
+        f = await request.form()
+        s = core.settings.value
+        try:
+            cfg = cfgfile.GatewayConfig(
+                mqtt_broker=s.mqtt_broker, mqtt_port=s.mqtt_port,
+                modbus_baud=int(f.get("baud") or 115200), modbus_parity=str(f.get("parity") or "N"),
+                modbus_stop_bits=int(f.get("stop_bits") or 1),
+                modbus_poll_delay_ms=int(f.get("poll_delay_ms") or 10),
+                modbus_timeout_ms=int(f.get("timeout_ms") or 50),
+                modbus_poll_interval=str(f.get("poll_interval") or "").strip(),
+                syslog_server=s.advertised_ip)
+        except ValueError:
+            return back(pid, err="numbers only")
+        name = str(f.get("name", "")).strip()
+        if name:
+            cfg.mqtt_topic_prefix = f"{s.topic_root}/{re.sub(r'[^A-Za-z0-9_-]+', '-', name)}"[:63]
+        bad = [e for e in cfg.errors() if not e.startswith("mqtt_broker")]
+        if bad:
+            return back(pid, err="; ".join(bad))
+        b = plan.add_bus(name, cfg)
+        core.plans.save(plan)
+        return back(pid, msg=f"added bus {b.name}")
+
+    @web.post("/plans/{pid}/bus/{bid}/device")
+    async def plan_add_device(request: Request, pid: str, bid: str):
+        """A device that is new on the bus: lines from its type, or one line typed in."""
+        plan = plan_or_404(pid)
+        f = await request.form()
+        try:
+            slave = int(str(f.get("slave", "")).strip())
+        except ValueError:
+            return back(pid, err="slave address: a number 1-247")
+        prof = core.profiles.get(str(f.get("type", "")))
+        comment = str(f.get("comment", "")).strip()
+        try:
+            if prof and prof.lines:
+                lns = [cfgfile.SlaveLine(slave, d["fc"], d["addr"], d["count"], interval=d.get("interval", ""),
+                                         type=d.get("type", ""), comment="") for d in prof.lines]
+            else:
+                lns = [cfgfile.SlaveLine(slave, int(f.get("fc") or 3), int(f.get("addr") or 0),
+                                         int(f.get("count") or 1), interval=str(f.get("interval") or "").strip(),
+                                         type=str(f.get("dtype") or "").strip())]
+        except ValueError:
+            return back(pid, err="function, address and count: numbers")
+        lns[0].comment = comment or (f"{prof.name}" if prof and prof.id != "generic" else "")
+        try:
+            msg = plan.add_device(bid, lns, prof.name if prof else "")
+            if prof and prof.response_ms != plan.default_response_ms:
+                plan.set_response(bid, slave, prof.response_ms)
+        except PlanError as ex:
+            return back(pid, err=str(ex))
+        core.plans.save(plan)
+        return back(pid, msg=msg)
+
+    @web.post("/plans/{pid}/bus/{bid}/remove")
+    async def plan_remove_device(pid: str, bid: str, slave: int = Form(...)):
+        plan = plan_or_404(pid)
+        try:
+            msg = plan.remove_device(bid, slave)
+        except PlanError as ex:
+            return back(pid, err=str(ex))
+        core.plans.save(plan)
+        return back(pid, msg=msg)
+
+    @web.post("/plans/{pid}/bus/{bid}/cfg")
+    async def plan_edit_cfg(pid: str, bid: str, text: str = Form(...)):
+        plan = plan_or_404(pid)
+        try:
+            msg = plan.set_config(bid, text)
+        except PlanError as ex:
+            return back(pid, err=f"not saved: {ex}")
+        core.plans.save(plan)
+        return back(pid, msg=msg)
+
+    @web.post("/plans/{pid}/bus/{bid}/delete")
+    async def plan_del_bus(pid: str, bid: str):
+        plan = plan_or_404(pid)
+        try:
+            plan.remove_bus(bid)
+        except PlanError as ex:
+            return back(pid, err=str(ex))
+        core.plans.save(plan)
+        return back(pid)
+
+    @web.get("/plans/{pid}/bus/{bid}.cfg")
+    async def plan_cfg(pid: str, bid: str):
+        plan = plan_or_404(pid)
+        try:
+            b = plan.bus(bid)
+        except PlanError:
+            raise HTTPException(404, "no such bus")
+        fname = f"{b.mac}.cfg" if b.mac else f"{b.id}.cfg"
+        return Response(b.cfg, media_type="text/plain; charset=utf-8",
+                        headers={"Content-Disposition": f'attachment; filename="{fname}"'})
+
+    @web.post("/plans/{pid}/bus/{bid}/apply")
+    async def plan_apply(pid: str, bid: str, mac: str = Form(...), overwrite: str = Form("")):
+        """Write a bus of the plan to a gateway as its <MAC>.cfg (the old file kept as .bak)."""
+        plan = plan_or_404(pid)
+        try:
+            b = plan.bus(bid)
+        except PlanError:
+            raise HTTPException(404, "no such bus")
+        g = core.registry.get(mac)
+        if not g:
+            return back(pid, err="unknown gateway")
+        try:
+            lines.install(core.opt.tftp_dir, g.mac, b.cfg, overwrite=bool(overwrite))
+        except lines.LineError as ex:
+            return back(pid, err=str(ex))
+        b.mac = g.mac
+        plan.log.append(f"bus {b.name} written to {g.name or g.mac}")
+        core.plans.save(plan)
+        core.refresh_prefixes()
+        return back(pid, msg=f"{b.name} written as {g.mac}.cfg; restart the gateway to load it")
+
+    @web.post("/plans/{pid}/delete")
+    async def plan_delete(pid: str):
+        plan_or_404(pid)
+        core.plans.delete(pid)
+        return RedirectResponse("/plans", status_code=303)
 
     # -- logs ---------------------------------------------------------------
     @web.get("/logs", response_class=HTMLResponse)
@@ -325,6 +691,7 @@ def create_app(opt: Options) -> FastAPI:
                 mqtt_port=int(f.get("mqtt_port") or 1883),
                 mqtt_user=str(f.get("mqtt_user", "")).strip(),
                 topic_root=str(f.get("topic_root", "modbus")).strip().strip("/") or "modbus",
+                default_response_ms=min(5000.0, max(0.0, float(str(f.get("default_response_ms") or cur.default_response_ms).replace(",", ".")))),
             )
         except ValueError as ex:
             return RedirectResponse(f"/settings?msg=Not saved: {ex}", status_code=303)

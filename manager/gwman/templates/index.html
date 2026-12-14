@@ -1,25 +1,89 @@
 {% extends "base.html" %}
+{% block title %}Dashboard{% endblock %}
 {% block body %}
-<h1>Gateways</h1>
 {% if not rows %}
+<h1>Dashboard</h1>
 <p class="empty">No gateway yet. Point DHCP option 66 (TFTP server) at this machine and power a gateway on:
 it asks for its config file and shows up here.</p>
 {% else %}
-<table class="list">
-<thead><tr><th>Name</th><th>MAC</th><th>State</th><th>IP</th><th>Firmware</th><th>Last heard</th><th></th></tr></thead>
-<tbody>
-{% for g, st in rows %}
-<tr>
-  <td><a href="/gw/{{ g.mac }}">{{ g.name or '(no name)' }}</a></td>
-  <td class="mono">{{ g.mac }}</td>
-  <td><span class="state {{ st }}">{{ {'bare':'new, no config','online':'online','offline':'offline','configured':'configured'}[st] }}</span></td>
-  <td class="mono">{{ g.ip }}</td>
-  <td>{{ g.version }}</td>
-  <td class="muted" data-time="{{ g.last_seen }}">{{ g.last_seen }}</td>
-  <td>{% if st == 'bare' %}<a class="button primary" href="/gw/{{ g.mac }}/setup">Configure</a>{% endif %}</td>
-</tr>
-{% endfor %}
-</tbody>
-</table>
+<section class="tiles">
+  <div class="tile"><div class="k">Gateways online</div>
+    <div class="v">{{ counts.online }}<span class="of"> / {{ rows|length }}</span></div>
+    <div class="s">{% if counts.offline %}<span class="lvl error">● {{ counts.offline }} offline</span> {% endif %}
+      {% if counts.bare %}<span class="lvl warn">● {{ counts.bare }} new</span> {% endif %}
+      {% if counts.configured %}<span class="muted">{{ counts.configured }} no MQTT status</span>{% endif %}</div></div>
+  <div class="tile"><div class="k">Buses without errors</div>
+    <div class="v"><span class="lvl {{ 'error' if total.bad else 'warn' if total.warn else 'ok' }}">{{ total.clean }}</span><span class="of"> / {{ total.buses }}</span></div>
+    <div class="s">{% if total.bad %}<span class="lvl error">▲ {{ total.bad }} with errors</span> {% endif %}
+      {% if total.warn %}<span class="lvl warn">● {{ total.warn }} warnings</span> {% endif %}
+      {% if total.unknown %}<span class="muted">{{ total.unknown }} no Stats yet</span>{% endif %}</div></div>
+  <div class="tile"><div class="k">Failed polls</div>
+    {% set ep = total.error_pct %}
+    <div class="v">{% if ep is not none %}<span class="lvl {{ 'error' if ep >= 1 else 'warn' if total.failed else 'ok' }}">{{ '%.2g' % ep if ep else '0' }} %</span>{% else %}–{% endif %}</div>
+    <div class="s">{{ total.failed }} in the last reports ·
+      <span class="{{ 'lvl error' if total.silent else 'muted' }}">{{ total.silent }} silent line{{ '' if total.silent == 1 else 's' }}</span></div></div>
+  <div class="tile"><div class="k">Busiest bus</div>
+    {% set bz = total.busiest %}
+    <div class="v">{% if bz %}{{ '%.0f' % bz[0] }} %{% else %}–{% endif %}</div>
+    <div class="s muted">{% if bz %}{{ total.busiest_gw.name or bz[2] }}, {{ 'measured' if bz[1].real_pct is not none else 'model only' }}{% if bz[1].real_pct is not none and bz[1].model_pct is not none %} (model {{ '%.0f' % bz[1].model_pct }} %){% endif %}{% endif %} · {{ total.devices }} devices</div></div>
+  <div class="tile"><div class="k">MQTT broker</div>
+    <div class="v"><span class="lvl {{ 'ok' if mqtt_ok else 'error' }}">{{ '● connected' if mqtt_ok else '● offline' }}</span></div>
+    <div class="s muted">{{ mqtt_error or 'status, replies and commands' }}</div></div>
+</section>
+
+<section class="dash">
+<div>
+  <h2 class="sect">Gateways</h2>
+  <div class="gwcards">
+  {% for g, st in rows %}
+  {% set l = loads.get(g.mac) %}{% set ms = measured.get(g.mac) %}
+  <div class="card gwcard">
+    <div class="head"><a class="stretch" href="/gw/{{ g.mac }}"><b>{{ g.name or '(no name)' }}</b></a>
+      <span class="state {{ st }}">{{ {'bare':'new, no config','online':'online','offline':'offline','configured':'configured'}[st] }}</span></div>
+    <div class="ids small"><span class="mono" title="MAC">{{ g.mac }}</span>{% if prefixes.get(g.mac) %}<span class="mono muted" title="line (MQTT prefix)">{{ prefixes[g.mac] }}</span>{% endif %}</div>
+    {% set h = healths.get(g.mac) %}
+    {% if h %}
+    <div class="health">
+      {% if h.level == 'unknown' %}<span class="big muted">no Stats yet</span>
+      {% else %}<span class="big lvl {{ h.level }}">{{ {'ok':'✓','warn':'●','error':'▲'}[h.level] }} {{ '%.2g' % h.error_pct if h.error_pct else '0' }} % errors</span>{% endif %}
+    </div>
+    {% if h.level != 'unknown' %}
+    <div class="facts small"><span class="{{ 'lvl warn' if h.failed }}">{{ h.failed }} failed</span>
+      <span class="{{ 'lvl error' if h.silent }}">{{ h.silent }} silent</span>
+      <span class="{{ 'lvl warn' if h.slots_missed }}">{{ h.slots_missed }} slots missed</span><span class="muted">/ {{ h.period_s }} s</span></div>
+    {% endif %}
+    {% set fill = h.real_pct if h.real_pct is not none else h.model_pct %}
+    {% if fill is not none %}
+    <div class="loadbar {{ 'error' if fill > 90 else 'warn' if fill > 80 else 'ok' }} {{ 'modelonly' if h.real_pct is none }}" title="bus time used">
+      <span style="width:{{ [fill, 100]|min }}%"></span><i style="left:80%"></i><i style="left:90%"></i>
+      {% if h.real_pct is not none and h.model_pct is not none %}<b style="left:{{ [h.model_pct, 100]|min }}%" title="model {{ '%.0f' % h.model_pct }} %"></b>{% endif %}</div>
+    <div class="facts small muted"><span>bus {{ '%.0f' % fill }} % {{ 'busy' if h.real_pct is not none else '(model)' }}{% if h.real_pct is not none and h.model_pct is not none %}, model {{ '%.0f' % h.model_pct }} %{% endif %}</span>
+      {% if l %}<span>{{ l.devices|length }} devices</span><span>{{ l.lines }}/64 lines</span><span>{{ l.bus.label }}</span>{% endif %}</div>
+    {% endif %}
+    {% elif st == 'bare' %}
+    <p class="small">Asked for its config. <a class="button primary small above" href="/gw/{{ g.mac }}/setup">Configure</a></p>
+    {% endif %}
+    <div class="facts muted small"><span class="mono">{{ g.ip or '–' }}</span><span>fw {{ g.version or '?' }}</span>
+      <span data-time="{{ g.last_seen }}">{{ g.last_seen }}</span></div>
+  </div>
+  {% endfor %}
+  </div>
+</div>
+<aside>
+  <h2 class="sect">Needs attention</h2>
+  <div class="card">
+  {% if attention %}
+    <ul class="attn">{% for lvl, g, text in attention %}
+      <li class="lvl {{ lvl }}">{{ '▲' if lvl == 'error' else '●' }} {% if g %}<a href="/gw/{{ g.mac }}">{{ text }}</a>{% else %}{{ text }}{% endif %}</li>{% endfor %}</ul>
+  {% else %}<p class="lvl ok">✓ Nothing: every gateway is fine.</p>{% endif %}
+  </div>
+  <h2 class="sect">Recent warnings <a class="small" href="/logs">logs</a></h2>
+  <div class="card">
+  {% if events %}
+    <div class="log short">{% for e in events %}<div class="lv-{{ e.level }}"><span class="t">{{ e.t[11:19] }}</span> {{ names.get(e.host, e.host) }}: {{ e.msg }}</div>{% endfor %}</div>
+  {% else %}<p class="muted">No warnings since the panel started.</p>{% endif %}
+  </div>
+</aside>
+</section>
 {% endif %}
 {% endblock %}

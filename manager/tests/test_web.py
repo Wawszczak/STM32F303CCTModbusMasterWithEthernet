@@ -97,3 +97,200 @@ def test_settings_save_forward(client, tmp_path):
     assert r.status_code == 200 and "Saved" in r.text
     assert "10.0.0.50" in (tmp_path / "syslog-ng" / "forward.conf").read_text()
     assert client.core.settings.value.log_retention_days == 14
+
+
+# ---------------------------------------------------------------- bus load and plans
+def configured(client, mac, text, name):
+    core = client.core
+    core.logs.add(logs.entry_from_json(ev("dnsmasq-tftp", f"file /data/tftp/{mac}.cfg not found for 10.0.0.5")))
+    core.cfg_path(mac).write_bytes(text.encode())
+    core.registry.rename(mac, name)
+
+
+CFG_A = ("mqtt_broker=192.0.2.10\nmqtt_topic_prefix=modbus/T1\nmodbus_poll_delay_ms=10\n"
+         + "".join(f"slave={i},3,16,4,,100ms\n" for i in range(1, 6)))
+CFG_B = "mqtt_broker=192.0.2.10\nmqtt_topic_prefix=modbus/T2\nmodbus_poll_delay_ms=10\nslave=20,3,16,4,,1s\n"
+MAC_B = "02-00-00-00-00-02"
+
+
+def test_gateway_page_load_and_check(client):
+    configured(client, MAC, CFG_A + "slave=6,3,16,9\nmodbus_timout_ms=5\n", "T1")
+    client.core.logs.add(logs.entry_from_json(ev("modbus-gw", "[70.1] [MB] Stats 60 s: 48 polls/s (ok 2880, "
+                                                 "timeout 3, uart err 0, bad 0), slots missed 7, writes ok 0 failed 0, silent lines 0")))
+    page = client.get(f"/gw/{MAC}").text
+    assert "Bus load" in page and "89 %" in page and "115200 8N1" in page
+    assert "48 polls/s" in page and "slots missed 7" in page
+    assert "count 1-8" in page and "unknown key, ignored by the gateway: modbus_timout_ms" in page
+    assert "89 %" in client.get("/").text
+    # a slower device: reply time set on the gateway page counts in the model
+    client.post(f"/gw/{MAC}/response", data={"csrf": csrf(client), "slave": "1", "ms": "26"})
+    assert client.core.settings.value.response_ms == {"modbus/T1:1": 26.0}
+    assert "109 %" in client.get(f"/gw/{MAC}").text
+
+
+def test_plan_flow(client):
+    configured(client, MAC, CFG_A, "T1")
+    configured(client, MAC_B, CFG_B, "T2")
+    token = csrf(client, "/plans")
+    r = client.post("/plans", data={"csrf": token, "name": "Two buses"}, follow_redirects=False)
+    url = r.headers["location"]
+    assert url == "/plans/two-buses"
+    page = client.get(url).text
+    assert "T1" in page and "T2" in page and "89 %" in page
+    client.post(url + "/move", data={"csrf": token, "slave": "5", "src": "t1", "dst": "t2"})
+    page = client.get(url).text
+    assert "slave 5 (1 lines): T1 -&gt; T2" in page and "71 %" in page
+    cfg = client.get(url + "/bus/t2.cfg")
+    assert "slave=5,3,16,4,,100ms" in cfg.text and MAC_B in cfg.headers["content-disposition"]
+    # the gateways' own files are untouched
+    assert "slave=5," in client.core.cfg_path(MAC).read_text()
+    # a 9600 bus cannot take a 115200 device
+    client.post(url + "/bus", data={"csrf": token, "name": "Attic", "baud": "9600", "parity": "N", "stop_bits": "1"})
+    r = client.post(url + "/move", data={"csrf": token, "slave": "4", "src": "t1", "dst": "attic"})
+    assert "9600" in r.text and "err=" in str(r.url)
+    assert client.get(url + "/bus/attic.cfg").text.count("mqtt_topic_prefix=modbus/Attic") == 1
+    client.post(url + "/bus/attic/delete", data={"csrf": token})
+    assert "Attic" not in client.get(url).text
+    client.post(url + "/delete", data={"csrf": token})
+    assert client.get(url).status_code == 404
+
+
+def test_line_ends_kept(client):
+    configured(client, MAC, CFG_A.replace("\n", "\r\n"), "T1")
+    page = client.get(f"/gw/{MAC}").text
+    crlf_size = len(CFG_A.replace("\n", "\r\n").encode())
+    assert f"{crlf_size}/2048 B" in page
+    # the edit box comes back with CRLF from any browser: the file keeps its own ends
+    configured(client, MAC_B, CFG_B, "T2")
+    client.post(f"/gw/{MAC_B}/cfg", data={"csrf": csrf(client), "text": CFG_B.replace("\n", "\r\n")})
+    assert b"\r" not in client.core.cfg_path(MAC_B).read_bytes()
+    client.post(f"/gw/{MAC}/cfg", data={"csrf": csrf(client), "text": CFG_A})
+    raw = client.core.cfg_path(MAC).read_bytes()
+    assert raw.count(b"\r\n") == raw.count(b"\n") > 0
+
+
+# ---------------------------------------------------------------- dashboard, registers, lines
+def fake_mqtt(client):
+    sent = []
+
+    async def command(prefix, name, payload, timeout=5.0, want_reply=True):
+        sent.append((prefix, name, payload))
+        vals = [1, 0, 65535, 7][:int(payload.split(",")[3])] if name == "read" else None
+        return {"req": payload, "result": "ok", "values": vals, "ms": 7} if vals else {"req": payload, "result": "ok"}
+    client.core.mqtt.command = command
+    return sent
+
+
+def test_dashboard(client):
+    configured(client, MAC, CFG_A, "T1")
+    configured(client, MAC_B, CFG_B.replace("modbus/T2", "modbus/T1"), "T2")
+    page = client.get("/").text
+    assert "Gateways online" in page and "Buses without errors" in page and "no Stats yet" in page
+    assert "line modbus/T1 is in 2 config files" in page and "T1: model bus load 89 %" in page
+    # with a Stats line, errors lead: 30 failed of 3000, one line silent
+    client.core.logs.add(logs.entry_from_json(ev("modbus-gw", "[9.100] [MB] Slave 3 fc3 reg 16 silent (3 polls without a reply): now read every 10 s until it answers")))
+    client.core.logs.add(logs.entry_from_json(ev("modbus-gw", "[70.1] [MB] Stats 60 s: 50 polls/s (ok 2970, "
+                                                 "timeout 30, uart err 0, bad 0), slots missed 0, writes ok 0 failed 0, silent lines 1")))
+    page = client.get("/").text
+    assert "▲ 1 % errors" in page and "30 failed" in page and "1 silent" in page
+    assert "silent 3 fc3 reg 16" in page and "model 89 %" in page
+    client.core.logs.add(logs.entry_from_json(ev("modbus-gw", "[80.100] [MB] Slave 3 answering again after 4 failures")))
+    assert client.core.registry.get(MAC).silent == []
+
+
+def test_read_form(client):
+    configured(client, MAC, CFG_A, "T1")
+    sent = fake_mqtt(client)
+    page = client.get(f"/gw/{MAC}").text
+    assert 'id="readform"' in page and "3 · Read holding registers" in page and "F&amp;F MR-RO-4" in page
+    r = client.post(f"/api/gw/{MAC}/read", data={"csrf": csrf(client), "slave": "5", "fc": "3", "addr": "16", "count": "4"})
+    assert r.json()["values"] == [1, 0, 65535, 7] and sent == [("modbus/T1", "read", "5,3,16,4")]
+    r = client.post(f"/api/gw/{MAC}/read", data={"csrf": csrf(client), "slave": "5", "fc": "3", "addr": "16", "count": "17"})
+    assert r.status_code == 400 and "count must be 1-16" in r.json()["error"] and len(sent) == 1
+    r = client.post(f"/api/gw/{MAC}/read", data={"csrf": csrf(client), "req": "5,1,0,64"})
+    assert sent[-1][2] == "5,1,0,64"
+    assert all(n == "read" for _, n, _ in sent)
+
+
+def test_write_needs_confirmation(client):
+    configured(client, MAC, CFG_A, "T1")
+    sent = fake_mqtt(client)
+    d = {"csrf": csrf(client), "slave": "5", "fc": "6", "addr": "100", "value": "3"}
+    r = client.post(f"/api/gw/{MAC}/write", data=d)
+    assert r.status_code == 400 and r.json()["result"] == "not confirmed" and sent == []
+    r = client.post(f"/api/gw/{MAC}/write", data=d | {"confirm": "5,6,100,4"})       # other value
+    assert r.status_code == 400 and sent == []
+    r = client.post(f"/api/gw/{MAC}/write", data=d | {"fc": "5", "value": "2", "confirm": "5,5,100,2"})
+    assert r.status_code == 400 and sent == []
+    r = client.post(f"/api/gw/{MAC}/write", data=d | {"confirm": "5,6,100,3"})
+    assert r.json()["result"] == "ok" and sent == [("modbus/T1", "write", "5,6,100,3")]
+
+
+def test_device_type(client):
+    configured(client, MAC, CFG_A, "T1")
+    client.post(f"/gw/{MAC}/type", data={"csrf": csrf(client), "slave": "1", "type": "mr-di-4"})
+    assert client.core.settings.value.device_types == {"modbus/T1:1": "mr-di-4"}
+    assert client.core.device_types("modbus/T1") == {1: "mr-di-4"}
+    assert client.core.responses("modbus/T1") == {1: 6.0}
+    client.post(f"/gw/{MAC}/type", data={"csrf": csrf(client), "slave": "1", "type": "nonsense"})
+    assert client.core.settings.value.device_types == {}
+
+
+def test_assign_line(client):
+    configured(client, MAC, CFG_A, "T1")
+    new = "02-00-00-00-00-09"
+    client.core.logs.add(logs.entry_from_json(ev("dnsmasq-tftp", f"file /data/tftp/{new}.cfg not found for 10.0.0.9")))
+    page = client.get(f"/gw/{new}").text
+    assert "Take the line of" in page and "modbus/T1 · T1" in page
+    r = client.post(f"/gw/{new}/line", data={"csrf": csrf(client), "src": MAC, "mode": "move"})
+    assert "moved" in str(r.url)
+    assert not client.core.cfg_path(MAC).exists() and client.core.cfg_path(new).read_bytes() == CFG_A.encode()
+    assert (client.core.opt.tftp_dir / f"{MAC}.cfg.moved").exists()
+    # copying onto a gateway that has a config needs the overwrite box
+    configured(client, MAC_B, CFG_B, "T2")
+    r = client.post(f"/gw/{MAC_B}/line", data={"csrf": csrf(client), "src": new, "mode": "copy"})
+    assert "confirm+replacing" in str(r.url) and client.core.cfg_path(MAC_B).read_bytes() == CFG_B.encode()
+    client.post(f"/gw/{MAC_B}/line", data={"csrf": csrf(client), "src": new, "mode": "copy", "overwrite": "1"})
+    assert client.core.cfg_path(MAC_B).read_bytes() == CFG_A.encode()
+    assert (client.core.opt.tftp_dir / f"{MAC_B}.cfg.bak").read_bytes() == CFG_B.encode()
+    assert "uses the same line" in client.get(f"/gw/{MAC_B}").text
+
+
+def test_plan_assign_bus(client):
+    configured(client, MAC, CFG_A, "T1")
+    configured(client, MAC_B, CFG_B, "T2")
+    token = csrf(client, "/plans")
+    url = client.post("/plans", data={"csrf": token, "name": "p"}, follow_redirects=False).headers["location"]
+    client.post(url + "/move", data={"csrf": token, "slave": "5", "src": "t1", "dst": "t2"})
+    assert "Assign to gateway" in client.get(url).text
+    r = client.post(url + "/bus/t2/apply", data={"csrf": token, "mac": MAC_B, "overwrite": "1"})
+    assert "written" in str(r.url)
+    assert "slave=5,3,16,4,,100ms" in client.core.cfg_path(MAC_B).read_text()
+    assert client.core.opt.tftp_dir.joinpath(f"{MAC_B}.cfg.bak").read_bytes() == CFG_B.encode()
+
+
+def test_plan_edit_devices(client):
+    configured(client, MAC, CFG_A, "T1")
+    token = csrf(client, "/plans")
+    url = client.post("/plans", data={"csrf": token, "name": "e"}, follow_redirects=False).headers["location"]
+    bus = url + "/bus/t1"
+    r = client.post(bus + "/device", data={"csrf": token, "slave": "40", "type": "mr-ro-4", "comment": "new relays"})
+    assert "added" in str(r.url)
+    cfg = client.get(bus + ".cfg").text
+    assert "# new relays\nslave=40,3,16,1,,2s" in cfg and "slave=40,3,64,1,,2s" in cfg
+    r = client.post(bus + "/device", data={"csrf": token, "slave": "40", "type": ""})
+    assert "already+used" in str(r.url)
+    r = client.post(bus + "/device", data={"csrf": token, "slave": "41", "fc": "3", "addr": "0", "count": "9"})
+    assert "count+1-8" in str(r.url) and "slave=41" not in client.get(bus + ".cfg").text
+    client.post(bus + "/device", data={"csrf": token, "slave": "41", "fc": "4", "addr": "10", "count": "2",
+                                       "dtype": "int32", "interval": "5s"})
+    assert "slave=41,4,10,2,,5s,int32" in client.get(bus + ".cfg").text
+    client.post(bus + "/remove", data={"csrf": token, "slave": "1"})
+    assert "slave=1," not in client.get(bus + ".cfg").text and "removed from T1" in client.get(url).text
+    text = client.get(bus + ".cfg").text.replace("slave=41,4,10,2,,5s,int32", "slave=41,4,10,2,,1s,int32")
+    client.post(bus + "/cfg", data={"csrf": token, "text": text.replace("\n", "\r\n")})
+    assert "slave=41,4,10,2,,1s,int32" in client.get(bus + ".cfg").text
+    r = client.post(bus + "/cfg", data={"csrf": token, "text": text + "slave=0,3,0,1\n"})
+    assert "not+saved" in str(r.url)
+    # the gateway's own file is untouched by all of it
+    assert client.core.cfg_path(MAC).read_bytes() == CFG_A.encode()
