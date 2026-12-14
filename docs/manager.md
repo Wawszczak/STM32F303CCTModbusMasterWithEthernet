@@ -120,7 +120,17 @@ F2 29,4%) sprawdzone ręcznie poza repo: model daje dokładnie te liczby.
   daje linie `slave=` (MR-DI-4 wejścia co 100 ms, MR-RO-4 stany co 2 s, SDM-16RO wyjścia co 2 s),
   albo jedna linia wpisana ręcznie. Do tego przycisk ✕ usuwający urządzenie i „Edit config”
   z pełnym tekstem configu magistrali (sprawdzanym jak przez bramkę). Wszystko trafia do dziennika planu.
-- **Niesprawdzone:** w kontenerze; odczyt i zapis z prawdziwą bramką.
+- **Niesprawdzone:** odczyt i zapis z prawdziwą bramką.
+- **Sprawdzone w kontenerze (2026-12-14, commit 7fe36f1):**
+  - obraz `gwman:test` zbudowany na maszynie wirtualnej z Ubuntu 24.04 (Docker 29.1.3);
+  - kontener działał w sieci bridge obok produkcyjnego `gwman` (sieć hosta), żeby nie kolidował z nim portami, z syntetycznymi danymi;
+  - wynik:
+    - supervisor uruchamia trzy procesy;
+    - TFTP: `test.fw` (110 KB) przychodzi identyczny; brakujący `.cfg` i ścieżka z `../` są odrzucane;
+    - zapytanie o brakujący config dodaje „gołą” bramkę;
+    - linie syslog (RFC 5424) trafiają do plików dziennych i do panelu: wersja, przyczyna restartu, Stats z 0,83% błędów, wyciszona linia `2 fc3 reg 16`;
+    - healthcheck „healthy”;
+  - po teście kontener i dane usunięte, obraz `gwman:test` zostaje.
 
 ### Etap 3. Lista urządzeń i `<prefix>/info`
 
