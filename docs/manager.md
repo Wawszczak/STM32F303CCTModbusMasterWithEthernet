@@ -1,263 +1,317 @@
-# Menedżer bramek (kontener `gwman`)
+# Gateway manager (`gwman` container)
 
-Jeden kontener do zarządzania bramkami Modbus RTU → MQTT: serwer TFTP, odbiornik syslog
-i panel WWW. Zastępuje ręczne przygotowywanie plików `.cfg`, osobny kontener TFTP
-i ręczne pisanie konfiguracji openHAB.
+One container to manage Modbus RTU → MQTT gateways: a TFTP server, a syslog receiver
+and a web panel. It replaces hand-made `.cfg` files, the separate TFTP container
+and hand-written openHAB configuration.
 
-## Co robi
+## What it does
 
-| # | Funkcja | Jak | Stan |
+| # | Function | How | Status |
 |---|---|---|---|
-| 1 | Wykrywanie gołej bramki | Bramka po DHCP prosi przez TFTP o `<MAC>.cfg`. dnsmasq (tylko TFTP) loguje każde żądanie, syslog-ng przekazuje je do panelu; brak pliku = goła bramka z przyciskiem „Configure” | pierwsza wersja |
-| 2 | Kreator części global | Broker, prefiks, magistrala (prędkość, parzystość, przerwy, timeout), syslog → zapis `<MAC>.cfg` w katalogu TFTP | pierwsza wersja |
-| 3 | Wykrywanie slave'ów | Skan adresów 1–247 przez `cmd/read` (MQTT) | do zrobienia; wymaga zmiany firmware (konfig bez linii `slave=`) |
-| 4 | Kreator rejestrów | Biblioteka profili urządzeń (MR-DI4, MR-RO-4, panele…) + ręczna edycja linii `slave=` | do zrobienia |
-| 5 | Aktualizacja firmware | Wgranie `.fw` do panelu → leży w katalogu TFTP → `cmd/update` → śledzenie odpowiedzi i powrotu | do zrobienia (komenda w firmware jest) |
-| 6 | Logi | syslog-ng (UDP 514): pliki dzienne na wolumenie, podgląd na żywo i historia w panelu, retencja, opcjonalne przekazywanie na centralny syslog (ustawienie w panelu → `forward.conf` + reload) | pierwsza wersja |
-| 7 | Parametry runtime | IP, MAC, wersja, przyczyna restartu, czas pracy, statystyki magistrali | częściowo (z logów); pełne wymaga tematu `<prefix>/info` w firmware |
-| 8 | Konfiguracja openHAB | Things/Items przez REST API openHAB | do zrobienia |
+| 1 | Bare gateway detection | After DHCP, the gateway requests `<MAC>.cfg` over TFTP. dnsmasq (TFTP only) logs every request, syslog-ng passes it to the panel; no file = bare gateway with a "Configure" button | first version |
+| 2 | Global section wizard | Broker, prefix, bus (speed, parity, gaps, timeout), syslog → writes `<MAC>.cfg` to the TFTP directory | first version |
+| 3 | Slave discovery | Scan of addresses 1–247 via `cmd/read` (MQTT) | to do; needs a firmware change (config without `slave=` lines) |
+| 4 | Register wizard | Library of device profiles (MR-DI4, MR-RO-4, panels…) + manual editing of `slave=` lines | to do |
+| 5 | Firmware update | Upload `.fw` to the panel → it is placed in the TFTP directory → `cmd/update` → tracking of the reply and the return | to do (the firmware command exists) |
+| 6 | Logs | syslog-ng (UDP 514): daily files on the volume, live view and history in the panel, retention, optional forwarding to a central syslog (setting in the panel → `forward.conf` + reload) | first version |
+| 7 | Runtime parameters | IP, MAC, version, reset cause, uptime, bus statistics | partial (from logs); full needs the `<prefix>/info` topic in firmware |
+| 8 | openHAB configuration | Things/Items via the openHAB REST API | to do |
 
-## Plan rozwoju (2026-12-13)
+## Development plan (2026-12-13)
 
-Kolejność wynika z zależności: walidacja jest podstawą każdego zapisu `.cfg`, obciążenie
-magistral potrzebuje tylko parsera i sysloga, lista
-urządzeń z `info` jest potrzebna do wykrywania kolizji linii, a generator openHAB korzysta
-z nazw linii i profili urządzeń. Każdy etap kończy się testami (`manager/.venv`, pytest)
-i sprawdzeniem w kontenerze.
+The order follows the dependencies: validation is the basis of every `.cfg` write, bus
+load needs only the parser and syslog, the device
+list from `info` is needed to detect line collisions, and the openHAB generator uses
+line names and device profiles. Each stage ends with tests (`manager/.venv`, pytest)
+and a check in the container.
 
-### Etap 1. Walidacja configu zgodna z firmware (`gwman/cfgfile.py`)
+### Stage 1. Config validation matching the firmware (`gwman/cfgfile.py`)
 
-Dziś panel przepuszcza pliki, które firmware odrzuci albo po cichu przytnie. Brakuje sprawdzeń
-z `config_parser.h` / `device_config.h`:
+Today the panel lets through files that the firmware will reject or silently truncate. These checks
+from `config_parser.h` / `device_config.h` are missing:
 
-- `reg_count` 1–8 (`MODBUS_MAX_REGS`) dla każdej linii `slave=`, także FC1/FC2;
-- typy 32-bitowe tylko z FC3/FC4 i przy parzystej liczbie rejestrów; `deadband` tylko FC3/FC4;
-- `interval` w formacie firmware (`250`, `250ms`, `5s`, `2min`, `20Hz`; 10 ms – 1 h), także `modbus_poll_interval`;
-- `mqtt_broker` wymagany; co najmniej jedna linia `slave=` (dopóki firmware tego wymaga, patrz „Potrzebne zmiany w firmware” pkt 1);
-- rozmiar pliku liczony tak, jak leży na TFTP (z CRLF, jeśli plik ma CRLF), limit 2048 B;
-- nieznane klucze: ostrzeżenie zamiast cichego przepuszczenia (literówka `modbus_timout_ms` daje dziś domyślne 500 ms).
+- `reg_count` 1–8 (`MODBUS_MAX_REGS`) for every `slave=` line, FC1/FC2 included;
+- 32-bit types only with FC3/FC4 and an even number of registers; `deadband` only FC3/FC4;
+- `interval` in the firmware format (`250`, `250ms`, `5s`, `2min`, `20Hz`; 10 ms – 1 h), `modbus_poll_interval` included;
+- `mqtt_broker` required; at least one `slave=` line (as long as the firmware requires it, see "Required firmware changes" item 1);
+- file size counted as it is stored on TFTP (with CRLF, if the file has CRLF), limit 2048 B;
+- unknown keys: a warning instead of silently passing them (the typo `modbus_timout_ms` gives the default 500 ms today).
 
-Testy: przypadki graniczne każdego limitu, istniejące konfigi F2/DI jako wzór poprawnego pliku
-(przepisane do testów z fikcyjnymi adresami).
+Tests: edge cases of every limit, the existing F2/DI configs as a model of a valid file
+(rewritten for the tests with fictional addresses).
 
-### Etap 2. Obciążenie magistral i planowanie rozkładu urządzeń (`gwman/busload.py`)
+**Status (2026-12-14): done, tests in `tests/test_cfgfile.py`.** The gateway page shows a
+"Config check" card (errors and warnings). The panel reads and writes the file as bytes, so it keeps the line
+endings (CRLF) and counts the real size. Not verified in the container.
 
-Liczy się z samego `.cfg` i sysloga, bez zmian w firmware. Dlatego stoi zaraz po walidacji,
-która dostarcza parser i limity.
+### Stage 2. Bus load and device layout planning (`gwman/busload.py`)
 
-**Model** (sprawdzony na płytce 2: 5× MR-DI-4 co 100 ms, model 89%, pomiar ok. 85%):
+It is computed from the `.cfg` and syslog alone, with no firmware changes. That is why it comes right after validation,
+which provides the parser and the limits.
 
-- czas transakcji = (8 B zapytania + odpowiedź) × bity na znak / baud + czas odpowiedzi urządzenia
-  + max(`modbus_poll_delay_ms`, t3,5); odpowiedź FC3/FC4 to 5 + 2n B, FC1/FC2 5 + ⌈n/8⌉ B;
-  bity na znak 10 dla 8N1, 11 z parzystością albo 2 bitami stopu; t3,5 = max(3,5 znaku, 1,75 ms);
-- obciążenie = Σ (czas transakcji / okres linii) × 100%. Okres z linii `slave=`, potem
-  `modbus_poll_interval`, potem domyślne 1 s firmware; `modbus_poll_delay_ms` domyślnie 5 ms;
-- czas odpowiedzi urządzenia domyślnie 6 ms (F&F MR-*, SDM-16RO, z odczytów `cmd/read`).
-  Dla innych urządzeń ustawiany per slave (np. falowniki 20–100 ms, do zmierzenia), a po etapie 5
-  także w profilu urządzenia;
-- progi: do 80% OK, 80–90% ostrzeżenie, powyżej 90% błąd; do tego limity firmware 64 linie
-  i 2048 B. Limit rozmiaru jest parametrem, bo może zniknąć (parsowanie strumieniowe,
-  `roadmapa.md` pkt 7).
+**Model** (verified on board 2: 5× MR-DI-4 every 100 ms, model 89%, measured approx. 85%):
 
-**Funkcje:**
+- transaction time = (8 B request + response) × bits per character / baud + device response time
+  + max(`modbus_poll_delay_ms`, t3.5); an FC3/FC4 response is 5 + 2n B, FC1/FC2 5 + ⌈n/8⌉ B;
+  bits per character 10 for 8N1, 11 with parity or 2 stop bits; t3.5 = max(3.5 characters, 1.75 ms);
+- load = Σ (transaction time / line period) × 100%. The period comes from the `slave=` line, then
+  `modbus_poll_interval`, then the firmware default of 1 s; `modbus_poll_delay_ms` defaults to 5 ms;
+- device response time defaults to 6 ms (F&F MR-*, SDM-16RO, from `cmd/read` readings).
+  For other devices it is set per slave (e.g. inverters 20–100 ms, to be measured), and after stage 5
+  also in the device profile;
+- thresholds: up to 80% OK, 80–90% warning, above 90% error; plus the firmware limits of 64 lines
+  and 2048 B. The size limit is a parameter, because it may go away (streaming parsing,
+  `roadmap.md` item 7).
 
-1. **Obciążenie każdej bramki** z jej `.cfg`, z rozbiciem na urządzenia (slave id): linie,
-   zapytania/s, udział w %. Na liście bramek i na stronie bramki.
-2. **Porównanie z pomiarem:** z linii logu `[MB] Stats <n> s: <x> polls/s (ok …, timeout …, …),
-   slots missed …` panel pokazuje zapytania/s, timeouty i pominięte sloty obok wyniku modelu.
-   Model liczy też oczekiwane zapytania/s, więc widać, czy magistrala nadąża.
-3. **Tryb planowania:** szkic na kopii configów, bez zapisu na TFTP. Urządzenie (slave id ze
-   wszystkimi swoimi liniami) przenosi się między magistralami, a wynik dla każdej magistrali
-   przelicza się od razu: %, liczba linii, rozmiar pliku. Urządzenie ma swoją prędkość
-   (np. klimat 19200, strych 9600): przeniesienie na magistralę o innej prędkości lub parzystości
-   jest zablokowane, a przeniesienie na adres zajęty na docelowej magistrali też.
-   Szkic zapisuje się w `/data/plans/`, a wynikowe configi można pobrać. Przycisk „zastosuj”,
-   który zapisuje je na TFTP (przez walidację z etapu 1 i przenosiny linii z etapu 4), dochodzi
-   razem z etapem 4.
+**Functions:**
 
-Testy na danych syntetycznych. Wyniki dla dwóch istniejących configów domowych (F1 57,6%,
-F2 29,4%) sprawdzone ręcznie poza repo: model daje dokładnie te liczby.
+1. **Load of each gateway** from its `.cfg`, broken down by device (slave id): lines,
+   requests/s, share in %. On the gateway list and on the gateway page.
+2. **Comparison with measurement:** from the log line `[MB] Stats <n> s: <x> polls/s (ok …, timeout …, …),
+   slots missed …` the panel shows requests/s, timeouts and missed slots next to the model result.
+   The model also computes the expected requests/s, so you can see whether the bus keeps up.
+3. **Planning mode:** a draft on a copy of the configs, with no write to TFTP. A device (slave id with
+   all its lines) is moved between buses, and the result for each bus
+   is recomputed at once: %, number of lines, file size. A device has its own speed
+   (e.g. climate 19200, attic 9600): moving it to a bus with a different speed or parity
+   is blocked, and so is moving it to an address already taken on the target bus.
+   The draft is saved in `/data/plans/`, and the resulting configs can be downloaded. An "apply" button
+   that writes them to TFTP (through the validation from stage 1 and the line moves from stage 4) comes
+   together with stage 4.
 
-### Etap 3. Lista urządzeń i `<prefix>/info`
+Tests on synthetic data. Results for two existing home configs (F1 57.6%,
+F2 29.4%) checked by hand outside the repo: the model gives exactly these numbers.
 
-- Subskrypcja `<prefix>/info` (retained JSON od firmware; format ustala sesja firmware).
-  Parser tolerancyjny: brakujące pola nie psują listy, nieznane trafiają do `extra`.
-- Kolumny listy: **linia** (prefiks), MAC, stan online/offline, wersja firmware, IP, ostatni kontakt.
-  Wersja i IP z `info`, a gdy go nie ma (stary firmware, np. F1), z sysloga jak dziś.
-- Bramka, która ma `info`, a nie ma `<MAC>.cfg`, i odwrotnie: osobny stan, żeby było widać rozjazd.
+**Status (2026-12-14): functions 1–3 done, tests in `tests/test_busload.py` and `tests/test_web.py`.**
+- **Gateway page:** "Bus load" card with a per-device breakdown, a settable response time and the last `[MB] Stats` line.
+- **Gateway list:** a load column.
+- **Planning:** "Bus plans" page; the default response time is set in "Settings".
+- **Skipped lines:** the model does not count lines that the firmware will skip.
+- **Not verified:** in the container and with a real Stats log.
 
-Testy: fałszywy klient MQTT podaje `status` i `info`, sprawdzamy rejestr i stronę główną.
+**UI fixes after a click-through (2026-12-14)**, from parts of stages 4 and 5 (tests in `tests/test_web.py` and `tests/test_lines.py`):
+- **Home page:** a dashboard instead of a table: tiles (gateways online, most loaded bus,
+  devices and polls/s, MQTT status), gateway cards with a load bar, a "Needs attention" list
+  (line collisions, new and offline gateways, load, timeouts from Stats) and the latest warnings from the logs.
+- **Gateway settings** visible on its page, with an "Edit" button.
+- **Device type** per slave (`gwman/profiles/*.json`: generic, MR-DI-4, MR-RO-4, SDM-16RO,
+  only general manufacturer data). Chosen in the "Bus load" table and saved in the settings
+  (`device_types`). It gives the response time for the model, ready registers to read and output marking on write.
+- **Read:** a form with a choice of slave (for now from the config's `slave=` lines plus "other…";
+  after the scan from stage 5 from the list of discovered ones), device type or custom fields, function from a list,
+  address and count (limit 16 registers or 64 bits). The result as a table: decimal, hex, signed.
+- **Write (`cmd/write`):** a separate form (FC5 coil ON/OFF, FC6 register). The confirmation dialog
+  shows the slave, function, address and value, and for outputs from the profile an extra warning.
+  The server sends the write only with a `confirm` field exactly equal to the request.
+- **Line assignment:** a "Line" card on the gateway page (move or copy of another
+  gateway's line, `<old MAC>.cfg.moved`, `.bak`, collision warning). On a plan the
+  "Assign to gateway" button writes the bus as `<MAC>.cfg` of the chosen gateway.
+- Links to CSS and JS carry a file version, so the browser does not keep an old script.
+- **Bus status on the dashboard** is based on reality, not on the model
+  (`busload.health()`, from the last `[MB] Stats` line):
+  - the main indicator is the share of failed polls (timeout + uart err + bad);
+  - next to it: the number of silenced lines (`silent lines` from Stats, and in older firmware from the
+    `[MB] Slave N … silent` and `answering again` lines in the log, with a list of which ones), missed slots
+    and the real bus utilisation. Utilisation counts good polls at the average time
+    from the model, and failed ones at the full timeout; a marker on the bar shows the model value;
+  - level: error on a silenced line, ≥1% errors or utilisation >90%; warning on
+    any error, missed slot or utilisation >80%; without a Stats line "no Stats yet".
+- **Plan editing:** at each bus "Add a device": address and device type, whose profile
+  gives the `slave=` lines (MR-DI-4 inputs every 100 ms, MR-RO-4 states every 2 s, SDM-16RO outputs every 2 s),
+  or one line typed by hand. Plus a ✕ button that removes a device and "Edit config"
+  with the full text of the bus config (checked as if by the gateway). Everything goes into the plan's journal.
+- **Not verified:** read and write with a real gateway.
+- **Verified in the container (2026-12-14, commit 7fe36f1):**
+  - image `gwman:test` built on an Ubuntu 24.04 virtual machine (Docker 29.1.3);
+  - the container ran on a bridge network next to the production `gwman` (host network), so its ports would not collide, with synthetic data;
+  - result:
+    - supervisor starts three processes;
+    - TFTP: `test.fw` (110 KB) arrives identical; a missing `.cfg` and a path with `../` are rejected;
+    - a request for a missing config adds a "bare" gateway;
+    - syslog lines (RFC 5424) go to the daily files and to the panel: version, reset cause, Stats with 0.83% errors, silenced line `2 fc3 reg 16`;
+    - healthcheck "healthy";
+  - after the test the container and data were removed, the `gwman:test` image stays.
 
-### Etap 4. Przypisanie linii do urządzenia
+### Stage 3. Device list and `<prefix>/info`
 
-**Linia** to wartość `mqtt_topic_prefix`, np. `modbus/F2`. openHAB zna tylko linię, więc wymiana
-płytki nie wymaga w nim zmian. Plik na TFTP nadal nazywa się `<MAC>.cfg`.
+- Subscription to `<prefix>/info` (retained JSON from the firmware; the format is decided by the firmware session).
+  Tolerant parser: missing fields do not break the list, unknown ones go to `extra`.
+- List columns: **line** (prefix), MAC, online/offline state, firmware version, IP, last contact.
+  Version and IP from `info`, and when it is missing (old firmware, e.g. F1), from syslog as today.
+- A gateway that has `info` but no `<MAC>.cfg`, and the other way round: a separate state, so the mismatch is visible.
 
-- Strona „Linie”: lista linii z configów, przy każdej MAC, stan i wersja urządzenia.
-- **„Przenieś linię na MAC”:** `<stary MAC>.cfg` → `<nowy MAC>.cfg`. Stary plik zostaje jako
-  `<stary MAC>.cfg.moved` (TFTP go nie poda), więc stara płytka po restarcie jest „gołą” bramką
-  i nie publikuje pod tą samą linią. Kopia `.bak` docelowego pliku, jeśli istniał.
-- **„Kopiuj linię na MAC”:** do testów na stole; od razu ostrzeżenie o kolizji.
-- **Ostrzeżenie o kolizji** w dwóch miejscach:
-  - statycznie: dwa pliki `.cfg` z tym samym prefiksem (także przy zapisie w kreatorze i edytorze);
-  - na żywo: `info` z tym samym prefiksem od dwóch różnych MAC.
-- Kreator nowej bramki proponuje prefiks `<topic_root>/<nazwa linii>` zamiast MAC.
-- Uwaga do opisu w panelu: `<prefix>/status` jest retained i wspólny. Ostatnia wiadomość LWT starej
-  płytki może nadpisać `online` nowej, dlatego przenosiny najlepiej robić przy wyłączonej starej płytce.
+Tests: a fake MQTT client provides `status` and `info`, we check the registry and the home page.
 
-Testy: przeniesienie, kopia, kolizja statyczna i na żywo, odmowa przy złym MAC lub istniejącym
-pliku bez potwierdzenia.
+### Stage 4. Assigning a line to a device
 
-### Etap 5. Skan slave'ów i kreator rejestrów
+A **line** is the value of `mqtt_topic_prefix`, e.g. `modbus/F2`. openHAB knows only the line, so replacing
+a board needs no changes there. The file on TFTP is still named `<MAC>.cfg`.
 
-- **Skan:** `cmd/read <id>,3,0,1` po kolei dla zakresu adresów (domyślnie 1–247, można zawęzić),
-  jeden na raz (firmware odrzuca drugie zapytanie w trakcie). Wynik: `ok` lub `exception` oznacza,
-  że urządzenie jest; `timeout` oznacza, że go nie ma. Postęp na żywo, przerwanie skanu.
-  Na działającej linii skan dokłada się do odpytywania, więc panel pokazuje szacowany czas.
-- **Profile urządzeń** (`gwman/profiles/*.json`, w repo tylko ogólne dane producenta):
-  MR-DI-4, MR-RO-4, SDM-16RO, ogólny „holding / input / coil”. Profil podaje linie `slave=`
-  (np. stan wyjść co 2 s, liczniki `int32_swap` co 30 s) i opisy kanałów dla generatora openHAB.
-- **Kreator:** wybór profilu dla wykrytego adresu → podgląd linii `slave=` i zajętości limitów
-  (64 linie, 2048 B) → zapis przez walidację z etapu 1.
-- **Zapis (`cmd/write`):** wyłącznie osobny formularz z oknem potwierdzenia, które pokazuje
-  slave, funkcję, adres i wartość; profile oznaczają rejestry wyjść (np. przekaźniki MR-RO-4)
-  dodatkowym ostrzeżeniem. Skan i kreator nigdy nie wysyłają `cmd/write`.
+- "Lines" page: a list of lines from the configs, each with the device's MAC, state and version.
+- **"Move line to MAC":** `<old MAC>.cfg` → `<new MAC>.cfg`. The old file stays as
+  `<old MAC>.cfg.moved` (TFTP will not serve it), so after a restart the old board is a "bare" gateway
+  and does not publish under the same line. A `.bak` copy of the target file, if it existed.
+- **"Copy line to MAC":** for bench tests; a collision warning right away.
+- **Collision warning** in two places:
+  - static: two `.cfg` files with the same prefix (also when saving in the wizard and the editor);
+  - live: `info` with the same prefix from two different MACs.
+- The new gateway wizard suggests the prefix `<topic_root>/<line name>` instead of the MAC.
+- Note for the description in the panel: `<prefix>/status` is retained and shared. The last LWT message of the old
+  board can overwrite `online` of the new one, so moves are best done with the old board switched off.
 
-Testy: fałszywa bramka MQTT odpowiadająca na `cmd/read`; test, że skan i kreator nie publikują
-na `cmd/write`; test, że zapis bez potwierdzenia jest odrzucany.
+Tests: move, copy, static and live collision, refusal on a wrong MAC or an existing
+file without confirmation.
 
-### Etap 6. Aktualizacja firmware
+### Stage 5. Slave scan and register wizard
 
-- Wgranie `.fw` przez panel do `/data/tftp/` ze sprawdzeniem nagłówka obrazu (`fw_image.h`:
-  znacznik, rozmiar, CRC), lista plików `.fw` z wersją.
-- Wybór bramek → `cmd/update <plik>.fw`, kolejno, nie wszystkie naraz. Śledzenie `reply/update`,
-  potem powrotu (`status online` i nowa wersja w `info` lub w logu `[BOOT] Firmware:`).
-- Bramki bez OTA (stary firmware, np. F1): przycisk wyłączony z informacją, że trzeba ST-LINK.
+- **Scan:** `cmd/read <id>,3,0,1` in turn for a range of addresses (default 1–247, can be narrowed),
+  one at a time (the firmware rejects a second request while one is in progress). Result: `ok` or `exception` means
+  the device is there; `timeout` means it is not. Live progress, scan can be aborted.
+  On a working line the scan adds to the polling, so the panel shows an estimated time.
+- **Device profiles** (`gwman/profiles/*.json`, only general manufacturer data in the repo):
+  MR-DI-4, MR-RO-4, SDM-16RO, a generic "holding / input / coil". A profile gives the `slave=` lines
+  (e.g. output state every 2 s, `int32_swap` counters every 30 s) and channel descriptions for the openHAB generator.
+- **Wizard:** choice of a profile for a discovered address → preview of the `slave=` lines and limit usage
+  (64 lines, 2048 B) → write through the validation from stage 1.
+- **Write (`cmd/write`):** only a separate form with a confirmation dialog that shows
+  the slave, function, address and value; profiles mark output registers (e.g. MR-RO-4 relays)
+  with an extra warning. The scan and the wizard never send `cmd/write`.
 
-Testy: odrzucenie złego pliku, przebieg z fałszywą bramką (ok, błąd CRC, brak powrotu w czasie).
+Tests: a fake MQTT gateway answering `cmd/read`; a test that the scan and the wizard do not publish
+to `cmd/write`; a test that a write without confirmation is rejected.
 
-### Etap 7. Generowanie konfiguracji openHAB
+### Stage 6. Firmware update
 
-Uogólnienie `gen_f2.py` / `gen_di.py`, napisane od nowa w `gwman/openhab.py`:
+- Upload of `.fw` through the panel to `/data/tftp/` with a check of the image header (`fw_image.h`:
+  marker, size, CRC), a list of `.fw` files with their version.
+- Choice of gateways → `cmd/update <file>.fw`, one after another, not all at once. Tracking of `reply/update`,
+  then of the return (`status online` and the new version in `info` or in the `[BOOT] Firmware:` log).
+- Gateways without OTA (old firmware, e.g. F1): the button is disabled with a note that ST-LINK is needed.
 
-- **Things:** z configu linii i profili powstaje plik Generic MQTT: jedna rzecz na slave,
-  `availabilityTopic=<prefix>/status`, kanały `<prefix>/<slave>/<table>/<reg>`; wyjścia z
-  `commandTopic=.../set`, wejścia jako `contact`. Identyfikatory od nazwy linii, nie od MAC.
-- **Przepięcie itemów:** użytkownik wgrywa swoje `.things` / `.items`. Panel dopasowuje kanały
-  `modbus:data:…` po (host starej bramki, slave, tabela, rejestr), podmienia je na kanały MQTT
-  z zachowaniem nazw itemów i komentuje stare mostki Modbus TCP. Wynik do pobrania z raportem:
-  co przepięto, czego nie znaleziono.
-- **Prywatność:** pliki domowe (adresy, nazwy pokoi) leżą tylko na wolumenie `/data/openhab/`,
-  nigdy w repo. Testy na fikcyjnych plikach.
-- Później: zakładanie Things przez REST API openHAB (token z logowania).
+Tests: rejection of a bad file, a run with a fake gateway (ok, CRC error, no return in time).
 
-### Co wymaga innych sesji
+### Stage 7. Generating openHAB configuration
 
-- `<prefix>/info` w firmware (etap 3, 4, 6) i konfig bez linii `slave=` (etap 5 na gołej bramce).
-- Sprawdzenie w kontenerze z prawdziwą bramką wymaga hosta w sieci IoT (dziś maszyna wirtualna
-  do budowania nie jest w tej sieci).
+A generalisation of `gen_f2.py` / `gen_di.py`, rewritten from scratch in `gwman/openhab.py`:
 
-## Architektura
+- **Things:** a Generic MQTT file is built from the line's config and the profiles: one thing per slave,
+  `availabilityTopic=<prefix>/status`, channels `<prefix>/<slave>/<table>/<reg>`; outputs with
+  `commandTopic=.../set`, inputs as `contact`. Identifiers come from the line name, not from the MAC.
+- **Re-linking items:** the user uploads their `.things` / `.items`. The panel matches the
+  `modbus:data:…` channels by (old gateway host, slave, table, register), replaces them with MQTT channels
+  while keeping the item names, and comments out the old Modbus TCP bridges. The result is downloadable with a report:
+  what was re-linked, what was not found.
+- **Privacy:** home files (addresses, room names) are kept only on the `/data/openhab/` volume,
+  never in the repo. Tests on fictional files.
+- Later: creating Things through the openHAB REST API (token from the login).
 
-- **Gotowe pakiety Debiana pod supervisorem.** Aktualizacja kontenera to zwykłe przebudowanie obrazu, a poprawki bezpieczeństwa przychodzą z dystrybucji:
-  - `dnsmasq` z wyłączonym DNS i DHCP: TFTP na UDP 69, tylko odczyt z `/data/tftp`, loguje każdy transfer. tftpd-hpa z Debiana trixie (5.2+20240610) w trybie standalone odrzucał każde żądanie (`socket: Address family not supported`);
-  - `syslog-ng`: UDP 514, zapis plików, przekazywanie dalej; zdarzenia idą też do panelu jako JSON na `127.0.0.1:5515`;
-  - `supervisor`: uruchamia i pilnuje wszystkich trzech procesów.
-- **Własny kod (`gwman`, Python):** tylko panel WWW (FastAPI, HTTP 8080), klient MQTT (paho) i generowanie plików konfiguracyjnych.
-- **Wolumen `/data`, czyli wszystko, co trwałe:**
+### What needs other sessions
 
-  | Ścieżka | Zawartość |
+- `<prefix>/info` in the firmware (stages 3, 4, 6) and a config without `slave=` lines (stage 5 on a bare gateway).
+- A check in the container with a real gateway needs a host on the IoT network (today the build virtual machine
+  is not on that network).
+
+## Architecture
+
+- **Ready-made Debian packages under supervisor.** Updating the container is a plain image rebuild, and security fixes come from the distribution:
+  - `dnsmasq` with DNS and DHCP disabled: TFTP on UDP 69, read-only from `/data/tftp`, logs every transfer. tftpd-hpa from Debian trixie (5.2+20240610) in standalone mode rejected every request (`socket: Address family not supported`);
+  - `syslog-ng`: UDP 514, writing files, forwarding; events also go to the panel as JSON on `127.0.0.1:5515`;
+  - `supervisor`: starts and watches all three processes.
+- **Own code (`gwman`, Python):** only the web panel (FastAPI, HTTP 8080), the MQTT client (paho) and generating configuration files.
+- **The `/data` volume, i.e. everything persistent:**
+
+  | Path | Contents |
   |---|---|
-  | `/data/tftp/` | pliki `.cfg` i `.fw` serwowane bramkom |
-  | `/data/logs/<host>/<RRRR-MM-DD>.log` | logi bramek |
-  | `/data/syslog-ng/forward.conf` | przekazywanie na centralny syslog (pisze panel) |
-| `/data/settings.json` | ustawienia systemu: syslog forward, retencja, broker MQTT, openHAB |
-  | `/data/gateways.json` | rejestr bramek: MAC, nazwa, IP, stan, wersja |
-  | `/data/secret.key` | klucz do podpisu ciasteczek sesji |
+  | `/data/tftp/` | `.cfg` and `.fw` files served to gateways |
+  | `/data/logs/<host>/<YYYY-MM-DD>.log` | gateway logs |
+  | `/data/syslog-ng/forward.conf` | forwarding to a central syslog (written by the panel) |
+| `/data/settings.json` | system settings: syslog forward, retention, MQTT broker, openHAB |
+  | `/data/gateways.json` | gateway registry: MAC, name, IP, state, version |
+  | `/data/secret.key` | key for signing session cookies |
 
-- **Sieć: kontener musi działać w trybie `host`.** TFTP odpowiada z nowego, losowego portu UDP, więc mapowanie samego portu 69 przez Dockera nie wystarczy. Tak samo działa dotychczasowy kontener TFTP.
+- **Network: the container must run in `host` mode.** TFTP replies from a new, random UDP port, so mapping only port 69 through Docker is not enough. The previous TFTP container works the same way.
 
-### Logowanie do panelu
+### Panel login
 
-Panel nie ma własnych kont. Dostawca logowania jest wybierany zmiennymi środowiskowymi
-w manifeście IoT Edge:
+The panel has no accounts of its own. The login provider is chosen with environment variables
+in the IoT Edge manifest:
 
-- **`GWMAN_AUTH=openhab`.** Logowanie kontem openHAB przez jego OAuth2, czyli to samo, czego używa UI openHAB. Wymagana jest rola `administrator`. Uzyskany token służy też do zakładania Things i Items przez REST API, więc nie trzeba osobnego tokenu API.
-- **`GWMAN_AUTH=oidc`.** Dowolny dostawca OpenID Connect, np. Azure Entra ID. Dostęp można ograniczyć do grupy lub roli (`GWMAN_OIDC_REQUIRE`). Do REST API openHAB trzeba wtedy osobnego tokenu w ustawieniach.
-- **`GWMAN_AUTH=none`.** Tylko do testów w zaufanej sieci.
+- **`GWMAN_AUTH=openhab`.** Login with an openHAB account through its OAuth2, i.e. the same one the openHAB UI uses. The `administrator` role is required. The token obtained is also used to create Things and Items through the REST API, so no separate API token is needed.
+- **`GWMAN_AUTH=oidc`.** Any OpenID Connect provider, e.g. Azure Entra ID. Access can be limited to a group or role (`GWMAN_OIDC_REQUIRE`). The openHAB REST API then needs a separate token in the settings.
+- **`GWMAN_AUTH=none`.** Only for tests on a trusted network.
 
-### Zmienne środowiskowe
+### Environment variables
 
-| Zmienna | Znaczenie |
+| Variable | Meaning |
 |---|---|
-| `GWMAN_DATA` | katalog danych (domyślnie `/data`) |
-| `GWMAN_HTTP_PORT` | port panelu (8080) |
-| `GWMAN_SYSLOG_PORT` | 514 (TFTP zawsze 69) |
-| `GWMAN_PUBLIC_URL` | adres panelu widziany z przeglądarki, potrzebny do przekierowań logowania |
+| `GWMAN_DATA` | data directory (default `/data`) |
+| `GWMAN_HTTP_PORT` | panel port (8080) |
+| `GWMAN_SYSLOG_PORT` | 514 (TFTP always 69) |
+| `GWMAN_PUBLIC_URL` | panel address as seen from the browser, needed for login redirects |
 | `GWMAN_AUTH` | `openhab` / `oidc` / `none` |
-| `GWMAN_OPENHAB_URL` | np. `http://192.0.2.10:8080` |
-| `GWMAN_OIDC_ISSUER`, `GWMAN_OIDC_CLIENT_ID`, `GWMAN_OIDC_CLIENT_SECRET`, `GWMAN_OIDC_REQUIRE` | logowanie OIDC; `REQUIRE` w postaci `claim=wartość`, np. `groups=<id grupy>` |
+| `GWMAN_OPENHAB_URL` | e.g. `http://192.0.2.10:8080` |
+| `GWMAN_OIDC_ISSUER`, `GWMAN_OIDC_CLIENT_ID`, `GWMAN_OIDC_CLIENT_SECRET`, `GWMAN_OIDC_REQUIRE` | OIDC login; `REQUIRE` in the form `claim=value`, e.g. `groups=<group id>` |
 
-Sekrety, czyli `CLIENT_SECRET` i hasło MQTT, trafiają do zmiennych środowiskowych
-albo do ustawień na wolumenie. Nigdy nie trafiają do repozytorium.
+Secrets, i.e. `CLIENT_SECRET` and the MQTT password, go into environment variables
+or into the settings on the volume. They never go into the repository.
 
-## Potrzebne zmiany w firmware
+## Required firmware changes
 
-1. **Konfig bez linii `slave=`.** Dziś brak slave'ów to błąd konfigu i bramka restartuje się w kółko. Po kreatorze global bramka ma się połączyć z MQTT i czekać, żeby dało się skanować magistralę.
-2. **Temat `<prefix>/info` (retained, JSON) po połączeniu:**
-   - wersja, MAC, IP, maska, brama;
-   - serwer TFTP, nazwa pliku konfigu;
-   - przyczyna restartu;
-   - wolny heap.
-3. **Okresowe statystyki magistrali w JSON** (`<prefix>/stats`), obok linii w logu.
-4. **Opcjonalnie szybki skan w firmware** (`cmd/scan`). Skan przez `cmd/read` zajmuje ok. 247 × ~60 ms ≈ 15–25 s na jedną prędkość magistrali.
+1. **Config without `slave=` lines.** Today no slaves is a config error and the gateway restarts in a loop. After the global wizard the gateway should connect to MQTT and wait, so the bus can be scanned.
+2. **Topic `<prefix>/info` (retained, JSON) after connecting:**
+   - version, MAC, IP, netmask, default gateway;
+   - TFTP server, config file name;
+   - reset cause;
+   - free heap.
+3. **Periodic bus statistics in JSON** (`<prefix>/stats`), next to the line in the log.
+4. **Optionally a fast scan in firmware** (`cmd/scan`). A scan via `cmd/read` takes approx. 247 × ~60 ms ≈ 15–25 s per bus speed.
 
-## Stan pierwszej wersji (2026-12-12)
+## Status of the first version (2026-12-12)
 
-- **Zrobione:**
-  - obraz: Dockerfile, supervisor, konfiguracja syslog-ng i tftpd-hpa;
-  - panel: lista bramek, wykrywanie gołych, kreator części global, edycja pliku `.cfg` (z kopią `.bak`), restart bramki, odczyt rejestrów, log na żywo i historia, ustawienia (forward, retencja, MQTT);
-  - logowanie: openHAB OAuth2 i OIDC.
-- **Testy:** `pytest` daje 10 zaliczonych.
-- **Sprawdzone lokalnie:** panel uruchomiony na laptopie z prawdziwym brokerem. Płytka 2 widoczna jako online, odczyt `111,3,16,4` przez panel działa. Zdarzenia syslog-ng i tftpd były symulowane.
-- **Sprawdzone w kontenerze** (obraz zbudowany na maszynie wirtualnej z Ubuntu 24.04 i Docker 29, sieć hosta):
-  - wszystkie trzy procesy działają pod supervisorem;
-  - TFTP: plik 110 KB pobrany w 0,04 s z poprawną sumą MD5; brakujący `.cfg` daje błąd 1; `../` jest blokowane;
-  - goła bramka pojawia się w panelu jako „new, no config”;
-  - logi RFC 5424 trafiają do plików dziennych, a z nich do panelu (wersja, przyczyna restartu, ostrzeżenia);
-  - ustawienie forwardera w panelu zapisuje `forward.conf`, przeładowuje syslog-ng, a log dociera na port centralnego serwera.
-- **Niesprawdzone:**
-  - prawdziwa bramka w kontenerze, bo maszyna wirtualna nie jest w sieci IoT;
-  - logowanie przez openHAB i Entra ID;
-  - wdrożenie przez IoT Edge.
+- **Done:**
+  - image: Dockerfile, supervisor, syslog-ng and tftpd-hpa configuration;
+  - panel: gateway list, bare gateway detection, global section wizard, `.cfg` file editing (with a `.bak` copy), gateway restart, register read, live log and history, settings (forward, retention, MQTT);
+  - login: openHAB OAuth2 and OIDC.
+- **Tests:** `pytest` gives 10 passed.
+- **Verified locally:** panel run on a laptop with a real broker. Board 2 visible as online, reading `111,3,16,4` through the panel works. syslog-ng and tftpd events were simulated.
+- **Verified in the container** (image built on an Ubuntu 24.04 virtual machine with Docker 29, host network):
+  - all three processes run under supervisor;
+  - TFTP: a 110 KB file downloaded in 0.04 s with a correct MD5 sum; a missing `.cfg` gives error 1; `../` is blocked;
+  - a bare gateway appears in the panel as "new, no config";
+  - RFC 5424 logs go to the daily files, and from them to the panel (version, reset cause, warnings);
+  - setting the forwarder in the panel writes `forward.conf`, reloads syslog-ng, and the log reaches the central server's port.
+- **Not verified:**
+  - a real gateway in the container, because the virtual machine is not on the IoT network;
+  - login through openHAB and Entra ID;
+  - deployment through IoT Edge.
 
-## Publikacja obrazu na Docker Hub
+## Publishing the image to Docker Hub
 
-Raspberry Pi ma procesor ARM, a maszyna wirtualna do budowania jest x86_64. Obraz buduje się więc
-jako wieloarchitekturowy (buildx + QEMU). Na Pi sprawdź architekturę poleceniem `uname -m`:
-`aarch64` to `linux/arm64`, `armv7l` to `linux/arm/v7`.
+The Raspberry Pi has an ARM processor, and the build virtual machine is x86_64. So the image is built
+as multi-architecture (buildx + QEMU). On the Pi, check the architecture with `uname -m`:
+`aarch64` is `linux/arm64`, `armv7l` is `linux/arm/v7`.
 
-Jednorazowo na maszynie budującej:
+Once, on the build machine:
 
 ```
 sudo apt install -y docker-buildx
 docker run --privileged --rm tonistiigi/binfmt --install arm64,arm
 docker buildx create --name multi --use
-docker login                      # login i token dostępu z Docker Hub, wpisujesz sam
+docker login                      # Docker Hub login and access token, you type them yourself
 ```
 
-Każde wydanie, w katalogu `manager/`:
+Every release, in the `manager/` directory:
 
 ```
 docker buildx build --platform linux/amd64,linux/arm64,linux/arm/v7 \
-  -t <konto>/gwman:0.1.0 -t <konto>/gwman:latest --push .
+  -t <account>/gwman:0.1.0 -t <account>/gwman:latest --push .
 ```
 
-## Wdrożenie przez IoT Edge (zamiast kontenera TFTP)
+## Deployment through IoT Edge (instead of the TFTP container)
 
-**Moduł:** obraz `<konto>/gwman:0.1.0`. Lepiej podawać konkretną wersję niż `latest`: IoT Edge nie pobiera ponownie obrazu o tym samym tagu.
+**Module:** image `<account>/gwman:0.1.0`. A specific version is better than `latest`: IoT Edge does not pull an image with the same tag again.
 
-**Opcje utworzenia kontenera (createOptions):**
+**Container create options (createOptions):**
 
 ```json
 {
@@ -268,27 +322,27 @@ docker buildx build --platform linux/amd64,linux/arm64,linux/arm/v7 \
 }
 ```
 
-**Zmienne środowiskowe modułu:**
+**Module environment variables:**
 
-| Zmienna | Przykład |
+| Variable | Example |
 |---|---|
-| `GWMAN_AUTH` | `openhab` (na pierwsze uruchomienie może być `none`) |
+| `GWMAN_AUTH` | `openhab` (can be `none` for the first start) |
 | `GWMAN_OPENHAB_URL` | `http://<openHAB>:8080` |
 | `GWMAN_PUBLIC_URL` | `http://<IP Pi>:8090` |
-| `GWMAN_HTTP_PORT` | `8090`, jeśli 8080 jest zajęty, np. przez openHAB |
-| `GWMAN_SYSLOG_PORT` | `514`, inny tylko przy konflikcie |
+| `GWMAN_HTTP_PORT` | `8090`, if 8080 is taken, e.g. by openHAB |
+| `GWMAN_SYSLOG_PORT` | `514`, different only on a conflict |
 
-**Kolizje portów na tym samym Pi.** Kontener działa w sieci hosta, więc porty UDP 69 i 514 oraz port panelu muszą być wolne:
-- stary kontener TFTP trzeba usunąć z wdrożenia;
-- dotychczasowy kontener syslog-ng zajmuje UDP 514 (o ile działa na tym samym Pi). Wtedy albo:
-  - wyłączasz go i włączasz w panelu przekazywanie na centralny serwer, albo
-  - zostawiasz go i ustawiasz `GWMAN_SYSLOG_PORT` na inny port, a bramkom podajesz `syslog_server=<IP>:<port>`.
+**Port collisions on the same Pi.** The container runs on the host network, so UDP ports 69 and 514 and the panel port must be free:
+- the old TFTP container must be removed from the deployment;
+- the existing syslog-ng container takes UDP 514 (if it runs on the same Pi). Then either:
+  - you switch it off and enable forwarding to the central server in the panel, or
+  - you keep it and set `GWMAN_SYSLOG_PORT` to a different port, and give the gateways `syslog_server=<IP>:<port>`.
 
-**Adres.** Jeśli stary kontener TFTP miał własny adres (np. .194 przez macvlan), w trybie hosta kontener ma adres Pi. Wtedy trzeba zmienić opcję DHCP 66 w Unifi. Opcję 7 (syslog) też, jeśli logi mają iść do tego kontenera.
+**Address.** If the old TFTP container had its own address (e.g. .194 via macvlan), in host mode the container has the Pi's address. Then DHCP option 66 in Unifi must be changed. Option 7 (syslog) too, if the logs should go to this container.
 
-**Pliki konfiguracyjne.** Dotychczasowe pliki `<MAC>.cfg` i `.fw` kopiujesz do `/iotedgestorage/gwman/tftp/`. Bramki pojawią się w panelu przy najbliższym starcie.
+**Configuration files.** Copy the existing `<MAC>.cfg` and `.fw` files to `/iotedgestorage/gwman/tftp/`. The gateways will appear in the panel at their next start.
 
-## Rozwój lokalny
+## Local development
 
 ```powershell
 cd manager

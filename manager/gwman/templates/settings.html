@@ -20,6 +20,10 @@
   <label>Password <input name="mqtt_password" type="password" placeholder="{{ 'stored: leave empty to keep' if s.mqtt_password else '' }}" autocomplete="new-password"></label>
   <label>Topic root for new gateways <input name="topic_root" value="{{ s.topic_root }}"></label>
 </fieldset>
+<fieldset><legend>Bus load model</legend>
+  <label>Device reply time (ms) <input name="default_response_ms" type="number" step="0.5" min="0" max="5000" value="{{ s.default_response_ms }}"></label>
+  <p class="muted">Used for every device without its own value (set per device on the gateway page). F&amp;F MR-* and SDM-16RO: about 6 ms.</p>
+</fieldset>
 <fieldset><legend>openHAB</legend>
   <p class="muted">Server: {{ opt.openhab_url or 'not set (GWMAN_OPENHAB_URL)' }}. Login: {{ opt.auth }}.</p>
   {% if opt.auth != 'openhab' %}

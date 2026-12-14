@@ -1,0 +1,115 @@
+{% extends "base.html" %}
+{% block title %}{{ plan.name }}{% endblock %}
+{% block body %}
+<div class="titlebar">
+  <h1>{{ plan.name }}</h1><span class="muted">draft: nothing changes on a gateway until you assign a bus to it</span>
+  <span class="grow"></span>
+  <form method="post" action="/plans/{{ plan.id }}/delete" class="inline" onsubmit="return confirm('Delete this plan?')">
+    <input type="hidden" name="csrf" value="{{ csrf }}"><button>Delete plan</button></form>
+</div>
+{% if err %}<p class="err">{{ err }}</p>{% endif %}
+{% if msg %}<p class="note">{{ msg }}</p>{% endif %}
+<p class="muted">Thresholds: up to {{ warn_pct|int }} % fine, {{ warn_pct|int }}–{{ error_pct|int }} % little headroom, over {{ error_pct|int }} % too much.
+Firmware limits: {{ max_lines }} slave lines{% if plan.size_limit %}, {{ plan.size_limit }} B of config{% endif %}.
+A device moves with all its lines, only between buses of the same speed and framing.</p>
+
+<div class="buses">
+{% for b, load, errors in rows %}
+{% set size_limit = plan.size_limit %}
+<section class="card" id="bus-{{ b.id }}">
+  <h2>{{ b.name }} <span class="muted small">{{ load.bus.label }}{% if b.mac %} · <span class="mono">{{ b.mac }}</span>{% else %} · new{% endif %}</span></h2>
+  {% include "_loadbar.html" %}
+  {% set m = measured.get(b.id) %}
+  {% if m %}<p class="small muted">Measured now: {{ m.polls_per_s }} polls/s, timeout {{ m.timeout }}, slots missed {{ m.slots_missed }} (current config on the gateway)</p>{% endif %}
+  {% for e in errors %}<p class="lvl error small mono">{{ e }}</p>{% endfor %}
+  {% if load.devices %}
+  <table class="list compact">
+    <thead><tr><th>Slave</th><th>Lines</th><th>Load</th><th>Reply ms</th><th>Move to</th><th></th></tr></thead>
+    <tbody>
+    {% for d in load.devices %}
+    <tr>
+      <td class="mono">{{ d.slave }}</td><td>{{ d.lines }}</td><td>{{ '%.1f' % d.pct }} %</td>
+      <td><form method="post" action="/plans/{{ plan.id }}/response" class="inline">
+        <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="bus" value="{{ b.id }}">
+        <input type="hidden" name="slave" value="{{ d.slave }}">
+        <input name="ms" type="number" step="0.5" min="0" max="5000" value="{{ d.response_ms }}" class="num" onchange="this.form.submit()"></form></td>
+      <td><form method="post" action="/plans/{{ plan.id }}/move" class="inline">
+        <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="src" value="{{ b.id }}">
+        <input type="hidden" name="slave" value="{{ d.slave }}">
+        <select name="dst" onchange="if(this.value)this.form.submit()"><option value="">…</option>
+          {% for o, ol, _ in rows if o.id != b.id %}<option value="{{ o.id }}" {{ 'disabled' if ol.bus.label != load.bus.label }}>{{ o.name }}{{ ' (' ~ ol.bus.label ~ ')' if ol.bus.label != load.bus.label }}</option>{% endfor %}
+        </select></form></td>
+      <td><form method="post" action="/plans/{{ plan.id }}/bus/{{ b.id }}/remove" class="inline"
+            onsubmit="return confirm('Remove slave {{ d.slave }} ({{ d.lines }} lines) from {{ b.name }} in this plan?')">
+        <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="slave" value="{{ d.slave }}">
+        <button class="link" title="Remove from this bus">✕</button></form></td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}<p class="muted">No devices.</p>{% endif %}
+  <details class="edit">
+    <summary>Add a device</summary>
+    <form method="post" action="/plans/{{ plan.id }}/bus/{{ b.id }}/device" class="wizard regform adddev">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <label>Slave address <input name="slave" type="number" min="1" max="247" required class="num"></label>
+      <label>Device type <select name="type" class="addtype"><option value="">custom: one line below</option>
+        {% for id, p in profiles.items() if p.lines %}<option value="{{ id }}" data-lines="{{ p.lines|length }}">{{ p.name }} ({{ p.lines|length }} line{{ 's' if p.lines|length > 1 }})</option>{% endfor %}</select></label>
+      <div class="custom">
+        <label>Function <select name="fc">{% for f, n in functions.items() %}<option value="{{ f }}" {{ 'selected' if f == 3 }}>{{ n }}</option>{% endfor %}</select></label>
+        <label>Address <input name="addr" type="number" min="0" max="65535" value="0" class="num"></label>
+        <label>Count <input name="count" type="number" min="1" max="8" value="1" class="num"></label>
+        <label>Data type <select name="dtype"><option value="">uint16 (default)</option>{% for t in data_types if t != 'uint16' %}<option>{{ t }}</option>{% endfor %}</select></label>
+        <label>Period <input name="interval" placeholder="empty = bus default, e.g. 100ms, 2s"></label>
+      </div>
+      <label>Comment <input name="comment" maxlength="80" placeholder="e.g. hall panel"></label>
+      <div><button class="primary">Add</button></div>
+    </form>
+  </details>
+  <details class="edit">
+    <summary>Edit config</summary>
+    <form method="post" action="/plans/{{ plan.id }}/bus/{{ b.id }}/cfg">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <textarea name="text" rows="14" class="mono" spellcheck="false">{{ b.cfg }}</textarea>
+      <p class="muted small">Any change: extra registers of a device, periods, bus settings. Checked like the gateway checks it.</p>
+      <button>Save</button>
+    </form>
+  </details>
+  <div class="row">
+    <a class="button" href="/plans/{{ plan.id }}/bus/{{ b.id }}.cfg">Download config</a>
+    {% if not errors and load.devices %}
+    <form method="post" action="/plans/{{ plan.id }}/bus/{{ b.id }}/apply" class="inline"
+          onsubmit="return confirm('Write the config of {{ b.name }} to ' + this.mac.selectedOptions[0].text + '? Its current file is kept as .bak; the gateway loads it at its next restart.')">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <select name="mac" required>{% for g, st in gws %}<option value="{{ g.mac }}" {{ 'selected' if g.mac == b.mac }}>{{ g.name or g.mac }}{{ ' (new)' if st == 'bare' }}</option>{% endfor %}</select>
+      <input type="hidden" name="overwrite" value="1">
+      <button>Assign to gateway</button></form>
+    {% endif %}
+    {% if not load.devices %}<form method="post" action="/plans/{{ plan.id }}/bus/{{ b.id }}/delete" class="inline">
+      <input type="hidden" name="csrf" value="{{ csrf }}"><button>Remove bus</button></form>{% endif %}
+  </div>
+</section>
+{% endfor %}
+
+<section class="card">
+  <h2>Add a bus</h2>
+  <form method="post" action="/plans/{{ plan.id }}/bus" class="wizard">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>Name (becomes the line, e.g. DI-B) <input name="name" required maxlength="40"></label>
+    <label>Baud <select name="baud">{% for x in bauds %}<option {{ 'selected' if x == 115200 }}>{{ x }}</option>{% endfor %}</select></label>
+    <label>Parity <select name="parity"><option>N</option><option>E</option><option>O</option></select></label>
+    <label>Stop bits <select name="stop_bits"><option>1</option><option>2</option></select></label>
+    <label>Gap between requests (ms) <input name="poll_delay_ms" type="number" value="10" min="2" max="60000"></label>
+    <label>Default period <input name="poll_interval" placeholder="empty = 1s (firmware default)"></label>
+    <button class="primary">Add</button>
+  </form>
+</section>
+</div>
+
+{% if plan.log %}
+<section class="card">
+  <h2>Moves in this plan</h2>
+  <ol class="small">{% for l in plan.log %}<li>{{ l }}</li>{% endfor %}</ol>
+</section>
+{% endif %}
+{% endblock %}

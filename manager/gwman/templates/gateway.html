@@ -4,8 +4,8 @@
 <div class="titlebar">
   <h1>{{ g.name or g.mac }}</h1>
   <span class="state {{ state }}">{{ state }}</span>
+  <span class="mono muted">{{ prefix if cfg_text else g.mac }}</span>
   <span class="grow"></span>
-  <a class="button {{ 'primary' if state == 'bare' else '' }}" href="/gw/{{ g.mac }}/setup">{{ 'Configure' if state == 'bare' else 'Edit settings' }}</a>
   {% if state != 'bare' %}
   <form method="post" action="/gw/{{ g.mac }}/reboot" class="inline" onsubmit="return confirm('Restart the gateway? Polling stops for about 10 s.')">
     <input type="hidden" name="csrf" value="{{ csrf }}"><button>Restart</button></form>
@@ -13,6 +13,8 @@
 </div>
 {% if request.query_params.get('saved') %}<p class="note">Config saved. The gateway reads it at its next start: restart it to apply.</p>{% endif %}
 {% if request.query_params.get('rebooting') %}<p class="note">Restart sent.</p>{% endif %}
+{% if msg %}<p class="note">{{ msg }}</p>{% endif %}
+{% if err %}<p class="err">{{ err }}</p>{% endif %}
 
 <section class="grid">
 <div class="card">
@@ -24,7 +26,7 @@
     <dt>Firmware</dt><dd>{{ g.version or '?' }} {% if g.built %}<span class="muted">(built {{ g.built }})</span>{% endif %}</dd>
     <dt>Started</dt><dd data-time="{{ g.booted_at }}">{{ g.booted_at }}</dd>
     <dt>Last reset</dt><dd>{{ g.reset_cause }}</dd>
-    <dt>MQTT</dt><dd>{{ g.mqtt_status or '?' }} <span class="muted mono">{{ prefix }}</span></dd>
+    <dt>MQTT</dt><dd>{{ g.mqtt_status or '?' }}</dd>
     <dt>Bus</dt><dd>{{ g.bus_stats }}</dd>
     <dt>Last heard</dt><dd data-time="{{ g.last_seen }}">{{ g.last_seen }}</dd>
   </dl>
@@ -35,18 +37,136 @@
   </form>
 </div>
 
-{% if state != 'bare' %}
 <div class="card">
-  <h2>Read registers</h2>
-  <p class="muted">Reads through the gateway; nothing is written to the bus.</p>
-  <form id="readform" class="row" data-mac="{{ g.mac }}">
-    <input name="req" placeholder="slave,fc,address,count e.g. 111,3,16,4" required pattern="\d+,[1-4],\d+(,\d+)?">
-    <button>Read</button>
+  <h2 class="hrow">Settings <span class="grow"></span>
+    <a class="button {{ 'primary' if state == 'bare' else '' }}" href="/gw/{{ g.mac }}/setup">{{ 'Configure' if state == 'bare' else 'Edit' }}</a></h2>
+  {% if cfg %}
+  <dl>
+    <dt>Line (prefix)</dt><dd class="mono">{{ cfg.mqtt_topic_prefix or prefix ~ ' (default)' }}</dd>
+    <dt>MQTT broker</dt><dd class="mono">{{ cfg.mqtt_broker or '–' }}:{{ cfg.mqtt_port }} <span class="muted">QoS {{ cfg.mqtt_qos }}{{ ', retained' if cfg.mqtt_retain }}</span></dd>
+    <dt>Syslog</dt><dd class="mono">{{ cfg.syslog_server or 'from DHCP' }}</dd>
+    <dt>RS-485</dt><dd>{{ cfg.modbus_baud or 9600 }} baud, {{ {'N':'no parity','E':'even parity','O':'odd parity'}.get(cfg.modbus_parity, cfg.modbus_parity) }}, {{ cfg.modbus_stop_bits or 1 }} stop bit{{ 's' if cfg.modbus_stop_bits == 2 }}</dd>
+    <dt>Default period</dt><dd>{{ cfg.modbus_poll_interval or '1s (default)' }}</dd>
+    <dt>Gap / timeout</dt><dd>{{ cfg.modbus_poll_delay_ms or '5 (default)' }} ms / {{ cfg.modbus_timeout_ms or '500 (default)' }} ms</dd>
+    <dt>Bus report</dt><dd>every {{ cfg.stats_interval_s or 60 }} s</dd>
+    <dt>Slave lines</dt><dd>{{ cfg.slaves|length }} <a class="small" href="#cfgfile">edit file</a></dd>
+  </dl>
+  {% else %}<p class="muted">No config file yet: the gateway asks for <span class="mono">{{ g.mac }}.cfg</span> at every start.
+  Configure it, or give it the line of another gateway below.</p>{% endif %}
+</div>
+
+<div class="card" id="line">
+  <h2>Line</h2>
+  <p>{% if cfg %}This gateway publishes as <b class="mono">{{ prefix }}</b>.{% else %}No line yet.{% endif %}
+    <span class="muted">openHAB knows only the line, so a new board can take it over without changes there.</span></p>
+  {% for m in twins %}<p class="lvl error">▲ <span class="mono">{{ m }}.cfg</span> uses the same line: two gateways would publish under it.</p>{% endfor %}
+  {% if others %}
+  <form method="post" action="/gw/{{ g.mac }}/line" class="stack" onsubmit="return confirm(this.mode.value == 'move'
+      ? 'Move the line onto this gateway? The other board starts without a config after its next restart.'
+      : 'Copy the line? Both gateways will publish under it: for bench tests only.')">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>Take the line of <select name="src" required>{% for m, ln, og in others %}
+      <option value="{{ m }}">{{ ln }} · {{ (og.name if og and og.name else m) }}</option>{% endfor %}</select></label>
+    <div class="row">
+      <label class="check"><input type="radio" name="mode" value="move" checked> move (replace a board)</label>
+      <label class="check"><input type="radio" name="mode" value="copy"> copy (bench test)</label>
+      {% if cfg %}<label class="check"><input type="checkbox" name="overwrite" value="1"> replace this gateway's config (kept as .bak)</label>{% endif %}
+    </div>
+    <div><button>Assign to this gateway</button></div>
   </form>
-  <pre id="readout" class="out"></pre>
+  {% endif %}
+  <p class="small muted">Status is retained and shared by the line: switch the old board off before a move.
+    Whole buses from a <a href="/plans">bus plan</a> are assigned on the plan page.</p>
+</div>
+
+{% if cfg_errors or cfg_warnings %}
+<div class="card">
+  <h2>Config check</h2>
+  {% if cfg_errors %}<p class="lvl error">The gateway will refuse this file or skip these lines:</p>
+  <ul>{% for e in cfg_errors %}<li class="mono">{{ e }}</li>{% endfor %}</ul>{% endif %}
+  {% if cfg_warnings %}<p class="lvl warn">Warnings:</p>
+  <ul>{% for e in cfg_warnings %}<li class="mono">{{ e }}</li>{% endfor %}</ul>{% endif %}
 </div>
 {% endif %}
 </section>
+
+{% if state != 'bare' %}
+<section class="grid" id="regs">
+<div class="card">
+  <h2>Read registers</h2>
+  <p class="muted small">Through the gateway (cmd/read); nothing is written to the bus.</p>
+  <form id="readform" class="wizard regform" data-mac="{{ g.mac }}">
+    <label>Slave <span class="row"><select name="slave_pick" class="slavepick">
+      {% for d in devices %}<option value="{{ d.slave }}" data-type="{{ d.type }}">{{ d.slave }}{{ ' · ' ~ profiles[d.type].name if d.type }}</option>{% endfor %}
+      <option value="">other…</option></select>
+      <input name="slave" type="number" min="1" max="247" class="num slaveother" placeholder="1-247" hidden></span></label>
+    <label>Device type <select name="type" class="typepick"><option value="">custom</option>
+      {% for id, p in profiles.items() %}<option value="{{ id }}">{{ p.name }}</option>{% endfor %}</select></label>
+    <label class="presetrow" hidden>Register <select class="preset"></select></label>
+    <label>Function <select name="fc">{% for f, n in functions.items() %}<option value="{{ f }}" {{ 'selected' if f == 3 }}>{{ n }}</option>{% endfor %}</select></label>
+    <label>Address <input name="addr" type="number" min="0" max="65535" value="0" required class="num"></label>
+    <label>Count <span class="row"><input name="count" type="number" min="1" max="16" value="1" required class="num"> <span class="muted small cmax">max 16</span></span></label>
+    <p class="muted small typenote"></p>
+    <div><button class="primary">Read</button></div>
+  </form>
+  <div id="readout" class="out"></div>
+</div>
+
+<div class="card">
+  <h2>Write a register</h2>
+  <p class="muted small">One coil or register (cmd/write), one attempt. Every write asks for confirmation first.</p>
+  <form id="writeform" class="wizard regform" data-mac="{{ g.mac }}">
+    <label>Slave <span class="row"><select name="slave_pick" class="slavepick">
+      {% for d in devices %}<option value="{{ d.slave }}" data-type="{{ d.type }}">{{ d.slave }}{{ ' · ' ~ profiles[d.type].name if d.type }}</option>{% endfor %}
+      <option value="">other…</option></select>
+      <input name="slave" type="number" min="1" max="247" class="num slaveother" placeholder="1-247" hidden></span></label>
+    <input type="hidden" name="type" class="typepick">
+    <label>Function <select name="fc">{% for f, n in write_functions.items() %}<option value="{{ f }}" {{ 'selected' if f == 6 }}>{{ n }}</option>{% endfor %}</select></label>
+    <label>Address <input name="addr" type="number" min="0" max="65535" required class="num"></label>
+    <label>Value <span class="row"><input name="value" type="number" min="-32768" max="65535" required class="num regval">
+      <select name="coil" class="coilval" hidden><option value="0">0 · OFF</option><option value="1">1 · ON</option></select></span></label>
+    <p class="lvl warn small outwarn" hidden></p>
+    <div><button>Write…</button></div>
+  </form>
+  <div id="writeout" class="out"></div>
+</div>
+</section>
+<script type="application/json" id="profiles">{{ profiles_json|safe }}</script>
+{% endif %}
+
+{% if load %}
+<section class="card" id="load"><a id="devices"></a>
+  <h2>Bus load <span class="muted small">{{ load.bus.label }}, model</span></h2>
+  {% include "_loadbar.html" %}
+  <table class="list compact">
+    <thead><tr><th>Model</th><th>Measured</th></tr></thead>
+    <tbody><tr>
+      <td>{{ '%.1f' % load.polls_per_s }} polls/s, {{ '%.1f' % load.pct }} % of the bus</td>
+      <td>{% if measured %}{{ measured.polls_per_s }} polls/s over {{ measured.period_s }} s:
+        ok {{ measured.ok }}, <span class="{{ 'lvl error' if measured.timeout else '' }}">timeout {{ measured.timeout }}</span>,
+        uart err {{ measured.uart_err }}, bad {{ measured.bad }},
+        <span class="{{ 'lvl error' if measured.slots_missed else '' }}">slots missed {{ measured.slots_missed }}</span>
+        {% else %}<span class="muted">no “[MB] Stats” line in the log yet</span>{% endif %}</td>
+    </tr></tbody>
+  </table>
+  <table class="list compact">
+    <thead><tr><th>Slave</th><th>Device type</th><th>Lines</th><th>Polls/s</th><th>Load</th><th>Reply time (ms)</th></tr></thead>
+    <tbody>
+    {% for d in load.devices %}
+    <tr><td class="mono">{{ d.slave }}</td>
+      <td><form method="post" action="/gw/{{ g.mac }}/type" class="inline">
+        <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="slave" value="{{ d.slave }}">
+        <select name="type" onchange="this.form.submit()"><option value="">–</option>
+        {% for id, p in profiles.items() %}<option value="{{ id }}" {{ 'selected' if types.get(d.slave) == id }}>{{ p.name }}</option>{% endfor %}</select></form></td>
+      <td>{{ d.lines }}</td><td>{{ '%.1f' % d.polls_per_s }}</td><td>{{ '%.1f' % d.pct }} %</td>
+      <td><form method="post" action="/gw/{{ g.mac }}/response" class="inline">
+        <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="slave" value="{{ d.slave }}">
+        <input name="ms" type="number" step="0.5" min="0" max="5000" value="{{ d.response_ms }}" class="num"><button>Set</button></form></td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</section>
+{% endif %}
 
 <section class="card">
   <h2>Log <span class="muted">(live)</span> <a class="small" href="/logs?host={{ g.host }}">history</a></h2>
@@ -54,7 +174,7 @@
 </section>
 
 {% if cfg_text %}
-<section class="card">
+<section class="card" id="cfgfile">
   <h2>Config file <span class="muted mono">{{ g.mac }}.cfg</span></h2>
   <form method="post" action="/gw/{{ g.mac }}/cfg">
     <input type="hidden" name="csrf" value="{{ csrf }}">

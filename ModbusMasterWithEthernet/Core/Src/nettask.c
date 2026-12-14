@@ -48,6 +48,7 @@
 #include "logbuf.h"
 #include "netlog.h"
 #include "fw_update.h"
+#include "status_led.h"
 #include "ccmram.h"
 #include <string.h>
 #include <stdio.h>
@@ -719,7 +720,8 @@ static void NetTask(void *arg) {
 
     /* ---- TFTP server: DHCP option 66, now explicitly requested via the PRL
      * (see dhcp_discover_request_options[] in dhcp.c) and confirmed to work
-     * on this network, else compile-time default.
+     * on this network. No address is built in: a build may name one with
+     * -DDEFAULT_TFTP_SERVER_IP, else no option 66 means wait and reset.
      *
      * A BOOTP siaddr fallback (LWIP_DHCP_BOOTP_FILE) was tried here but
      * disabled again — see the comment in lwipopts.h. ---- */
@@ -741,12 +743,23 @@ static void NetTask(void *arg) {
         } else
 #endif
         {
-            if (!ipaddr_aton(DEFAULT_TFTP_SERVER_IP, &tftp_server)) {
-                printf("[NET] No valid TFTP server from opt66 or DEFAULT_TFTP_SERVER_IP\r\n");
+#ifdef DEFAULT_TFTP_SERVER_IP
+            if (ipaddr_aton(DEFAULT_TFTP_SERVER_IP, &tftp_server)) {
+                src = DEFAULT_TFTP_SERVER_IP;
+                printf("[NET] TFTP server (build default): %s\r\n", src);
+            }
+#endif
+            if (!src) {
+                /* the LED says SOS 3 times (status_led.h), then reset: DHCP again */
+                printf("[NET] No TFTP server: DHCP gave no option 66. LED shows SOS, "
+                       "resetting in %u s\r\n", (unsigned)(LED_SOS_TOTAL_MS / 1000u));
+                gLedMode = LED_SOS;
+                for (uint32_t t = 0; t < (LED_SOS_TOTAL_MS / 200u) + 1u; t++) {
+                    HAL_IWDG_Refresh(&hiwdg);
+                    vTaskDelay(pdMS_TO_TICKS(200));
+                }
                 NVIC_SystemReset();
             }
-            src = DEFAULT_TFTP_SERVER_IP;
-            printf("[NET] TFTP server (default): %s\r\n", src);
         }
     }
     strncpy(tftp_server_str, src, sizeof(tftp_server_str) - 1u);

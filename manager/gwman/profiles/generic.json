@@ -1,0 +1,8 @@
+{
+  "name": "Generic Modbus device",
+  "note": "No register map: enter function, address and count by hand.",
+  "response_ms": 6,
+  "reads": [],
+  "outputs": [],
+  "lines": []
+}

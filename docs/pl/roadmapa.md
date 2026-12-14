@@ -1,5 +1,7 @@
 # Roadmapa: od działającej bramki do produktu
 
+> **Wersja archiwalna (polska), stan na 2026-12-14.** Nie jest już aktualizowana. Aktualna dokumentacja: [../roadmap.md](../roadmap.md) (English).
+
 Stan na 2026-12-12: pierwsza produkcyjna magistrala (9 modułów, 46 linii) działa przez MQTT. Wszystko na niej da się zmienić bez zmiany firmware: magistralę, odstępy, typy wartości i zapisy ustawia konfig z TFTP. Szczegóły są w [automatyzacja-build-test.md](automatyzacja-build-test.md), sekcje 5b–5g.
 
 Urządzenie wraca do szafy z automatyką. Od tej chwili każdy dostęp przez ST-LINK albo UART oznacza wizytę przy szafie. Stąd poniższe cele.
@@ -78,7 +80,7 @@ openHAB jest dla domowników. Administrator potrzebuje osobnego narzędzia.
 
 - **Wydanie open source:**
   - licencja (`LICENSE`);
-  - usunięcie domowych wartości domyślnych, np. `DEFAULT_TFTP_SERVER_IP`;
+  - ~~usunięcie domowych wartości domyślnych, np. `DEFAULT_TFTP_SERVER_IP`~~: zrobione, serwer TFTP tylko z opcji 66 DHCP;
   - bez dokumentacji producentów w repozytorium.
 - **Bezpieczeństwo:**
   - użytkownik i hasło MQTT w konfigu (dziś broker jest bez uwierzytelniania);
@@ -127,23 +129,10 @@ Punkt wyjścia: build 16d861e, flash 111,5 KB z 124 KB slotu (ok. 12 KB wolne do
    - Bity pakowane w istniejących `values[8]`/`published[8]` linii (128 bitów miejsca), więc tablice telemetrii nie rosną. Limit to 32 bity na linię, czyli szerokość maski `ValMask`.
    - Do przebudowy: `confirm[]` w `ModbusTask.c` (dziś 1 bajt = 8 bitów na linię). Przy 32 bitach kosztuje to +192 B RAM. Wariant bez kosztu RAM: przenieść go do wolnego miejsca w `TelemLine`, ale wtedy limit to 24 bity.
    - Koszt: flash ok. 0,3–0,5 KB, RAM 0–192 B.
-   - **Stan 2026-12-14: zrobione na branchu `fw-backlog-3-5`,** testy hosta i build gotowe, czeka na sprawdzenie na płytce 2.
-     - FC1/FC2: `reg_count` 1–32 (`MODBUS_MAX_BITS`); FC3/FC4 bez zmian, 1–8.
-     - Bity trzymane spakowane, 16 na słowo, w istniejących `values[]`/`published[]`; `ModbusTask` nie rozpakowuje ich już do `regs[]`.
-     - `confirm[]` ma 32 bity na linię i leży w CCM (zwolnionym przez punkt 7A), więc limit to pełne 32 bity, bez wariantu 24-bitowego.
-     - Deadband nie dotyczy linii bitowych także w telemetrii (parser zeruje go jak dotąd).
-     - Bilans: flash +204 B, RAM −64 B, CCM +256 B.
-     - Manager (`docs/manager.md`, walidacja configu) nadal zakłada 1–8 także dla FC1/FC2; do zmiany w wątku managera.
 4. **Typy `float32` i `float32_swap`** w liniach `slave=` (`config_parser.c`, `MbValueType` w `device_config.h`, formatowanie w `telemetry.c`). Sinexel nie działa, więc punkt nie jest pilny.
    - Bez `printf("%f")`: newlib-nano z `_printf_float` to 8–12 KB, a flash ma ok. 12 KB wolnego. Własne formatowanie: 3 cyfry po przecinku, bez zbędnych zer, `nan`, `inf`/`-inf`. Dla |x| ≥ 1e9 notacja wykładnicza (`1.235e12`). `TELEM_PAYLOAD_MAX` rośnie z 12 do 16 B.
    - Deadband dla float: w jednostkach wartości, w konfigu dozwolony zapis dziesiętny (`0.5`, `100`). Przechowywany w obecnym polu `uint16_t` jako bfloat16, czyli górne 16 bitów float32 (ok. 3 cyfry znaczące, zakres jak float). Pole i struktura nie rosną. Porównanie `|cur − pub| ≥ deadband`. Zmiana z NaN lub na NaN zawsze jest publikowana.
    - Koszt: flash ok. 0,8–1 KB (formatowanie i parser liczby dziesiętnej, bez `strtof`), RAM ok. 4 B. FPU jest, więc działania na float są tanie.
-   - **Stan 2026-12-14: zrobione na branchu `fw-backlog-3-5`,** testy hosta i build gotowe. Na sprzęcie nie ma czego sprawdzić, dopóki nie pojawi się urządzenie z float; na płytce 2 wystarczy sprawdzić, że nic się nie zepsuło.
-     - Typy `float32` i `float32_swap`, format i deadband jak wyżej; `telem_format_float()` w `telemetry.c`.
-     - Obraz nie ma `_printf_float` ani arytmetyki double (sprawdzone w `.elf`).
-     - Zapis `/set` do linii float jest odrzucany jak dla innych typów 32-bit.
-     - Bilans: flash +860 B, RAM +8 B (bufor treści 12 → 16 B).
-     - Manager zna dziś tylko typy do `int32_swap`; do dodania w wątku managera.
 5. **Zbadać pulę rejestrów** zamiast stałych 8 na linię (`TelemLine` w `telemetry.c`: 40 B × 64 linie = 2,5 KB). Chodzi o to, żeby falowniki (bloki ok. 40–60 rejestrów, 9600 bodów, wolne odpowiedzi) robiły mniej zapytań.
    - Pomysł: wspólna pula ok. 500 rejestrów (wartość i ostatnio opublikowana, 4 B na rejestr) plus jedna mapa bitów „do wysłania” dla całej puli. Linia ma tylko przesunięcie w puli. Suma rejestrów ze wszystkich linii nie może przekroczyć puli; parser to sprawdza.
    - Bilans RAM: z grubsza tyle samo co dziś (przesunięcie miejsca, nie przyrost).
@@ -152,30 +141,6 @@ Punkt wyjścia: build 16d861e, flash 111,5 KB z 124 KB slotu (ok. 12 KB wolne do
      - `regs[]` na stosie zadania Modbus, czyli w CCM zajętym w 96,6%: trzeba je przenieść do RAM albo dekodować wprost z ramki.
      - `confirm[]` i maski 32-bitowe.
    - Koszt: flash ok. 0,5–1 KB, RAM ok. 0 B netto plus ok. 0,2 KB buforów ramek. Wynikiem jest notatka z decyzją, implementacja dopiero po akceptacji.
-   - **Wynik badania (2026-12-14, na buildzie z punktami 3 i 4).** Zalecenie: zrobić pulę, ale z innego powodu niż limit 64 linii.
-     - **Po co.** Strych ma dwa falowniki czytane dziś przez openHAB blokami: Growatt input 43 + holding 45, Solax input 53 + holding 59, razem 200 rejestrów. Przy 8 rejestrach na linię to 27 linii i 27 zapytań na cykl, z pulą 4. Przy 9600 bodach jedno zapytanie kosztuje niezależnie od długości ok. 13,5 ms ramek, plus czas reakcji falownika L i 10 ms przerwy. Dane to 2,1 ms na rejestr, czyli ok. 0,42 s na cykl.
-       - L = 50 ms: cykl 2,4 s dziś wobec 0,7 s z pulą. Przy odczycie co 5 s to 48% magistrali wobec 14%.
-       - L = 20 ms: 1,6 s wobec 0,6 s, czyli 32% wobec 12%.
-       - Zostaje czas na Thesslę co 1 s. Model w planie magistral (25–63%) to właśnie wariant z liniami po 8.
-     - **Czego pula nie da.** Nie rozwiązuje limitu 64 linii na F2: linie MR-RO-4 różnią się typem (`16,1` uint16 i `18,6` int32_swap) albo odstępem odczytu, więc nie da się ich połączyć. Wcześniejsze zdanie w punkcie 7, że pula w tym pomoże, jest nieaktualne.
-     - **Ile miejsca.** Rzeczywiste zużycie w slotach (rejestr albo 16 bitów): F1 ok. 154, F2 ok. 206, strych ok. 210–260. Pula 384 slotów ma zapas ok. 50%.
-     - **Bilans pamięci (z `.map`).** Dziś `s_lines` zajmuje 2560 B RAM, a `confirm[]` 256 B CCM. Pula 384 slotów:
-       - wartości i ostatnio opublikowane: 1536 B;
-       - mapy bitów „do wysłania” i „potwierdź po zapisie”: 2 × 48 B;
-       - początek linii w puli: 128 B; flagi „był odczyt”: 8 B;
-       - razem ok. 1,77 KB, czyli **RAM ok. −0,8 KB, CCM −256 B**. Pula 512 slotów wyszłaby ok. −0,3 KB.
-     - **Długość linii.** FC3/FC4 do 60 rejestrów (odpowiedź 125 B); FC1/FC2 jak dziś do 32 bitów. `rx_frame` rośnie z 64 do 128 B na stosie zadania Modbus (CCM, 1536 B). `modbus_task` ma dziś ramkę 344 B (`.su`); głębokości wywołań printf nie zmierzono.
-       - Dlatego dekodowanie wprost z ramki do puli, bez `regs[]` na stosie: stos rośnie tylko o 64 B.
-       - Przed zmianą warto dodać do linii „[MB] Stats” zapas stosu (`uxTaskGetStackHighWaterMark`) i zmierzyć go na płytce 2.
-     - **Co się zmienia w kodzie.** Duża część `telemetry.c` i ścieżka odczytu w `ModbusTask.c`:
-       - `ValMask` i `confirm[]` znikają na rzecz map bitów puli;
-       - round-robin publikowania idzie po indeksie puli;
-       - parser sprawdza sumę slotów; za duża suma odrzuca cały config, jak za dużo linii;
-       - `cmd/write` i harmonogram bez zmian;
-       - blokada `TELEM_LOCK` przy kopiowaniu 60 rejestrów trwa ok. 20 µs.
-     - **Koszt i ryzyko.** Flash ok. 0,6–1 KB. Ryzyko średnie, bo przebudowa dotyczy serca publikowania. Pomagają istniejące 26 testów telemetrii; trzeba dodać testy puli, długiej linii i przepełnienia puli. Na sprzęcie potrzebny odczyt bloku ok. 60 rejestrów: MR-DI-4/MR-RO-4 tego nie mają, więc pełny test dopiero na falowniku na strychu.
-     - **Odrzucone:** podniesienie `MODBUS_MAX_REGS` bez puli. 60 rejestrów × 4 B × 64 linie to ok. 15 KB RAM.
-     - **Decyzja:** czeka na akceptację. Pilne dopiero przed uruchomieniem bramki „strych”. Proponowana kolejność: najpierw pomiar stosu (mała zmiana), potem pula.
 6. **`modbus_timeout_ms` dla wolnych falowników: sprawdzone, bez zmian w kodzie.**
    - Zakres to 10–5000 ms (domyślnie 500), więc 300 ms jest dozwolone.
    - Do limitu firmware sam dolicza czas przesyłu zapytania i odpowiedzi przy danej prędkości: 125 B przy 9600 bodach to ok. 130 ms.
@@ -201,7 +166,7 @@ Punkt wyjścia: build 16d861e, flash 111,5 KB z 124 KB slotu (ok. 12 KB wolne do
      - Bilans: CCM 96,6% → 71,6% (−2048 B), flash +132 B, RAM bez zmian.
      - Przy okazji poprawka w `tftp_client.c`: blok, który przyszedł po timeoucie, zwalniał stan transferu drugi raz.
      - Manager (`manager/`, `docs/manager.md`) sprawdza dziś limit 2048 B; po wgraniu tego firmware można go podnieść do 8192 B.
-   - **Limit 64 linii:** każda linia więcej to ok. 60 B RAM (`TelemLine`, `ModbusSlaveConfig`, harmonogram, liczniki), więc podniesienie limitu się nie mieści. Pula rejestrów (punkt 5) tu nie pomoże: linii MR-RO-4 nie da się łączyć, bo różnią się typem (zob. wynik badania w punkcie 5).
+   - **Limit 64 linii:** każda linia więcej to ok. 60 B RAM (`TelemLine`, `ModbusSlaveConfig`, harmonogram, liczniki), więc podniesienie limitu się nie mieści. Pomoże dopiero pula rejestrów (punkt 5), która pozwoli łączyć linie.
 
 Uzasadnienie kolejności: 1 i 2 są tanie i potrzebne przed przejściem na prefiksy z nazwą linii. 7 (wariant A) warto zrobić zaraz po nich, przed uruchomieniem F2, bo F2 ma tylko ok. 100–150 B zapasu. 3 odblokowuje Thesslę. 4 czeka, aż pojawi się urządzenie z float. 5 to badanie z największym ryzykiem dla RAM.
 

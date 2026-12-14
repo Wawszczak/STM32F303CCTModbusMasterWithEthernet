@@ -1,0 +1,8 @@
+{# needs: load (busload.BusLoad) #}
+<div class="loadbar {{ load.level }}" title="{{ '%.1f' % load.pct }} %"><span style="width: {{ [load.pct, 100] | min }}%"></span><i style="left:80%"></i><i style="left:90%"></i></div>
+<p class="loadsum"><b class="lvl {{ load.level }}">{{ '%.0f' % load.pct }} %</b>
+  · {{ '%.1f' % load.polls_per_s }} polls/s
+  · <span class="{{ 'lvl error' if load.lines > 64 else '' }}">{{ load.lines }}/64 lines</span>
+  {% set lim = size_limit if size_limit is defined else 2048 %}· {{ load.size }}{% if lim %}/{{ lim }}{% endif %} B</p>
+{% for p in load.problems %}<p class="lvl error small">{{ p }}</p>{% endfor %}
+{% for p in load.notes %}<p class="lvl warn small">{{ p }}</p>{% endfor %}

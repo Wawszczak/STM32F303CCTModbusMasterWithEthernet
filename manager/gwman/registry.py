@@ -19,6 +19,8 @@ from . import cfgfile
 from .logs import Entry
 
 HOST_RE = re.compile(r"^stm32-([0-9A-Fa-f]{12})$")
+SILENT_RE = re.compile(r"^\[MB\] Slave (\d+) fc(\d+) reg (\d+) silent")
+AGAIN_RE = re.compile(r"^\[MB\] Slave (\d+) answering again")
 UPTIME_RE = re.compile(r"^\[(\d+)\.(\d{3})\] ")
 LINE_FACTS = [
     (re.compile(r"\[BOOT\] Firmware: (.+?) \(built (.+)\)$"), ("version", "built")),
@@ -56,6 +58,7 @@ class Gateway:
     config_summary: str = ""
     mqtt_status: str = ""               # online / offline, from <prefix>/status
     mqtt_status_at: str = ""
+    silent: list = field(default_factory=list)   # "slave fcN reg R" lines that stopped answering
     extra: dict = field(default_factory=dict)
 
     @property
@@ -149,7 +152,15 @@ class Registry:
             self._set(g, ip=e.ip, last_seen=e.received.isoformat(timespec="seconds"))
             up = UPTIME_RE.match(e.msg)
             body = e.msg[up.end():] if up else e.msg
+            sm, am = SILENT_RE.match(body), AGAIN_RE.match(body)
+            if sm:
+                key = f"{sm.group(1)} fc{sm.group(2)} reg {sm.group(3)}"
+                if key not in g.silent:
+                    self._set(g, silent=g.silent + [key])
+            elif am:
+                self._set(g, silent=[k for k in g.silent if k.split()[0] != am.group(1)])
             if up and body.startswith("[BOOT] RST"):
+                self._set(g, silent=[])
                 ms = int(up.group(1)) * 1000 + int(up.group(2))
                 self._set(g, booted_at=(e.received - dt.timedelta(milliseconds=ms))
                           .isoformat(timespec="seconds"))

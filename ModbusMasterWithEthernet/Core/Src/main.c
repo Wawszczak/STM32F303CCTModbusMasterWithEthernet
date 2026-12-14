@@ -24,6 +24,7 @@
 /* USER CODE BEGIN Includes */
 #include "logbuf.h"
 #include "nettask.h"
+#include "status_led.h"
 #include "FreeRTOS.h"
 #include "task.h"
 #include <stdio.h>
@@ -65,6 +66,7 @@ const osThreadAttr_t defaultTask_attributes = {
   .priority = (osPriority_t) osPriorityNormal,
 };
 /* USER CODE BEGIN PV */
+volatile LedMode gLedMode = LED_BLINK;
 
 /* USER CODE END PV */
 
@@ -588,13 +590,19 @@ void StartDefaultTask(void *argument)
   /* USER CODE BEGIN 5 */
   extern IWDG_HandleTypeDef hiwdg;
   uint32_t tick = 0;
+  uint32_t sos_start = 0;
+  bool sos = false;
   for(;;)
   {
     HAL_IWDG_Refresh(&hiwdg);
 
     HAL_GPIO_TogglePin(WDI_GPIO_Port, WDI_Pin);   /* edge every 100 ms — well inside SP706 1.6 s WDT */
 
-    if (tick % 5 == 0)
+    if (gLedMode == LED_SOS) {                    /* fault signal, see status_led.h */
+      if (!sos) { sos = true; sos_start = HAL_GetTick(); }
+      HAL_GPIO_WritePin(GreenLed_GPIO_Port, GreenLed_Pin,
+                        led_sos_on(HAL_GetTick() - sos_start) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+    } else if (tick % 5 == 0)
       HAL_GPIO_TogglePin(GreenLed_GPIO_Port, GreenLed_Pin);  /* LED 500 ms */
 
     osDelay(100);

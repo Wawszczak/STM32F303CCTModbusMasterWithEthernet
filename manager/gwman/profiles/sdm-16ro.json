@@ -1,0 +1,49 @@
+{
+  "name": "SDM-16RO (16 relay outputs)",
+  "note": "Outputs 1-16 in coils 816-831.",
+  "response_ms": 6,
+  "reads": [
+    {
+      "label": "Outputs 1-8",
+      "fc": 1,
+      "addr": 816,
+      "count": 8
+    },
+    {
+      "label": "Outputs 9-16",
+      "fc": 1,
+      "addr": 824,
+      "count": 8
+    },
+    {
+      "label": "Outputs 1-16",
+      "fc": 1,
+      "addr": 816,
+      "count": 16
+    }
+  ],
+  "outputs": [
+    {
+      "label": "outputs 1-16 (coils 816-831)",
+      "fc": 5,
+      "addr": 816,
+      "count": 16
+    }
+  ],
+  "lines": [
+    {
+      "fc": 1,
+      "addr": 816,
+      "count": 8,
+      "interval": "2s",
+      "comment": "outputs 1-8"
+    },
+    {
+      "fc": 1,
+      "addr": 824,
+      "count": 8,
+      "interval": "2s",
+      "comment": "outputs 9-16"
+    }
+  ]
+}

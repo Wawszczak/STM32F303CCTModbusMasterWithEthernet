@@ -1,0 +1,105 @@
+{
+  "name": "F&F MR-RO-4 (4 relays)",
+  "note": "Relay state in holding registers 16/32/48/64 (and coils 0-3); counters as 32-bit values after each state register.",
+  "response_ms": 6,
+  "reads": [
+    {
+      "label": "Relay 1 state",
+      "fc": 3,
+      "addr": 16,
+      "count": 1
+    },
+    {
+      "label": "Relay 2 state",
+      "fc": 3,
+      "addr": 32,
+      "count": 1
+    },
+    {
+      "label": "Relay 3 state",
+      "fc": 3,
+      "addr": 48,
+      "count": 1
+    },
+    {
+      "label": "Relay 4 state",
+      "fc": 3,
+      "addr": 64,
+      "count": 1
+    },
+    {
+      "label": "Relay 1 state + counters",
+      "fc": 3,
+      "addr": 16,
+      "count": 8
+    },
+    {
+      "label": "Relays 1-4 (coils)",
+      "fc": 1,
+      "addr": 0,
+      "count": 4
+    }
+  ],
+  "outputs": [
+    {
+      "label": "relays (coils 0-3)",
+      "fc": 5,
+      "addr": 0,
+      "count": 4
+    },
+    {
+      "label": "relay 1",
+      "fc": 6,
+      "addr": 16,
+      "count": 1
+    },
+    {
+      "label": "relay 2",
+      "fc": 6,
+      "addr": 32,
+      "count": 1
+    },
+    {
+      "label": "relay 3",
+      "fc": 6,
+      "addr": 48,
+      "count": 1
+    },
+    {
+      "label": "relay 4",
+      "fc": 6,
+      "addr": 64,
+      "count": 1
+    }
+  ],
+  "lines": [
+    {
+      "fc": 3,
+      "addr": 16,
+      "count": 1,
+      "interval": "2s",
+      "comment": "relay 1 state"
+    },
+    {
+      "fc": 3,
+      "addr": 32,
+      "count": 1,
+      "interval": "2s",
+      "comment": "relay 2 state"
+    },
+    {
+      "fc": 3,
+      "addr": 48,
+      "count": 1,
+      "interval": "2s",
+      "comment": "relay 3 state"
+    },
+    {
+      "fc": 3,
+      "addr": 64,
+      "count": 1,
+      "interval": "2s",
+      "comment": "relay 4 state"
+    }
+  ]
+}

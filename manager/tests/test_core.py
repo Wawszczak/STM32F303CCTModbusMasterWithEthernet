@@ -34,7 +34,7 @@ def test_cfg_errors():
     c = cfgfile.GatewayConfig(mqtt_broker="broker.local", modbus_baud=12345, modbus_parity="X")
     c.slaves.append(cfgfile.SlaveLine(300, 3, 0, 1))
     e = " ".join(c.errors())
-    assert "mqtt_broker" in e and "modbus_baud" in e and "modbus_parity" in e and "bad line" in e
+    assert "mqtt_broker" in e and "modbus_baud" in e and "modbus_parity" in e and "slave id 1-247" in e
 
 
 def test_mac_names():

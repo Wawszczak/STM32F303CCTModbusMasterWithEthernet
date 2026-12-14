@@ -1,5 +1,7 @@
 # Koncepcja automatyzacji: build → flash → test (HIL)
 
+> **Wersja archiwalna (polska), stan na 2026-12-14.** Nie jest już aktualizowana. Aktualna dokumentacja: [../build-and-test-automation.md](../build-and-test-automation.md) (English).
+
 Projekt: `ModbusMasterWithEthernet` (STM32F303CCT6 + KSZ8851SNL, FreeRTOS, LwIP, MQTT, Modbus RTU)
 Status: propozycja, wersja 0.1, 2026-12-10
 Klasyfikacja: wewnętrzna. Dokument nie zawiera danych klientów ani poświadczeń.
@@ -179,7 +181,7 @@ Otwarte, do decyzji:
 - Przy burzy powyżej ok. 4 600 ramek/s rx_task (priorytet 24) nie blokuje się, więc zadania o priorytecie 2–3 (Modbus, MQTT) stoją przez czas burzy. Watchdogi są bezpieczne, bo defaultTask ma ten sam priorytet. Możliwe środki: szybsze SPI (preskaler 2 → 18 MHz, ok. 2,6× większa przepustowość), budżet ramek na jedno obudzenie rx_task z `osDelay(1)`, albo podniesienie priorytetów NetTask/ModbusTask.
 
 Uwagi otwarte (nie poprawione):
-- `device_config.h`: `DEFAULT_TFTP_SERVER_IP "192.0.2.10"` to adres zaszyty w firmware jako fallback, gdy brak opcji 66 DHCP. Jest to sprzeczne z zasadą „cała konfiguracja z TFTP/DHCP”. Do decyzji: usunąć fallback czy zostawić.
+- ~~`device_config.h`: `DEFAULT_TFTP_SERVER_IP` to adres zaszyty w firmware jako fallback, gdy brak opcji 66 DHCP~~: usunięte. Bez opcji 66 zielona dioda statusu nadaje SOS (`...---...`, kropka 200 ms, kreska 600 ms) 3 razy z 3 s przerwy przed każdym, razem ok. 25 s, potem bramka robi reset i pyta DHCP od nowa. Wzorzec jest w `status_led.h`, test hosta `test_status_led`. Adres można podać tylko przy budowaniu: `-DDEFAULT_TFTP_SERVER_IP=\"x.x.x.x\"`.
 - ~~`ModbusTask.c`: odpowiedź wyjątku (5 B) jest raportowana jako timeout~~: poprawione w 5b (odbiór z wykrywaniem ciszy na linii).
 - `ksz_tx_frame`: brak sprawdzenia wolnego miejsca w TXQ (TXMIR, krok 1 przewodnika).
 - RAM 95 %: 8 KB CCMRAM jest nieużywane i można tam przenieść np. stosy tasków.
@@ -188,7 +190,7 @@ Uwagi otwarte (nie poprawione):
 
 Wyliczone z parametrów w kodzie, jeszcze nie zmierzone na sprzęcie. Czas odpowiedzi slave'a (t_s) zależy od urządzenia: przyjęto 3 ms (typowo) i 10 ms (wolne liczniki).
 
-**Limity konfiguracji** (`device_config.h`, `config_parser.c`): do 48 linii `slave=` (MODBUS_MAX_SLAVES; do 2026-12-11 było 16), każda czyta do 8 kolejnych rejestrów (MODBUS_MAX_REGS) albo, od 2026-12-14, do 32 cewek lub wejść dyskretnych (MODBUS_MAX_BITS; wcześniej też 8). To razem **maks. 384 rejestry**. Ten sam adres slave'a może wystąpić w kilku liniach, z różnymi zakresami. Plik konfiguracyjny może mieć do 2048 B (CONFIG_FILE_MAX; od 2026-12-14 8192 B, bo plik jest parsowany w trakcie pobierania, zob. `docs/roadmapa.md`, backlog firmware, punkt 7). Większy plik, więcej niż 48 linii `slave=` albo linia dłuższa niż 127 znaków to błąd w logu UART. Przy dwóch pierwszych urządzenie się restartuje, a za długa linia jest pomijana. Wcześniej plik powyżej 1024 B był po cichu obcinany. Tabela poniżej liczy jeszcze dla 16 linii.
+**Limity konfiguracji** (`device_config.h`, `config_parser.c`): do 48 linii `slave=` (MODBUS_MAX_SLAVES; do 2026-12-11 było 16), każda czyta do 8 kolejnych rejestrów lub cewek (MODBUS_MAX_REGS). To razem **maks. 384 rejestry**. Ten sam adres slave'a może wystąpić w kilku liniach, z różnymi zakresami. Plik konfiguracyjny może mieć do 2048 B (CONFIG_FILE_MAX; od 2026-12-14 8192 B, bo plik jest parsowany w trakcie pobierania, zob. `docs/roadmapa.md`, backlog firmware, punkt 7). Większy plik, więcej niż 48 linii `slave=` albo linia dłuższa niż 127 znaków to błąd w logu UART. Przy dwóch pierwszych urządzenie się restartuje, a za długa linia jest pomijana. Wcześniej plik powyżej 1024 B był po cichu obcinany. Tabela poniżej liczy jeszcze dla 16 linii.
 
 **Czas cyklu RS-485** (USART1 115200 8N1, 86,8 µs/znak; `ModbusTask.c`): jedno odpytanie to zapytanie 8 B (0,7 ms), potem max(2 ms opóźnienia, t_s), potem odpowiedź 5+2N B, potem stałe 10 ms przerwy (MODBUS_POLL_DELAY). Linie są odpytywane po kolei.
 
@@ -453,12 +455,10 @@ Liczniki MR-RO-4 (liczba włączeń, czas włączenia) to liczby 32-bit zapisane
 | `int16` | 1 | — | −32768…32767 |
 | `uint32` / `int32` | 2 | starsze słowo w pierwszym rejestrze | 0…4294967295 / ze znakiem |
 | `uint32_swap` / `int32_swap` | 2 | młodsze słowo w pierwszym rejestrze | jw. |
-| `float32` / `float32_swap` (od 2026-12-14) | 2 | starsze / młodsze słowo w pierwszym rejestrze | do 3 miejsc po przecinku bez końcowych zer (`21.5`, `-0.125`); od 1e9 w górę i poniżej 0,001 notacja wykładnicza (`1.235e12`); `nan`, `inf`, `-inf` |
 
 - Typy działają tylko dla FC3/FC4. Cewki i wejścia dyskretne są bitami.
 - Dla typów 32-bit liczba rejestrów musi być parzysta. Każda wartość ma jeden temat, nazwany numerem jej pierwszego rejestru.
 - Strefa nieczułości dla typów 32-bit jest liczona na całej wartości 32-bit. Zmiana dowolnego z dwóch słów wysyła wartość ponownie.
-- Dla `float32` strefa nieczułości jest w jednostkach wartości i może być ułamkiem, np. `slave=30,4,0,4,0.5,,float32`. Firmware trzyma ją z dokładnością ok. 3 cyfr znaczących (bfloat16). Zmiana na NaN albo z NaN jest zawsze publikowana.
 - Rejestrów czytanych tylko jako część wartości 32-bit nie da się zapisać: komenda `/set` jest odrzucana z komunikatem „register is part of a 32-bit value”. Rejestr czytany też przez linię 16-bit da się zapisać.
 
 Przykład dla jednego przekaźnika MR-RO-4 (stan w rejestrze 16, liczniki w 18–23):

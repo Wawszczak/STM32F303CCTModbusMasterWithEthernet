@@ -1,0 +1,23 @@
+{
+  "name": "F&F MR-DI-4 (4 inputs)",
+  "note": "Inputs 1-4 in holding registers 16-19 (1 = on). Needs a gap of at least 10 ms between requests.",
+  "response_ms": 6,
+  "reads": [
+    {
+      "label": "Inputs 1-4",
+      "fc": 3,
+      "addr": 16,
+      "count": 4
+    }
+  ],
+  "outputs": [],
+  "lines": [
+    {
+      "fc": 3,
+      "addr": 16,
+      "count": 4,
+      "interval": "100ms",
+      "comment": "inputs 1-4"
+    }
+  ]
+}
