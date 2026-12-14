@@ -40,3 +40,11 @@ bootloader/build/
 manager/.venv/
 manager/**/__pycache__/
 manager/.pytest_cache/
+
+# old Arduino-board project: kept on disk, not part of the product
+ArduinoBoardSTM32F030CCT6/
+
+# local captures and reference material (not ours to publish)
+dump*.txt
+KSZ8851-step-by-step.pdf
+ModbusMasterWithEthernet/BuildOs/
