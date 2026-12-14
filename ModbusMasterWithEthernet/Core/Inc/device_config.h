@@ -13,13 +13,12 @@
 #define MQTT_TOPIC_MAXLEN   64
 
 /*
- * Compile-time TFTP server fallback.
- * Used when DHCP option 66 is not delivered by the DHCP server.
- * Override by adding -DDEFAULT_TFTP_SERVER_IP=\"x.x.x.x\" to compiler flags.
+ * The TFTP server comes from DHCP option 66. There is no built-in fallback
+ * address: without option 66 the status LED shows SOS three times
+ * (status_led.h), then the gateway resets (DHCP again).
+ * A build for a network without option 66 can still name one with
+ * -DDEFAULT_TFTP_SERVER_IP=\"x.x.x.x\" in the compiler flags.
  */
-#ifndef DEFAULT_TFTP_SERVER_IP
-#define DEFAULT_TFTP_SERVER_IP  "192.0.2.10"
-#endif
 
 /* How the registers of a line are published (slave= 7th field). The 32-bit
  * types take two registers per value, named after the openHAB Modbus binding:

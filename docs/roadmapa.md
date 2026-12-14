@@ -78,7 +78,7 @@ openHAB jest dla domowników. Administrator potrzebuje osobnego narzędzia.
 
 - **Wydanie open source:**
   - licencja (`LICENSE`);
-  - usunięcie domowych wartości domyślnych, np. `DEFAULT_TFTP_SERVER_IP`;
+  - ~~usunięcie domowych wartości domyślnych, np. `DEFAULT_TFTP_SERVER_IP`~~: zrobione, serwer TFTP tylko z opcji 66 DHCP;
   - bez dokumentacji producentów w repozytorium.
 - **Bezpieczeństwo:**
   - użytkownik i hasło MQTT w konfigu (dziś broker jest bez uwierzytelniania);

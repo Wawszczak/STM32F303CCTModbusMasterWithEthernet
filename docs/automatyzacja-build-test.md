@@ -179,7 +179,7 @@ Otwarte, do decyzji:
 - Przy burzy powyżej ok. 4 600 ramek/s rx_task (priorytet 24) nie blokuje się, więc zadania o priorytecie 2–3 (Modbus, MQTT) stoją przez czas burzy. Watchdogi są bezpieczne, bo defaultTask ma ten sam priorytet. Możliwe środki: szybsze SPI (preskaler 2 → 18 MHz, ok. 2,6× większa przepustowość), budżet ramek na jedno obudzenie rx_task z `osDelay(1)`, albo podniesienie priorytetów NetTask/ModbusTask.
 
 Uwagi otwarte (nie poprawione):
-- `device_config.h`: `DEFAULT_TFTP_SERVER_IP "192.0.2.10"` to adres zaszyty w firmware jako fallback, gdy brak opcji 66 DHCP. Jest to sprzeczne z zasadą „cała konfiguracja z TFTP/DHCP”. Do decyzji: usunąć fallback czy zostawić.
+- ~~`device_config.h`: `DEFAULT_TFTP_SERVER_IP` to adres zaszyty w firmware jako fallback, gdy brak opcji 66 DHCP~~: usunięte. Bez opcji 66 zielona dioda statusu nadaje SOS (`...---...`, kropka 200 ms, kreska 600 ms) 3 razy z 3 s przerwy przed każdym, razem ok. 25 s, potem bramka robi reset i pyta DHCP od nowa. Wzorzec jest w `status_led.h`, test hosta `test_status_led`. Adres można podać tylko przy budowaniu: `-DDEFAULT_TFTP_SERVER_IP=\"x.x.x.x\"`.
 - ~~`ModbusTask.c`: odpowiedź wyjątku (5 B) jest raportowana jako timeout~~: poprawione w 5b (odbiór z wykrywaniem ciszy na linii).
 - `ksz_tx_frame`: brak sprawdzenia wolnego miejsca w TXQ (TXMIR, krok 1 przewodnika).
 - RAM 95 %: 8 KB CCMRAM jest nieużywane i można tam przenieść np. stosy tasków.
