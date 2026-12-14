@@ -5,7 +5,10 @@
 #include <stdint.h>
 
 #define MODBUS_MAX_SLAVES   64   /* slave= lines, not devices: one device often needs several */
-#define MODBUS_MAX_REGS      8
+#define MODBUS_MAX_REGS      8   /* FC3/FC4 registers per slave= line */
+#define MODBUS_MAX_BITS     32   /* FC1/FC2 coils / inputs per slave= line: kept packed,
+                                 * 16 per register slot, so they fit in MODBUS_MAX_REGS */
+_Static_assert((MODBUS_MAX_BITS + 15) / 16 <= MODBUS_MAX_REGS, "packed bits fit the register slots");
 #define CONFIG_FILE_MAX   8192   /* bytes; a larger config file is refused, not cut short.
                                  * Parsed as it arrives (config_stream_*): costs no RAM */
 
@@ -36,6 +39,18 @@ typedef enum {
 static inline uint8_t mb_type_width(uint8_t type)   /* registers per value */
 {
     return (type >= MB_TYPE_UINT32) ? 2u : 1u;
+}
+
+/* FC1/FC2: coils / discrete inputs, one bit per value */
+static inline int mb_is_bits(uint8_t function)
+{
+    return function == 1u || function == 2u;
+}
+
+/* Largest reg_count a slave= line may have for this function */
+static inline uint8_t mb_max_count(uint8_t function)
+{
+    return mb_is_bits(function) ? MODBUS_MAX_BITS : MODBUS_MAX_REGS;
 }
 
 typedef struct {

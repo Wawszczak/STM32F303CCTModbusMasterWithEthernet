@@ -71,11 +71,30 @@ static void invalid_slave_id_and_count_rejected(void)
         "slave=248,3,0,1\n"     /* id > 247 */
         "slave=1,3,0,0\n"       /* count 0 */
         "slave=1,3,0,9\n"       /* count > MODBUS_MAX_REGS */
+        "slave=1,4,0,9\n"       /* the same for input registers */
+        "slave=1,1,0,33\n"      /* count > MODBUS_MAX_BITS */
+        "slave=1,2,0,33\n"
         "slave=1,3,0\n"         /* too few fields */
         "slave=5,3,0,2\n";      /* the only valid one */
     CHECK_EQ(parse(s, &c), 0);
     CHECK_EQ(c.slave_count, 1);
     CHECK_EQ(c.slaves[0].id, 5);
+}
+
+/* Coils / discrete inputs go up to MODBUS_MAX_BITS (Thessla: 11 and 12) */
+static void long_bit_lines_accepted(void)
+{
+    DeviceConfig c;
+    const char *s =
+        "mqtt_broker=1.2.3.4\n"
+        "slave=10,1,0,11\n"
+        "slave=10,2,100,12\n"
+        "slave=11,1,0,32\n";
+    CHECK_EQ(parse(s, &c), 0);
+    CHECK_EQ(c.slave_count, 3);
+    CHECK_EQ(c.slaves[0].reg_count, 11);
+    CHECK_EQ(c.slaves[1].reg_count, 12);
+    CHECK_EQ(c.slaves[2].reg_count, 32);
 }
 
 /* ModbusTask only polls (read functions 1-4) and calls
@@ -588,5 +607,6 @@ int main(void)
     RUN(stream_overlong_line_skipped);
     RUN(stream_file_too_large_refused);
     RUN(stream_begin_resets);
+    RUN(long_bit_lines_accepted);
     TEST_MAIN_END();
 }

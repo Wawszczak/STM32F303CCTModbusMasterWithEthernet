@@ -124,7 +124,7 @@ static bool parse_slave(char *val, ModbusSlaveConfig *sl) {
     /* Only read functions 1-4: ModbusTask polls with no write buffer, so a
      * write function here would send garbage write frames to the slave. */
     if (id < 1u || id > 247u || func < 1u || func > 4u ||
-        count < 1u || count > MODBUS_MAX_REGS || start + count - 1u > 0xFFFFu ||
+        count < 1u || count > mb_max_count((uint8_t)func) || start + count - 1u > 0xFFFFu ||
         deadband > 0xFFFFu)
         return false;
     /* coils / discrete inputs are bits; a 32-bit value needs whole register pairs */

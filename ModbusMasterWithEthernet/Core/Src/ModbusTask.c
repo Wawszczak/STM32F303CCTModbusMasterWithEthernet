@@ -359,8 +359,10 @@ static void modbus_task(void *arg) {
     uint8_t rx_frame[64];
     static PollSched sched;                       /* RAM, not this stack */
     static uint16_t  fails[MODBUS_MAX_SLAVES];    /* consecutive failures per line */
-    static uint8_t   confirm[MODBUS_MAX_SLAVES];  /* written regs to publish after the read-back */
-    _Static_assert(MODBUS_MAX_REGS <= 8, "confirm[] holds one bit per register");
+    /* written regs/coils to publish after the read-back; CCM: CPU-only data */
+    static uint32_t  confirm[MODBUS_MAX_SLAVES] CCM_BSS;
+    _Static_assert(MODBUS_MAX_REGS <= 32 && MODBUS_MAX_BITS <= 32,
+                   "confirm[] holds one bit per register / coil");
 
     /* Silence between two requests: the configured gap, never below t3.5. */
     uint32_t gap_us = cfg->modbus_poll_delay_ms * 1000u;
@@ -418,7 +420,7 @@ static void modbus_task(void *arg) {
             unsigned shown = (w.function == 5u) ? (w.value ? 1u : 0u) : w.value;
             if (done) {
                 n_wr_ok++;
-                confirm[w.line] |= (uint8_t)(1u << w.reg);
+                confirm[w.line] |= (uint32_t)1u << w.reg;
                 sched_poke(&sched, w.line, xTaskGetTickCount());
                 printf("[MB] Write slave %u %s %u = %u: OK%s\n", w.id, table, w.address, shown,
                        attempt > 1u ? " (retried)" : "");
@@ -466,17 +468,15 @@ static void modbus_task(void *arg) {
             TickType_t t_end = xTaskGetTickCount();
             const char *err = NULL;
             if (r == MB_OK) {
+                /* FC1/FC2: the bits stay packed, 16 per entry (telem_update) */
                 uint16_t regs[MODBUS_MAX_REGS] = {0};
                 modbus_processReply(rx_frame, got, &pkt, regs);
-                if (pkt.successful_requests > 0u && sl->function <= 2u) {
-                    uint16_t packed[(MODBUS_MAX_REGS + 15u) / 16u];   /* one coil per value */
-                    memcpy(packed, regs, sizeof(packed));
-                    modbus_unpackBits(packed, regs, sl->reg_count);
-                }
                 if (pkt.successful_requests > 0u) {
-                    telem_update(line, regs, sl->reg_count);
+                    uint8_t n = mb_is_bits(sl->function) ? (uint8_t)((sl->reg_count + 15u) / 16u)
+                                                         : sl->reg_count;
+                    telem_update(line, regs, n);
                     for (uint8_t i = 0; confirm[line] && i < sl->reg_count; i++)
-                        if (confirm[line] & (1u << i)) telem_mark_dirty(line, i);
+                        if (confirm[line] & ((uint32_t)1u << i)) telem_mark_dirty(line, i);
                     confirm[line] = 0;
                     n_ok++;
                 } else {

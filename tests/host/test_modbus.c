@@ -106,6 +106,21 @@ static void fc01_nine_coils_two_bytes(void)
     CHECK_EQ(regs[0], 0x01A5);
 }
 
+/* 32 coils: 4 data bytes, packed into two entries low byte first */
+static void fc01_thirty_two_coils_packed_in_two_entries(void)
+{
+    Packet p = {0};
+    uint16_t regs[8] = {0};
+    modbus_constructPacket(&p, 9, READ_COIL_STATUS, 0, 32);
+    uint8_t r[16] = {0x09, 0x01, 0x04, 0x11, 0x22, 0x33, 0x84};
+    uint8_t n = add_crc(r, 7);
+    modbus_processReply(r, n, &p, regs);
+    CHECK_EQ(p.successful_requests, 1);
+    CHECK_EQ(regs[0], 0x2211);
+    CHECK_EQ(regs[1], 0x8433);
+    CHECK_EQ(regs[2], 0);
+}
+
 static void fc15_ten_coils_frame(void)
 {
     Packet p = {0};
@@ -262,6 +277,7 @@ int main(void)
     RUN(fc03_reply_parsed);
     RUN(fc01_reply_parsed);
     RUN(fc01_nine_coils_two_bytes);
+    RUN(fc01_thirty_two_coils_packed_in_two_entries);
     RUN(fc01_eight_coils_unpacked_one_per_value);
     RUN(unpack_bits_across_words);
     RUN(fc15_ten_coils_frame);

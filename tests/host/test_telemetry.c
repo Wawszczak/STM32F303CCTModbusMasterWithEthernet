@@ -340,6 +340,74 @@ static void mark_dirty_counts_values_not_registers(void)
     CHECK_STR(log_[2].topic, "plant/dev1/1/holding/2");
 }
 
+/* FC1/FC2 lines: bits packed 16 per entry, as modbus_processReply() leaves
+ * them; one topic per coil (Thessla: blocks of 11 and 12 bits). */
+static void coil_line_of_12_bits_one_topic_per_coil(void)
+{
+    setup(1, 12);
+    cfg.slaves[0].function = 1; cfg.slaves[0].start_reg = 40;
+    uint16_t packed = 0x0A05;                 /* coils 0, 2, 9, 11 on */
+    telem_update(0, &packed, 1);
+    CHECK_EQ(telem_publish_pending(fake_publish, NULL), 12);
+    for (int i = 0; i < 12; i++) {
+        char t[TELEM_TOPIC_MAX];
+        snprintf(t, sizeof t, "plant/dev1/1/coil/%d", 40 + i);
+        CHECK_STR(log_[i].topic, t);
+        CHECK_STR(log_[i].payload, (i == 0 || i == 2 || i == 9 || i == 11) ? "1" : "0");
+    }
+    packed = 0x0205;                          /* coil 11 off */
+    telem_update(0, &packed, 1);
+    CHECK_EQ(telem_publish_pending(fake_publish, NULL), 1);
+    CHECK_STR(log_[12].topic, "plant/dev1/1/coil/51");
+    CHECK_STR(log_[12].payload, "0");
+    telem_update(0, &packed, 1);              /* unchanged: nothing */
+    CHECK(!telem_has_pending());
+}
+
+static void discrete_line_of_32_bits(void)
+{
+    setup(1, 32);
+    cfg.slaves[0].function = 2; cfg.slaves[0].deadband = 5;   /* never applies to bits */
+    uint16_t packed[2] = {0x8000, 0x0010};    /* inputs 15 and 20 on */
+    telem_update(0, packed, 2);
+    CHECK_EQ(telem_publish_pending(fake_publish, NULL), 32);
+    CHECK_STR(log_[15].payload, "1");
+    CHECK_STR(log_[20].payload, "1");
+    CHECK_STR(log_[31].topic, "plant/dev1/1/discrete/31");
+    CHECK_STR(log_[31].payload, "0");
+    packed[1] = 0x8010;                       /* input 31 on: the top bit of the mask */
+    telem_update(0, packed, 2);
+    CHECK_EQ(telem_publish_pending(fake_publish, NULL), 1);
+    CHECK_STR(log_[32].topic, "plant/dev1/1/discrete/31");
+    CHECK_STR(log_[32].payload, "1");
+    telem_mark_dirty(0, 32);                  /* past the line: ignored */
+    CHECK(!telem_has_pending());
+    telem_mark_dirty(0, 20);                  /* after a write: read-back confirmed */
+    CHECK_EQ(telem_publish_pending(fake_publish, NULL), 1);
+    CHECK_EQ(log_[33].reg, 20);
+    CHECK_STR(log_[33].payload, "1");
+}
+
+/* A refused message in the middle of a long bit line resumes there, and a bit
+ * that flips back meanwhile is not sent twice. */
+static void bit_line_retry_resumes_and_sends_latest(void)
+{
+    setup(1, 20);
+    cfg.slaves[0].function = 1;
+    uint16_t packed[2] = {0xFFFF, 0x000F};
+    telem_update(0, packed, 2);
+    slots = 7;
+    CHECK_EQ(telem_publish_pending(fake_publish, NULL), 7);
+    packed[0] = 0xFF7F;                       /* coil 7 (unsent) goes off */
+    telem_update(0, packed, 2);
+    slots = 100;
+    CHECK_EQ(telem_publish_pending(fake_publish, NULL), 13);
+    CHECK_EQ(log_[7].reg, 7);
+    CHECK_STR(log_[7].payload, "0");
+    CHECK_EQ(log_[19].reg, 19);
+    CHECK(!telem_has_pending());
+}
+
 int main(void)
 {
     RUN(one_topic_per_register_with_plain_number);
@@ -361,5 +429,8 @@ int main(void)
     RUN(change_in_one_word_republishes_the_value);
     RUN(deadband_on_32bit_values);
     RUN(mark_dirty_counts_values_not_registers);
+    RUN(coil_line_of_12_bits_one_topic_per_coil);
+    RUN(discrete_line_of_32_bits);
+    RUN(bit_line_retry_resumes_and_sends_latest);
     TEST_MAIN_END();
 }

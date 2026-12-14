@@ -35,7 +35,8 @@
  *                             the time the frames themselves take on the wire
  *       out-of-range or malformed values are logged and the default is kept
  *   slave=<id>,<func>,<start_reg>,<reg_count>[,<deadband>[,<interval>[,<type>]]]
- *       id 1-247, func 1-4 (read functions only), reg_count 1-MODBUS_MAX_REGS,
+ *       id 1-247, func 1-4 (read functions only), reg_count 1-MODBUS_MAX_REGS
+ *       (FC3/FC4 registers) or 1-MODBUS_MAX_BITS (FC1/FC2 coils / inputs),
  *       start_reg + reg_count - 1 <= 65535; invalid lines are skipped.
  *       deadband 0-65535 (default 0, FC3/FC4 only): a register is published
  *       when it differs from the last published value by >= deadband

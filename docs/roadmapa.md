@@ -127,6 +127,13 @@ Punkt wyjścia: build 16d861e, flash 111,5 KB z 124 KB slotu (ok. 12 KB wolne do
    - Bity pakowane w istniejących `values[8]`/`published[8]` linii (128 bitów miejsca), więc tablice telemetrii nie rosną. Limit to 32 bity na linię, czyli szerokość maski `ValMask`.
    - Do przebudowy: `confirm[]` w `ModbusTask.c` (dziś 1 bajt = 8 bitów na linię). Przy 32 bitach kosztuje to +192 B RAM. Wariant bez kosztu RAM: przenieść go do wolnego miejsca w `TelemLine`, ale wtedy limit to 24 bity.
    - Koszt: flash ok. 0,3–0,5 KB, RAM 0–192 B.
+   - **Stan 2026-12-14: zrobione na branchu `fw-backlog-3-5`,** testy hosta i build gotowe, czeka na sprawdzenie na płytce 2.
+     - FC1/FC2: `reg_count` 1–32 (`MODBUS_MAX_BITS`); FC3/FC4 bez zmian, 1–8.
+     - Bity trzymane spakowane, 16 na słowo, w istniejących `values[]`/`published[]`; `ModbusTask` nie rozpakowuje ich już do `regs[]`.
+     - `confirm[]` ma 32 bity na linię i leży w CCM (zwolnionym przez punkt 7A), więc limit to pełne 32 bity, bez wariantu 24-bitowego.
+     - Deadband nie dotyczy linii bitowych także w telemetrii (parser zeruje go jak dotąd).
+     - Bilans: flash +204 B, RAM −64 B, CCM +256 B.
+     - Manager (`docs/manager.md`, walidacja configu) nadal zakłada 1–8 także dla FC1/FC2; do zmiany w wątku managera.
 4. **Typy `float32` i `float32_swap`** w liniach `slave=` (`config_parser.c`, `MbValueType` w `device_config.h`, formatowanie w `telemetry.c`). Sinexel nie działa, więc punkt nie jest pilny.
    - Bez `printf("%f")`: newlib-nano z `_printf_float` to 8–12 KB, a flash ma ok. 12 KB wolnego. Własne formatowanie: 3 cyfry po przecinku, bez zbędnych zer, `nan`, `inf`/`-inf`. Dla |x| ≥ 1e9 notacja wykładnicza (`1.235e12`). `TELEM_PAYLOAD_MAX` rośnie z 12 do 16 B.
    - Deadband dla float: w jednostkach wartości, w konfigu dozwolony zapis dziesiętny (`0.5`, `100`). Przechowywany w obecnym polu `uint16_t` jako bfloat16, czyli górne 16 bitów float32 (ok. 3 cyfry znaczące, zakres jak float). Pole i struktura nie rosną. Porównanie `|cur − pub| ≥ deadband`. Zmiana z NaN lub na NaN zawsze jest publikowana.

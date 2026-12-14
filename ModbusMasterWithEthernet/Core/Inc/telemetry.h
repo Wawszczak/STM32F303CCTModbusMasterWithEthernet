@@ -42,7 +42,9 @@ typedef int (*telem_publish_fn)(uint8_t line, uint8_t reg, const char *topic,
 
 void     telem_init(const DeviceConfig *cfg);
 /* After a good read of config line `line`: store values, mark the ones that
- * changed (all of them on the first read) for publishing. */
+ * changed (all of them on the first read) for publishing. `values`/`n`: the
+ * registers as read, or for FC1/FC2 lines the bits packed 16 per entry (as
+ * modbus_processReply() returns them, n = (reg_count + 15) / 16). */
 void     telem_update(uint8_t line, const uint16_t *values, uint8_t n);
 /* (Re)connect to the broker: send the full state again. */
 void     telem_mark_all_dirty(void);

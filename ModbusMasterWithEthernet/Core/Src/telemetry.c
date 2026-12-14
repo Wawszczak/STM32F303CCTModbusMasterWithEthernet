@@ -8,19 +8,21 @@
 #ifndef TELEM_LOCK
 #include "FreeRTOS.h"
 #include "task.h"
-/* Held only to copy/compare at most MODBUS_MAX_REGS values or flip bits. */
+/* Held only to copy/compare at most 32 values of one line or flip bits. */
 #define TELEM_LOCK()    taskENTER_CRITICAL()
 #define TELEM_UNLOCK()  taskEXIT_CRITICAL()
 #endif
 
 /* A line publishes "values": one register each, or two for the 32-bit types
- * (MbValueType). Value i of a line starts at register i * width. */
+ * (MbValueType); value i of a line starts at register i * width. FC1/FC2
+ * lines publish one bit each, kept packed 16 to a slot (bit i of the line is
+ * bit i % 16 of slot i / 16, as modbus_processReply() leaves them). */
 typedef uint32_t ValMask;   /* one bit per value of a line */
-_Static_assert(MODBUS_MAX_REGS <= 32, "ValMask too small");
+_Static_assert(MODBUS_MAX_REGS <= 32 && MODBUS_MAX_BITS <= 32, "ValMask too small");
 
 typedef struct {
-    uint16_t values[MODBUS_MAX_REGS];     /* latest read, raw registers */
-    uint16_t published[MODBUS_MAX_REGS];  /* registers the MQTT client last accepted */
+    uint16_t values[MODBUS_MAX_REGS];     /* latest read: raw registers or packed bits */
+    uint16_t published[MODBUS_MAX_REGS];  /* the same, as the MQTT client last accepted it */
     ValMask  dirty;      /* values not yet accepted by the MQTT client */
     bool     valid;      /* at least one good read */
 } TelemLine;
@@ -35,8 +37,16 @@ static uint8_t value_count(uint8_t line)
 {
     const ModbusSlaveConfig *sl = &s_cfg->slaves[line];
     uint8_t n = sl->reg_count;
-    if (n > MODBUS_MAX_REGS) n = MODBUS_MAX_REGS;
-    return (uint8_t)(n / mb_type_width(sl->value_type));
+    if (n > mb_max_count(sl->function)) n = mb_max_count(sl->function);
+    return mb_is_bits(sl->function) ? n : (uint8_t)(n / mb_type_width(sl->value_type));
+}
+
+/* Register slots a line uses in TelemLine.values */
+static uint8_t slot_count(const ModbusSlaveConfig *sl)
+{
+    uint8_t n = sl->reg_count;
+    if (mb_is_bits(sl->function)) n = (uint8_t)((n + 15u) / 16u);
+    return n > MODBUS_MAX_REGS ? MODBUS_MAX_REGS : n;
 }
 
 static ValMask all_values(uint8_t line)
@@ -56,6 +66,37 @@ static uint32_t raw_value(const uint16_t *regs, uint8_t type, uint8_t i)
         default:
             return regs[i];
     }
+}
+
+/* Value `i` of line `sl` held in `slots` (values[] or published[]) */
+static uint32_t get_value(const ModbusSlaveConfig *sl, const uint16_t *slots, uint8_t i)
+{
+    if (mb_is_bits(sl->function)) return (slots[i / 16u] >> (i % 16u)) & 1u;
+    return raw_value(slots, sl->value_type, i);
+}
+
+static void set_value(const ModbusSlaveConfig *sl, uint16_t *slots, uint8_t i, uint32_t v)
+{
+    if (mb_is_bits(sl->function)) {
+        uint16_t bit = (uint16_t)(1u << (i % 16u));
+        if (v) slots[i / 16u] |= bit; else slots[i / 16u] &= (uint16_t)~bit;
+        return;
+    }
+    switch (sl->value_type) {
+        case MB_TYPE_UINT32: case MB_TYPE_INT32:
+            slots[2u * i] = (uint16_t)(v >> 16); slots[2u * i + 1u] = (uint16_t)v; break;
+        case MB_TYPE_UINT32_SWAP: case MB_TYPE_INT32_SWAP:
+            slots[2u * i + 1u] = (uint16_t)(v >> 16); slots[2u * i] = (uint16_t)v; break;
+        default:
+            slots[i] = (uint16_t)v; break;
+    }
+}
+
+/* Coils / discrete inputs are 0/1: any change matters (the parser zeroes
+ * their deadband too) */
+static uint16_t deadband_of(const ModbusSlaveConfig *sl)
+{
+    return mb_is_bits(sl->function) ? 0u : sl->deadband;
 }
 
 /* Worth publishing? Distance is taken modulo 2^16 (2^32 for 32-bit values), so
@@ -84,16 +125,16 @@ void telem_init(const DeviceConfig *cfg)
 void telem_update(uint8_t line, const uint16_t *values, uint8_t n)
 {
     if (s_cfg == NULL || line >= s_cfg->slave_count) return;
-    if (n > MODBUS_MAX_REGS) n = MODBUS_MAX_REGS;
     TelemLine *l = &s_lines[line];
     const ModbusSlaveConfig *sl = &s_cfg->slaves[line];
+    if (n > slot_count(sl)) n = slot_count(sl);
     uint8_t type = sl->value_type;
     uint8_t nv = value_count(line);
     TELEM_LOCK();
     for (uint8_t i = 0; i < n; i++) l->values[i] = values[i];
     for (uint8_t i = 0; i < nv; i++)
-        if (!l->valid || moved(raw_value(l->values, type, i), raw_value(l->published, type, i),
-                               sl->deadband, type))
+        if (!l->valid || moved(get_value(sl, l->values, i), get_value(sl, l->published, i),
+                               deadband_of(sl), type))
             l->dirty |= (ValMask)1u << i;
     l->valid = true;
     TELEM_UNLOCK();
@@ -178,19 +219,19 @@ int telem_publish_pending(telem_publish_fn fn, void *arg)
     for (uint16_t k = 0; k <= count; k++) {
         uint8_t line = (uint8_t)((s_next_line + k) % count);
         uint8_t first = (k == 0) ? s_next_reg : 0u;
-        uint8_t last  = (k == count) ? s_next_reg : MODBUS_MAX_REGS;  /* wrap back to the start */
+        uint8_t nv    = value_count(line);
+        uint8_t last  = (k == count) ? s_next_reg : nv;  /* wrap back to the start */
+        if (last > nv) last = nv;
         const ModbusSlaveConfig *sl = &s_cfg->slaves[line];
-        uint8_t type = sl->value_type, w = mb_type_width(type);
+        uint8_t type = sl->value_type;
         for (uint8_t reg = first; reg < last; reg++) {   /* reg: value index */
             ValMask bit = (ValMask)1u << reg;
-            uint16_t regs[2] = {0, 0};
+            uint32_t value = 0;
             TELEM_LOCK();
             bool dirty = (s_lines[line].dirty & bit) != 0;
-            if (dirty) memcpy(regs, &s_lines[line].values[reg * w], w * sizeof regs[0]);
+            if (dirty) value = get_value(sl, s_lines[line].values, reg);
             TELEM_UNLOCK();
             if (!dirty) continue;
-            /* regs[] holds just this value: index 0 */
-            uint32_t value = raw_value(regs, type, 0);
 
             int len = telem_format(line, reg, value, topic, payload);
             if (fn(line, reg, topic, payload, (uint16_t)len, arg) != 0) {
@@ -201,9 +242,9 @@ int telem_publish_pending(telem_publish_fn fn, void *arg)
             sent++;
 
             TELEM_LOCK();
-            memcpy(&s_lines[line].published[reg * w], regs, w * sizeof regs[0]);
+            set_value(sl, s_lines[line].published, reg, value);
             /* a newer value that moved far enough meanwhile: send again */
-            if (!moved(raw_value(s_lines[line].values, type, reg), value, sl->deadband, type))
+            if (!moved(get_value(sl, s_lines[line].values, reg), value, deadband_of(sl), type))
                 s_lines[line].dirty &= ~bit;
             TELEM_UNLOCK();
         }
