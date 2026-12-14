@@ -48,3 +48,9 @@ ArduinoBoardSTM32F030CCT6/
 dump*.txt
 KSZ8851-step-by-step.pdf
 ModbusMasterWithEthernet/BuildOs/
+
+# KiCad: lock, autosave and automatic backups (local paths, host names)
+**/*-backups/
+**/#auto_saved_files#
+**/_autosave-*
+**/~*.lck
