@@ -17,9 +17,10 @@ gateways' TFTP config server, syslog and a web panel.
 - **Tests** (`tests/host/`): host unit tests and a network timing simulation;
   `tools/hil/`: hardware-in-the-loop scenarios.
 
-Detailed documentation is in Polish, in [`docs/`](docs/):
-[build and test automation](docs/automatyzacja-build-test.md),
-[gateway manager](docs/manager.md), [roadmap](docs/roadmapa.md).
+Detailed documentation is in [`docs/`](docs/):
+[build and test automation](docs/build-and-test-automation.md),
+[gateway manager](docs/manager.md), [roadmap](docs/roadmap.md).
+The original Polish versions (frozen on 2026-12-14) are kept in [`docs/pl/`](docs/pl/).
 
 ## Building
 

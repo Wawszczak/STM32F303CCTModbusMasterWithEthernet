@@ -1,5 +1,7 @@
 # Roadmapa: od działającej bramki do produktu
 
+> **Wersja archiwalna (polska), stan na 2026-12-14.** Nie jest już aktualizowana. Aktualna dokumentacja: [../roadmap.md](../roadmap.md) (English).
+
 Stan na 2026-12-12: pierwsza produkcyjna magistrala (9 modułów, 46 linii) działa przez MQTT. Wszystko na niej da się zmienić bez zmiany firmware: magistralę, odstępy, typy wartości i zapisy ustawia konfig z TFTP. Szczegóły są w [automatyzacja-build-test.md](automatyzacja-build-test.md), sekcje 5b–5g.
 
 Urządzenie wraca do szafy z automatyką. Od tej chwili każdy dostęp przez ST-LINK albo UART oznacza wizytę przy szafie. Stąd poniższe cele.

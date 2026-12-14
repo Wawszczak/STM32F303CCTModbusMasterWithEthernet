@@ -1,5 +1,7 @@
 # Koncepcja automatyzacji: build → flash → test (HIL)
 
+> **Wersja archiwalna (polska), stan na 2026-12-14.** Nie jest już aktualizowana. Aktualna dokumentacja: [../build-and-test-automation.md](../build-and-test-automation.md) (English).
+
 Projekt: `ModbusMasterWithEthernet` (STM32F303CCT6 + KSZ8851SNL, FreeRTOS, LwIP, MQTT, Modbus RTU)
 Status: propozycja, wersja 0.1, 2026-12-10
 Klasyfikacja: wewnętrzna. Dokument nie zawiera danych klientów ani poświadczeń.
