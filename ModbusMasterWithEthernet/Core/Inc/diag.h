@@ -38,6 +38,17 @@
  *                           {"file":"gw-v1.3.fw","result":"ok","version":"v1.3","bytes":105840,"ms":3120}
  *                           {"file":"gw-v1.3.fw","result":"error","error":"image CRC mismatch ..."}
  *
+ * Also on the broker, retained, published after every connect:
+ *   <prefix>/status       "online" / "offline" (LWT). We subscribe to it: an
+ *                         "offline" that arrives while we are connected is the
+ *                         late LWT of a device that served this prefix before
+ *                         (or of our own previous connection), so we answer
+ *                         with "online" at once (diag_status_offline).
+ *   <prefix>/info         which device serves the prefix, e.g.
+ *                           {"mac":"02-2B-00-24-00-03","fw":"v1.3","ip":"10.0.0.7","cfg":"02-2B-00-24-00-03.cfg"}
+ *                         fw: version from the .fw header, or "not from an
+ *                         update (ST-LINK)".
+ *
  * The log (printf) goes to syslog and optionally <prefix>/log, see netlog.h.
  */
 #pragma once
@@ -49,6 +60,7 @@
 #define DIAG_MAX_BITS     64u    /* FC1/FC2 */
 #define DIAG_PAYLOAD_MAX  48u    /* longest accepted request payload (+1) */
 #define DIAG_REPLY_MAX   256u    /* longest answer: 64 coils as "0," plus the rest */
+#define DIAG_INFO_MAX    192u    /* <prefix>/info: 43 B version + 63 B file name + the rest */
 
 typedef enum {
     DIAG_NONE = 0,     /* not <prefix>/cmd/... */
@@ -78,6 +90,8 @@ const char *diag_parse_read(const char *payload, uint16_t len, DiagRead *r);
 /* "<slave>,<fc>,<address>,<value>", fc 5 or 6. NULL if fine, else the reason. */
 const char *diag_parse_write(const char *payload, uint16_t len, DiagRead *r);
 bool        diag_reboot_ok(const char *payload, uint16_t len);
+/* <prefix>/status payload is "offline". */
+bool        diag_status_offline(const char *payload, uint16_t len);
 /* Firmware file name: [A-Za-z0-9._-], ends in ".fw", no leading dot, shorter
  * than DIAG_PAYLOAD_MAX. Copied NUL-terminated into out. NULL if fine. */
 const char *diag_parse_update(const char *payload, uint16_t len, char *out, size_t size);
@@ -91,3 +105,7 @@ int diag_format_read(char *out, size_t size, const DiagRead *r, const char *resu
  * anything that is not printable ASCII (or a quote / backslash) shown as '?'. */
 int diag_format_error(char *out, size_t size, const char *payload, uint16_t len,
                       const char *error);
+/* <prefix>/info payload. A quote, backslash or non-printable character in fw,
+ * ip or cfg is shown as '?'. Returns the length (always < size). */
+int diag_format_info(char *out, size_t size, const uint8_t mac[6], const char *fw,
+                     const char *ip, const char *cfg);

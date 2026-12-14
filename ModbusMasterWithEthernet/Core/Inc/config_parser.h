@@ -3,6 +3,7 @@
  */
 #pragma once
 #include "device_config.h"
+#include <stdbool.h>
 #include <stdint.h>
 
 /*
@@ -50,6 +51,31 @@
  *   At most MODBUS_MAX_SLAVES slave lines; extra lines are an error (the
  *   config is refused), as is a file over CONFIG_FILE_MAX bytes.
  *
- * Lines beginning with '#' are ignored.
+ * Lines beginning with '#' are ignored. Lines end in LF, CRLF or CR; a line
+ * longer than CONFIG_LINE_MAX - 1 characters is skipped (and logged).
  */
 int config_parse(const char *buf, uint16_t len, DeviceConfig *cfg);
+
+/*
+ * The same, a piece at a time, as the file arrives (TFTP blocks): no buffer
+ * for the whole file. begin() resets cfg to the defaults; feed() takes the
+ * next bytes (pieces may split a line anywhere) and returns -1 once the file
+ * is over CONFIG_FILE_MAX; end() finishes the last line and checks the result
+ * like config_parse(). cfg is complete only after end() returned 0: on any
+ * failure (including a transfer cut short) begin() again, or reset.
+ */
+#define CONFIG_LINE_MAX  128u    /* line buffer, NUL included */
+
+typedef struct {
+    DeviceConfig *cfg;
+    uint32_t      bytes;          /* fed so far */
+    uint16_t      extra_slaves;   /* slave= lines beyond MODBUS_MAX_SLAVES */
+    uint8_t       len;            /* characters in line[] */
+    bool          too_long;       /* this line overflowed line[] */
+    bool          too_large;      /* the file is over CONFIG_FILE_MAX */
+    char          line[CONFIG_LINE_MAX];
+} ConfigStream;
+
+void config_stream_begin(ConfigStream *s, DeviceConfig *cfg);
+int  config_stream_feed(ConfigStream *s, const char *data, uint16_t len);
+int  config_stream_end(ConfigStream *s);

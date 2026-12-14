@@ -5,7 +5,8 @@
   hil.py analyze <pcap> [--mac] wire-level report of an existing capture
   hil.py run [scenarios...]     flash/reset the board and test it for real
 
-Scenarios: boot (flash + boot to MQTT), resets[:N], watchdog, soak[:MIN]. Default: boot.
+Scenarios: boot (flash + boot to MQTT), resets[:N], watchdog, soak[:MIN],
+lwt (a late "offline" on <prefix>/status is answered with "online"). Default: boot.
 Settings live in tools/hil/config.json (copy config.example.json; it is git-ignored).
 Results go to tools/hil/results/<timestamp>/ (git-ignored): uart.log, capture.pcapng,
 pcap_summary.txt, report.txt.
@@ -125,7 +126,7 @@ def parse_scenarios(items: list[str]) -> list[tuple[str, str | None]]:
     out = []
     for it in items or ["boot"]:
         name, _, arg = it.partition(":")
-        if name not in ("boot", "resets", "watchdog", "soak"):
+        if name not in ("boot", "resets", "watchdog", "soak", "lwt"):
             raise SystemExit(f"unknown scenario '{name}'")
         out.append((name, arg or None))
     return out
@@ -182,6 +183,8 @@ def cmd_run(cfg: dict, args) -> int:
                 scenarios.watchdog(sess)
             elif name == "soak":
                 scenarios.soak(sess, float(arg or 10))
+            elif name == "lwt":
+                scenarios.lwt(sess)
         if cap:
             cap.stop()
             log("\n-- wire (mirror port)")
@@ -231,7 +234,7 @@ def main() -> int:
     a.add_argument("--mac")
     a.add_argument("-v", "--verbose", action="store_true")
     r = sub.add_parser("run")
-    r.add_argument("scenarios", nargs="*", help="boot | resets[:N] | watchdog | soak[:MIN]")
+    r.add_argument("scenarios", nargs="*", help="boot | resets[:N] | watchdog | soak[:MIN] | lwt")
     r.add_argument("--no-flash", action="store_true", help="reset only, keep the firmware on the board")
     r.add_argument("--no-capture", action="store_true")
     r.add_argument("--elf")

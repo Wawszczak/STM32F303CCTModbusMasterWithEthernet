@@ -136,6 +136,12 @@ bool diag_reboot_ok(const char *s, uint16_t len)
     return len == 6u && memcmp(s, "reboot", 6u) == 0;
 }
 
+bool diag_status_offline(const char *s, uint16_t len)
+{
+    trim(&s, &len);
+    return len == 7u && memcmp(s, "offline", 7u) == 0;
+}
+
 const char *diag_parse_update(const char *s, uint16_t len, char *out, size_t size)
 {
     trim(&s, &len);
@@ -194,19 +200,47 @@ int diag_format_read(char *out, size_t size, const DiagRead *r, const char *resu
     return (int)o.pos;
 }
 
+/* Safe inside a JSON string as it is. */
+static char json_char(char c)
+{
+    return (c < ' ' || c > '~' || c == '"' || c == '\\') ? '?' : c;
+}
+
 int diag_format_error(char *out, size_t size, const char *payload, uint16_t len,
                       const char *error)
 {
     char req[DIAG_PAYLOAD_MAX + 1u];
     uint16_t n = len < DIAG_PAYLOAD_MAX ? len : DIAG_PAYLOAD_MAX;
-    for (uint16_t i = 0; i < n; i++) {
-        char c = payload[i];
-        req[i] = (c < ' ' || c > '~' || c == '"' || c == '\\') ? '?' : c;
-    }
+    for (uint16_t i = 0; i < n; i++) req[i] = json_char(payload[i]);
     req[n] = '\0';
     Out o = { out, size, 0 };
     out[0] = '\0';
     put(&o, "{\"req\":\"%s%s\",\"result\":\"bad request\",\"error\":\"%s\"}",
         req, len > n ? "..." : "", error);
+    return (int)o.pos;
+}
+
+/* ,"<key>":"<value>" with json_char() applied to the value */
+static void put_field(Out *o, const char *key, const char *val)
+{
+    put(o, ",\"%s\":\"", key);
+    for (; val && *val && o->pos + 1u < o->size; val++) {
+        o->buf[o->pos++] = json_char(*val);
+        o->buf[o->pos] = '\0';
+    }
+    put(o, "\"");
+}
+
+int diag_format_info(char *out, size_t size, const uint8_t mac[6], const char *fw,
+                     const char *ip, const char *cfg)
+{
+    Out o = { out, size, 0 };
+    out[0] = '\0';
+    put(&o, "{\"mac\":\"%02X-%02X-%02X-%02X-%02X-%02X\"",
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    put_field(&o, "fw", fw);
+    put_field(&o, "ip", ip);
+    put_field(&o, "cfg", cfg);
+    put(&o, "}");
     return (int)o.pos;
 }

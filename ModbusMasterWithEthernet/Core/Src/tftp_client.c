@@ -89,6 +89,10 @@ static void tftp_recv_cb(void *arg, struct udp_pcb *pcb, struct pbuf *p,
     (void)pcb;
 
     if (!p) { tftp_finish(s, -1); return; }
+    /* The caller timed out and returned; tftp_cleanup_cb (queued) frees s.
+     * Finishing here would free it twice, and a sink would get data for a
+     * transfer its caller has given up on. */
+    if (s->abandoned) { pbuf_free(p); return; }
     if (p->tot_len < 4) { pbuf_free(p); tftp_finish(s, -1); return; }
 
     uint8_t header[4];

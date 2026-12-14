@@ -6,7 +6,8 @@
 
 #define MODBUS_MAX_SLAVES   64   /* slave= lines, not devices: one device often needs several */
 #define MODBUS_MAX_REGS      8
-#define CONFIG_FILE_MAX   2048   /* bytes; a larger config file is refused, not cut short */
+#define CONFIG_FILE_MAX   8192   /* bytes; a larger config file is refused, not cut short.
+                                 * Parsed as it arrives (config_stream_*): costs no RAM */
 
 #define MQTT_BROKER_MAXLEN  64
 #define MQTT_TOPIC_MAXLEN   64

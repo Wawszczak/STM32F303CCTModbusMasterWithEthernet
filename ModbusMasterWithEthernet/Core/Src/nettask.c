@@ -10,7 +10,9 @@
  *   6. Loop: publish changed Modbus lines (telemetry.c) to MQTT
  *
  * Administrator commands (diag.h): <prefix>/cmd/read (read any register),
- * <prefix>/cmd/reboot; answers on <prefix>/reply/<name>. The printf log goes
+ * <prefix>/cmd/reboot; answers on <prefix>/reply/<name>. After every connect:
+ * <prefix>/status "online" (kept against a late LWT of the device that served
+ * the prefix before) and <prefix>/info (which device this is). The printf log goes
  * to syslog and, with mqtt_log=1, to <prefix>/log (netlog.h, logbuf.h).
  */
 
@@ -77,7 +79,7 @@ static struct netif       gnetif;
 static EventGroupHandle_t gNetEvents;
 static mqtt_client_t     *gMqtt;
 static ip_addr_t          gBrokerIp;
-static DeviceConfig       gConfig;   /* RAM: CCM holds the config file buffer */
+static DeviceConfig       gConfig;
 /* lwIP heap (LWIP_RAM_HEAP_POINTER in lwipopts.h), CPU-only -> CCM-RAM */
 unsigned char lwip_ram_heap[LWIP_RAM_HEAP_BYTES] __attribute__((aligned(MEM_ALIGNMENT))) CCM_BSS;
 static char               gMqttClientId[32];
@@ -101,6 +103,21 @@ static struct mqtt_connect_client_info_t gMqttCi;
 /* -------------------------------------------------------------------------- */
 static void print_ip(const char *tag, const ip_addr_t *ip) {
     printf("[%s] %s\r\n", tag, ipaddr_ntoa(ip));
+}
+
+/* TFTP sink for the config file, tcpip thread: feed the parser in small
+ * pieces (this stack, no copy of the whole file anywhere). */
+static int cfg_sink(void *ctx, uint32_t offset, struct pbuf *p, uint16_t p_off, uint16_t len) {
+    (void)offset;
+    char chunk[64];
+    while (len) {
+        uint16_t n = len < sizeof chunk ? len : (uint16_t)sizeof chunk;
+        if (pbuf_copy_partial(p, chunk, n, p_off) != n) return -1;
+        if (config_stream_feed((ConfigStream *)ctx, chunk, n) != 0) return -1;
+        p_off = (uint16_t)(p_off + n);
+        len = (uint16_t)(len - n);
+    }
+    return 0;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -164,6 +181,16 @@ static ip_addr_t      gSyslogIp;
 static u16_t          gSyslogPort;
 static volatile bool  gSyslogOn;
 static struct tcpip_callback_msg *gPublishMsg;   /* preallocated: posting it never mallocs */
+/* <prefix>/status: our LWT and "online". We subscribe to it too: a late
+ * "offline" (diag.h) is answered with "online" while we are connected. */
+static char          gStatusTopic[TELEM_TOPIC_MAX];
+static bool          gStatusIn;                 /* tcpip thread: incoming message is gStatusTopic */
+static char          gStatusPayload[8];         /* "offline" */
+static u16_t         gStatusLen;
+static volatile bool gOnlinePending;            /* publish "online" (retained) */
+static volatile bool gInfoPending;              /* publish <prefix>/info (retained) */
+static volatile bool gGoingDown;                /* our own "offline" before a reboot is sent */
+static const char   *gCfgName;                  /* config file name for <prefix>/info */
 
 /* Modbus task: the diagnostic read is done. */
 static void read_done(const DiagRead *r, const char *result, uint16_t detail,
@@ -260,6 +287,13 @@ static void handle_admin(DiagCmd cmd) {
 static void mqtt_incoming_publish_cb(void *arg, const char *topic, u32_t tot_len) {
     (void)arg;
     gCmdLen = 0;
+    gStatusLen = 0;
+    gStatusIn = strcmp(topic, gStatusTopic) == 0;
+    if (gStatusIn) {
+        gCmdState = MBW_NOT_SET;
+        gAdm = DIAG_NONE;
+        return;
+    }
     snprintf(gCmdTopic, sizeof gCmdTopic, "%s", topic);
     gCmdState = mbw_parse_topic(&gConfig, topic, &gCmd);
     gAdm = diag_topic(gConfig.mqtt_topic_prefix, topic);
@@ -286,6 +320,25 @@ static void mqtt_incoming_publish_cb(void *arg, const char *topic, u32_t tot_len
 
 static void mqtt_incoming_data_cb(void *arg, const u8_t *data, u16_t len, u8_t flags) {
     (void)arg;
+    if (gStatusIn) {
+        u16_t room = (u16_t)(sizeof gStatusPayload - gStatusLen);
+        u16_t n = len < room ? len : room;
+        memcpy(gStatusPayload + gStatusLen, data, n);
+        gStatusLen = (u16_t)(gStatusLen + n);
+        if (len > room) gStatusLen = sizeof gStatusPayload;   /* too long: cannot be "offline" */
+        if (!(flags & MQTT_DATA_FLAG_LAST)) return;
+        gStatusIn = false;
+        /* A late LWT (an old device on this prefix, or our previous connection)
+         * would leave openHAB showing us offline: say "online" again. */
+        if (!gGoingDown && gStatusLen < sizeof gStatusPayload &&
+            diag_status_offline(gStatusPayload, gStatusLen)) {
+            printf("[MQTT] %s went \"offline\" while we are connected: publishing \"online\" again\r\n",
+                   gStatusTopic);
+            gOnlinePending = true;
+            (void)tcpip_callbackmsg_trycallback(gPublishMsg);
+        }
+        return;
+    }
     if (gAdm != DIAG_NONE) {
         if (!gAdmTooLong && (u32_t)gAdmLen + len < DIAG_PAYLOAD_MAX) {
             memcpy(gAdmPayload + gAdmLen, data, len);
@@ -323,7 +376,7 @@ static void mqtt_incoming_data_cb(void *arg, const u8_t *data, u16_t len, u8_t f
 }
 
 static void mqtt_sub_cb(void *arg, err_t result) {
-    if (result == ERR_OK) printf("[MQTT] Subscribed to commands: %s\r\n", (const char *)arg);
+    if (result == ERR_OK) printf("[MQTT] Subscribed to %s\r\n", (const char *)arg);
     else { printf("[MQTT] Subscribe to %s failed (%d), retrying\r\n", (const char *)arg, result); gSubPending = true; }
 }
 
@@ -335,7 +388,8 @@ static void subscribe_commands(void) {
     snprintf(filter, sizeof filter, "%s/+/+/+/set", gConfig.mqtt_topic_prefix);
     diag_filter(gConfig.mqtt_topic_prefix, admin, sizeof admin);
     gSubPending = mqtt_subscribe(gMqtt, filter, 1, mqtt_sub_cb, filter) != ERR_OK ||
-                  mqtt_subscribe(gMqtt, admin, 1, mqtt_sub_cb, admin) != ERR_OK;
+                  mqtt_subscribe(gMqtt, admin, 1, mqtt_sub_cb, admin) != ERR_OK ||
+                  mqtt_subscribe(gMqtt, gStatusTopic, 1, mqtt_sub_cb, gStatusTopic) != ERR_OK;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -343,7 +397,6 @@ static void subscribe_commands(void) {
 /* -------------------------------------------------------------------------- */
 static void mqtt_pub_cb(void *arg, err_t result);
 
-static char gStatusTopic[TELEM_TOPIC_MAX];       /* <prefix>/status: LWT + "online" */
 
 static int publish_value(uint8_t line, uint8_t reg, const char *topic,
                          const char *payload, uint16_t len, void *arg) {
@@ -459,9 +512,28 @@ static void publish_log(void) {
     }
 }
 
-/* Answer to a read first (rare, someone waits for it), then telemetry, then log. */
+/* <prefix>/info, retained: which device serves this prefix (diag.h).
+ * noinline: its buffers stay off the publish_log() -> syslog_send() stack chain. */
+static __attribute__((noinline)) bool publish_info(void) {
+    char topic[MQTT_TOPIC_MAXLEN + 8];
+    char ip[IP4ADDR_STRLEN_MAX];
+    char info[DIAG_INFO_MAX];                    /* tcpip thread stack; mqtt_publish copies it */
+    snprintf(topic, sizeof topic, "%s/info", gConfig.mqtt_topic_prefix);
+    ip4addr_ntoa_r(netif_ip4_addr(&gnetif), ip, sizeof ip);
+    int n = diag_format_info(info, sizeof info, gnetif.hwaddr, fwu_version(), ip, gCfgName);
+    return mqtt_publish(gMqtt, topic, info, (u16_t)n, 1, 1, mqtt_pub_cb,
+                        (void *)UINTPTR_MAX) == ERR_OK;
+}
+
+/* Status and info first (once per connect), then the answer to a read (rare,
+ * someone waits for it), then telemetry, then log. */
 static void publish_pending(void) {
     if (gMqtt && mqtt_client_is_connected(gMqtt)) {
+        if (gOnlinePending && !gGoingDown &&
+            mqtt_publish(gMqtt, gStatusTopic, "online", 6, 1, 1, mqtt_pub_cb,
+                         (void *)UINTPTR_MAX) == ERR_OK)
+            gOnlinePending = false;
+        if (gInfoPending && publish_info()) gInfoPending = false;
         if (gReplyReady) {
             char topic[MQTT_TOPIC_MAXLEN + 16];
             diag_reply_topic(gConfig.mqtt_topic_prefix, gReplyName, topic, sizeof topic);
@@ -482,6 +554,7 @@ static void publish_pending(void) {
 static void do_announce_reboot(void *ctx) {
     (void)ctx;
     publish_log();
+    gGoingDown = true;                           /* our own "offline" must not be answered */
     if (!(gMqtt && mqtt_client_is_connected(gMqtt))) return;
     mqtt_publish(gMqtt, gStatusTopic, "offline", 7, 1, 1, mqtt_pub_cb, (void *)UINTPTR_MAX);
 }
@@ -518,9 +591,10 @@ static void mqtt_conn_cb(mqtt_client_t *client, void *arg, mqtt_connection_statu
                                 mqtt_incoming_data_cb, NULL);
         subscribe_commands();               /* before the publish burst takes every request slot */
         xEventGroupSetBits(gNetEvents, EVT_MQTT_CONN);
-        /* Availability for openHAB; the broker publishes "offline" (LWT) if we vanish.
-         * First request after connect: a slot is always free. */
-        mqtt_publish(client, gStatusTopic, "online", 6, 1, 1, mqtt_pub_cb, (void *)UINTPTR_MAX);
+        /* Availability for openHAB; the broker publishes "offline" (LWT) if we
+         * vanish. Sent by publish_pending() below, ahead of the telemetry burst. */
+        gOnlinePending = true;
+        gInfoPending = true;
         telem_mark_all_dirty();             /* the broker may have missed anything sent before */
         publish_pending();
     } else {
@@ -636,6 +710,7 @@ static void NetTask(void *arg) {
                  "%02X-%02X-%02X-%02X-%02X-%02X.cfg",
                  mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
     }
+    gCfgName = cfg_filename;                    /* NetTask never returns: stays valid */
 
     /* ---- Generate MQTT client ID from MAC ---- */
     snprintf(gMqttClientId, sizeof(gMqttClientId),
@@ -677,24 +752,25 @@ static void NetTask(void *arg) {
     strncpy(tftp_server_str, src, sizeof(tftp_server_str) - 1u);
     tftp_server_str[sizeof(tftp_server_str) - 1u] = '\0';
 
-    /* ---- Fetch config via TFTP, retry up to TFTP_MAX_RETRIES times ---- */
-    /* CCM: no DMA into it (tftp_client copies). The FreeRTOS heap has only
-     * ~1 KB left at this point, so it cannot lend these 2 KB. */
-    static uint8_t cfg_buf[CONFIG_FILE_MAX] CCM_BSS;
-    int cfg_len = 0;
+    /* ---- Fetch and parse the config via TFTP, retry up to TFTP_MAX_RETRIES times ----
+     * Parsed block by block as it arrives (cfg_sink): no buffer for the whole
+     * file. Each attempt starts from the defaults again; gConfig is used only
+     * once a whole file has arrived and passed config_stream_end(). */
+    ConfigStream cfg_stream;                    /* this stack: NetTask waits while the sink runs */
+    int32_t cfg_len = 0;
     for (uint8_t attempt = 0; attempt < TFTP_MAX_RETRIES; attempt++) {
         HAL_IWDG_Refresh(&hiwdg);
         printf("[NET] TFTP fetch %s from %s (attempt %u/%u)\r\n",
                cfg_filename, tftp_server_str,
                (unsigned)(attempt + 1u), (unsigned)TFTP_MAX_RETRIES);
 
-        cfg_len = tftp_client_fetch(&tftp_server, cfg_filename,
-                                    cfg_buf, CONFIG_FILE_MAX,
-                                    TFTP_FETCH_TIMEOUT_MS);
+        config_stream_begin(&cfg_stream, &gConfig);
+        cfg_len = tftp_client_stream(&tftp_server, cfg_filename, cfg_sink, &cfg_stream,
+                                     TFTP_FETCH_TIMEOUT_MS);
         if (cfg_len > 0) break;
-        if (cfg_len == TFTP_ERR_TOO_LARGE) {
-            printf("[NET] Config file %s is over %u bytes: shorten it (comments, "
-                   "spaces), resetting\r\n", cfg_filename, (unsigned)CONFIG_FILE_MAX);
+        if (cfg_stream.too_large) {
+            printf("[NET] Config file %s is over %u bytes: shorten it, resetting\r\n",
+                   cfg_filename, (unsigned)CONFIG_FILE_MAX);
             NVIC_SystemReset();
         }
 
@@ -714,12 +790,12 @@ static void NetTask(void *arg) {
 
     /* ---- Parse config ---- */
     HAL_IWDG_Refresh(&hiwdg);
-    if (config_parse((const char *)cfg_buf, (uint16_t)cfg_len, &gConfig) != 0) {
+    if (config_stream_end(&cfg_stream) != 0) {
         printf("[NET] Config parse failed, resetting\r\n");
         NVIC_SystemReset();
     }
-    printf("[NET] Config %d B, %u slave lines; heap free %u B (lowest %u B)\r\n",
-           cfg_len, (unsigned)gConfig.slave_count, (unsigned)xPortGetFreeHeapSize(),
+    printf("[NET] Config %ld B, %u slave lines; heap free %u B (lowest %u B)\r\n",
+           (long)cfg_len, (unsigned)gConfig.slave_count, (unsigned)xPortGetFreeHeapSize(),
            (unsigned)xPortGetMinimumEverFreeHeapSize());
 
     /* Fallback for missing topic prefix: use device MAC */
@@ -792,7 +868,8 @@ static void NetTask(void *arg) {
          * If the message is still queued, trycallback just fails: harmless. */
         bool log_ready = logbuf_has_line() &&
                          (gSyslogOn || (gConfig.mqtt_log && mqtt_connected));
-        if ((mqtt_connected && (telem_has_pending() || gSubPending || gReplyReady)) || log_ready)
+        if ((mqtt_connected && (telem_has_pending() || gSubPending || gReplyReady ||
+                                gOnlinePending || gInfoPending)) || log_ready)
             (void)tcpip_callbackmsg_trycallback(gPublishMsg);
 
         if (gUpdateRequested) {

@@ -76,6 +76,12 @@ class Session:
             return
         st = self.mqtt.wait_for("/status", "online", 20, since=since)
         self.check("broker sees <prefix>/status = online", st is not None)
+        info = self.mqtt.wait_for("/info", None, 20, since=since)
+        try:
+            ok = info is not None and "mac" in json.loads(info[2]) and "fw" in json.loads(info[2])
+        except ValueError:
+            ok = False
+        self.check("broker sees <prefix>/info (JSON with mac, fw)", ok, info[2] if info else "")
         val = self.mqtt.wait_for(None, None, 30, since=since)
         self.check("value published (<prefix>/<slave>/<table>/<reg>)", val is not None,
                    f"{val[1]} = {val[2]}" if val else "no value topic within 30 s")
@@ -169,6 +175,24 @@ def watchdog(s: Session) -> None:
         s.notes.append(f"{who}: reboot seen {hit[0] - t:.2f} s after the halt command was issued "
                        f"(expected window {window[0]}-{window[1]} s plus CLI latency)")
         s.wait_boot(s.uart.lines.index((hit[0], hit[1])), label=f"after {who}: ")
+
+
+def lwt(s: Session) -> None:
+    """A late LWT of another device on the same prefix: the broker sets the
+    retained <prefix>/status to "offline" while we are connected. The firmware
+    must answer with "online" at once (it subscribes to its own status topic)."""
+    if not s.mqtt:
+        s.notes.append("lwt skipped (mqtt_broker not set)")
+        return
+    topic = s.mqtt.prefix + "/status"
+    mq = s.mqtt.mark()
+    s.uart.note(f"publish retained 'offline' to {topic}")
+    s.mqtt.publish(topic, "offline", retain=True)
+    back = s.mqtt.wait_for("/status", "online", 5, since=mq)
+    s.check("late 'offline' answered with 'online'", back is not None,
+            f"after {back[0] - s.mqtt.since(mq)[0][0]:.2f} s" if back else "no 'online' within 5 s")
+    if back is None:                            # do not leave openHAB showing it offline
+        s.mqtt.publish(topic, "online", retain=True)
 
 
 def soak(s: Session, minutes: float) -> None:

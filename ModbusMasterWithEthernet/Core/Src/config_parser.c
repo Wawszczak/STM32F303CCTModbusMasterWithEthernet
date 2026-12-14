@@ -141,7 +141,9 @@ static bool parse_slave(char *val, ModbusSlaveConfig *sl) {
     return true;
 }
 
-int config_parse(const char *buf, uint16_t len, DeviceConfig *cfg) {
+void config_stream_begin(ConfigStream *s, DeviceConfig *cfg) {
+    memset(s, 0, sizeof(*s));
+    s->cfg = cfg;
     memset(cfg, 0, sizeof(*cfg));
     cfg->mqtt_port = 1883;  /* MQTT standard default */
     cfg->mqtt_qos = MQTT_QOS_DEFAULT;
@@ -155,154 +157,171 @@ int config_parse(const char *buf, uint16_t len, DeviceConfig *cfg) {
     cfg->modbus_baud = MODBUS_BAUD_DEFAULT;
     cfg->modbus_parity = MODBUS_PARITY_DEFAULT;
     cfg->modbus_stop_bits = MODBUS_STOP_BITS_DEFAULT;
+}
 
-    char line[128];
-    uint16_t pos = 0;
-    uint16_t extra_slaves = 0;   /* slave= lines beyond MODBUS_MAX_SLAVES */
+/* One complete line, without its line ending, NUL-terminated in s->line. */
+static void parse_line(ConfigStream *s) {
+    DeviceConfig *cfg = s->cfg;
+    char *line = s->line;
+    rtrim(line);
 
-    while (pos < len) {
-        /* Extract one line */
-        uint16_t line_len = 0;
-        while ((pos + line_len) < len &&
-               buf[pos + line_len] != '\n' &&
-               buf[pos + line_len] != '\r') {
-            line_len++;
-        }
+    const char *trimmed = ltrim(line);
+    if (trimmed[0] != '#' && trimmed[0] != '\0') {
+        /* Split on first '=' */
+        char *eq = strchr(line, '=');
+        if (eq) {
+            *eq = '\0';
+            rtrim(line);            /* allow "key = value" */
+            const char *key = ltrim(line);
+            const char *val = ltrim(eq + 1);
 
-        if (line_len >= (uint16_t)sizeof(line)) {
-            printf("[CFG] Line longer than %u characters, skipped: %.40s...\n",
-                   (unsigned)sizeof(line) - 1u, buf + pos);
-        } else if (line_len > 0) {
-            memcpy(line, buf + pos, line_len);
-            line[line_len] = '\0';
-            rtrim(line);
+            if (strcmp(key, "mqtt_broker") == 0) {
+                strncpy(cfg->mqtt_broker, val, sizeof(cfg->mqtt_broker) - 1u);
 
-            const char *trimmed = ltrim(line);
-            if (trimmed[0] != '#' && trimmed[0] != '\0') {
-                /* Split on first '=' */
-                char *eq = strchr(line, '=');
-                if (eq) {
-                    *eq = '\0';
-                    rtrim(line);            /* allow "key = value" */
-                    const char *key = ltrim(line);
-                    const char *val = ltrim(eq + 1);
-
-                    if (strcmp(key, "mqtt_broker") == 0) {
-                        strncpy(cfg->mqtt_broker, val, sizeof(cfg->mqtt_broker) - 1u);
-
-                    } else if (strcmp(key, "syslog_server") == 0) {
-                        const char *e;
-                        uint32_t port = SYSLOG_PORT_DEFAULT;
-                        if (strcmp(val, "off") == 0 || strcmp(val, "0") == 0) {
-                            cfg->syslog_off = 1;
-                            cfg->syslog_server[0] = '\0';
-                        } else if (parse_ipv4(val, &e) && (size_t)(e - val) < sizeof(cfg->syslog_server) &&
-                                   (*e == '\0' || (*e == ':' && parse_uint(e + 1, &e, &port) &&
-                                                   *e == '\0' && port >= 1u && port <= 65535u))) {
-                            const char *colon = strchr(val, ':');
-                            size_t n = colon ? (size_t)(colon - val) : strlen(val);
-                            memcpy(cfg->syslog_server, val, n);
-                            cfg->syslog_server[n] = '\0';
-                            cfg->syslog_port = (uint16_t)port;
-                            cfg->syslog_off = 0;
-                        } else {
-                            printf("[CFG] Bad syslog_server: %s (IPv4[:port] or off)\n", val);
-                        }
-
-                    } else if (strcmp(key, "mqtt_port") == 0) {
-                        int p = atoi(val);
-                        if (p > 0 && p <= 65535)
-                            cfg->mqtt_port = (uint16_t)p;
-
-                    } else if (strcmp(key, "mqtt_qos") == 0 ||
-                               strcmp(key, "mqtt_retain") == 0 ||
-                               strcmp(key, "mqtt_log") == 0) {
-                        if (strcmp(val, "0") == 0 || strcmp(val, "1") == 0) {
-                            uint8_t v = (uint8_t)(val[0] - '0');
-                            if (key[5] == 'q')      cfg->mqtt_qos = v;
-                            else if (key[5] == 'r') cfg->mqtt_retain = v;
-                            else                    cfg->mqtt_log = v;
-                        } else {
-                            printf("[CFG] Bad %s: %s (0 or 1)\n", key, val);
-                        }
-
-                    } else if (strcmp(key, "stats_interval_s") == 0) {
-                        char *end;
-                        long v = strtol(val, &end, 10);
-                        if (end != val && *end == '\0' && v >= (long)STATS_INTERVAL_MIN_S &&
-                            v <= (long)STATS_INTERVAL_MAX_S) {
-                            cfg->stats_interval_s = (uint16_t)v;
-                        } else {
-                            printf("[CFG] Bad %s: %s (%u-%u), keeping default\n", key, val,
-                                   STATS_INTERVAL_MIN_S, STATS_INTERVAL_MAX_S);
-                        }
-
-                    } else if (strcmp(key, "modbus_poll_delay_ms") == 0 ||
-                               strcmp(key, "modbus_timeout_ms") == 0) {
-                        bool poll = (key[7] == 'p');
-                        long lo = poll ? MODBUS_POLL_DELAY_MIN_MS : MODBUS_TIMEOUT_MIN_MS;
-                        long hi = poll ? MODBUS_POLL_DELAY_MAX_MS : MODBUS_TIMEOUT_MAX_MS;
-                        char *end;
-                        long v = strtol(val, &end, 10);
-                        if (end != val && *end == '\0' && v >= lo && v <= hi) {
-                            if (poll) cfg->modbus_poll_delay_ms = (uint16_t)v;
-                            else      cfg->modbus_timeout_ms = (uint16_t)v;
-                        } else {
-                            printf("[CFG] Bad %s: %s (%ld-%ld), keeping default\n", key, val, lo, hi);
-                        }
-
-                    } else if (strcmp(key, "mqtt_topic_prefix") == 0) {
-                        strncpy(cfg->mqtt_topic_prefix, val,
-                                sizeof(cfg->mqtt_topic_prefix) - 1u);
-
-                    } else if (strcmp(key, "modbus_baud") == 0) {
-                        uint32_t v;
-                        const char *e;
-                        if (parse_uint(val, &e, &v) && *e == '\0' && valid_baud(v))
-                            cfg->modbus_baud = v;
-                        else
-                            printf("[CFG] Bad %s: %s, keeping %lu\n", key, val, (unsigned long)cfg->modbus_baud);
-
-                    } else if (strcmp(key, "modbus_parity") == 0) {
-                        if (ieq(val, "N") || ieq(val, "none"))      cfg->modbus_parity = 'N';
-                        else if (ieq(val, "E") || ieq(val, "even")) cfg->modbus_parity = 'E';
-                        else if (ieq(val, "O") || ieq(val, "odd"))  cfg->modbus_parity = 'O';
-                        else printf("[CFG] Bad %s: %s (N/E/O)\n", key, val);
-
-                    } else if (strcmp(key, "modbus_stop_bits") == 0) {
-                        if (strcmp(val, "1") == 0 || strcmp(val, "2") == 0)
-                            cfg->modbus_stop_bits = (uint8_t)(val[0] - '0');
-                        else
-                            printf("[CFG] Bad %s: %s (1 or 2)\n", key, val);
-
-                    } else if (strcmp(key, "modbus_poll_interval") == 0) {
-                        if (!parse_interval(val, &cfg->modbus_poll_interval_ms))
-                            printf("[CFG] Bad %s: %s (10ms-1h, e.g. 500ms, 5s, 20Hz)\n", key, val);
-
-                    } else if (strcmp(key, "slave") == 0) {
-                        if (cfg->slave_count >= MODBUS_MAX_SLAVES)
-                            extra_slaves++;
-                        else if (parse_slave((char *)val, &cfg->slaves[cfg->slave_count]))
-                            cfg->slave_count++;
-                        else
-                            printf("[CFG] Bad slave line: %s\n", val);
-                    }
+            } else if (strcmp(key, "syslog_server") == 0) {
+                const char *e;
+                uint32_t port = SYSLOG_PORT_DEFAULT;
+                if (strcmp(val, "off") == 0 || strcmp(val, "0") == 0) {
+                    cfg->syslog_off = 1;
+                    cfg->syslog_server[0] = '\0';
+                } else if (parse_ipv4(val, &e) && (size_t)(e - val) < sizeof(cfg->syslog_server) &&
+                           (*e == '\0' || (*e == ':' && parse_uint(e + 1, &e, &port) &&
+                                           *e == '\0' && port >= 1u && port <= 65535u))) {
+                    const char *colon = strchr(val, ':');
+                    size_t n = colon ? (size_t)(colon - val) : strlen(val);
+                    memcpy(cfg->syslog_server, val, n);
+                    cfg->syslog_server[n] = '\0';
+                    cfg->syslog_port = (uint16_t)port;
+                    cfg->syslog_off = 0;
+                } else {
+                    printf("[CFG] Bad syslog_server: %s (IPv4[:port] or off)\n", val);
                 }
+
+            } else if (strcmp(key, "mqtt_port") == 0) {
+                int p = atoi(val);
+                if (p > 0 && p <= 65535)
+                    cfg->mqtt_port = (uint16_t)p;
+
+            } else if (strcmp(key, "mqtt_qos") == 0 ||
+                       strcmp(key, "mqtt_retain") == 0 ||
+                       strcmp(key, "mqtt_log") == 0) {
+                if (strcmp(val, "0") == 0 || strcmp(val, "1") == 0) {
+                    uint8_t v = (uint8_t)(val[0] - '0');
+                    if (key[5] == 'q')      cfg->mqtt_qos = v;
+                    else if (key[5] == 'r') cfg->mqtt_retain = v;
+                    else                    cfg->mqtt_log = v;
+                } else {
+                    printf("[CFG] Bad %s: %s (0 or 1)\n", key, val);
+                }
+
+            } else if (strcmp(key, "stats_interval_s") == 0) {
+                char *end;
+                long v = strtol(val, &end, 10);
+                if (end != val && *end == '\0' && v >= (long)STATS_INTERVAL_MIN_S &&
+                    v <= (long)STATS_INTERVAL_MAX_S) {
+                    cfg->stats_interval_s = (uint16_t)v;
+                } else {
+                    printf("[CFG] Bad %s: %s (%u-%u), keeping default\n", key, val,
+                           STATS_INTERVAL_MIN_S, STATS_INTERVAL_MAX_S);
+                }
+
+            } else if (strcmp(key, "modbus_poll_delay_ms") == 0 ||
+                       strcmp(key, "modbus_timeout_ms") == 0) {
+                bool poll = (key[7] == 'p');
+                long lo = poll ? MODBUS_POLL_DELAY_MIN_MS : MODBUS_TIMEOUT_MIN_MS;
+                long hi = poll ? MODBUS_POLL_DELAY_MAX_MS : MODBUS_TIMEOUT_MAX_MS;
+                char *end;
+                long v = strtol(val, &end, 10);
+                if (end != val && *end == '\0' && v >= lo && v <= hi) {
+                    if (poll) cfg->modbus_poll_delay_ms = (uint16_t)v;
+                    else      cfg->modbus_timeout_ms = (uint16_t)v;
+                } else {
+                    printf("[CFG] Bad %s: %s (%ld-%ld), keeping default\n", key, val, lo, hi);
+                }
+
+            } else if (strcmp(key, "mqtt_topic_prefix") == 0) {
+                strncpy(cfg->mqtt_topic_prefix, val,
+                        sizeof(cfg->mqtt_topic_prefix) - 1u);
+
+            } else if (strcmp(key, "modbus_baud") == 0) {
+                uint32_t v;
+                const char *e;
+                if (parse_uint(val, &e, &v) && *e == '\0' && valid_baud(v))
+                    cfg->modbus_baud = v;
+                else
+                    printf("[CFG] Bad %s: %s, keeping %lu\n", key, val, (unsigned long)cfg->modbus_baud);
+
+            } else if (strcmp(key, "modbus_parity") == 0) {
+                if (ieq(val, "N") || ieq(val, "none"))      cfg->modbus_parity = 'N';
+                else if (ieq(val, "E") || ieq(val, "even")) cfg->modbus_parity = 'E';
+                else if (ieq(val, "O") || ieq(val, "odd"))  cfg->modbus_parity = 'O';
+                else printf("[CFG] Bad %s: %s (N/E/O)\n", key, val);
+
+            } else if (strcmp(key, "modbus_stop_bits") == 0) {
+                if (strcmp(val, "1") == 0 || strcmp(val, "2") == 0)
+                    cfg->modbus_stop_bits = (uint8_t)(val[0] - '0');
+                else
+                    printf("[CFG] Bad %s: %s (1 or 2)\n", key, val);
+
+            } else if (strcmp(key, "modbus_poll_interval") == 0) {
+                if (!parse_interval(val, &cfg->modbus_poll_interval_ms))
+                    printf("[CFG] Bad %s: %s (10ms-1h, e.g. 500ms, 5s, 20Hz)\n", key, val);
+
+            } else if (strcmp(key, "slave") == 0) {
+                if (cfg->slave_count >= MODBUS_MAX_SLAVES)
+                    s->extra_slaves++;
+                else if (parse_slave((char *)val, &cfg->slaves[cfg->slave_count]))
+                    cfg->slave_count++;
+                else
+                    printf("[CFG] Bad slave line: %s\n", val);
             }
         }
-
-        pos += line_len;
-        /* Skip line ending(s) */
-        while (pos < len && (buf[pos] == '\n' || buf[pos] == '\r')) pos++;
     }
+}
 
+/* At a line ending: parse the line collected so far, start the next one. */
+static void end_line(ConfigStream *s) {
+    s->line[s->len] = '\0';
+    if (s->too_long)
+        printf("[CFG] Line longer than %u characters, skipped: %.40s...\n",
+               (unsigned)sizeof(s->line) - 1u, s->line);
+    else if (s->len > 0u)
+        parse_line(s);
+    s->len = 0;
+    s->too_long = false;
+}
+
+int config_stream_feed(ConfigStream *s, const char *data, uint16_t len) {
+    s->bytes += len;
+    if (s->bytes > CONFIG_FILE_MAX) {
+        if (!s->too_large)
+            printf("[CFG] Error: config file over %u bytes\n", (unsigned)CONFIG_FILE_MAX);
+        s->too_large = true;
+        return -1;
+    }
+    for (uint16_t i = 0; i < len; i++) {
+        char c = data[i];
+        if (c != '\n' && c != '\r') {
+            if (s->len < sizeof(s->line) - 1u) s->line[s->len++] = c;
+            else s->too_long = true;
+            continue;
+        }
+        end_line(s);
+    }
+    return 0;
+}
+
+int config_stream_end(ConfigStream *s) {
+    DeviceConfig *cfg = s->cfg;
+    if (s->too_large) return -1;
+    if (s->len > 0u || s->too_long) end_line(s);   /* last line without a line ending */
     if (cfg->mqtt_broker[0] == '\0') {
         printf("[CFG] Error: mqtt_broker missing\n");
         return -1;
     }
-    if (extra_slaves) {
+    if (s->extra_slaves) {
         printf("[CFG] Error: %u slave lines, at most %u are supported\n",
-               (unsigned)(cfg->slave_count + extra_slaves), (unsigned)MODBUS_MAX_SLAVES);
+               (unsigned)(cfg->slave_count + s->extra_slaves), (unsigned)MODBUS_MAX_SLAVES);
         return -1;
     }
     if (cfg->slave_count == 0) {
@@ -325,4 +344,11 @@ int config_parse(const char *buf, uint16_t len, DeviceConfig *cfg) {
            cfg->modbus_poll_delay_ms, cfg->modbus_timeout_ms,
            cfg->mqtt_topic_prefix[0] ? cfg->mqtt_topic_prefix : "(none)");
     return 0;
+}
+
+int config_parse(const char *buf, uint16_t len, DeviceConfig *cfg) {
+    ConfigStream s;
+    config_stream_begin(&s, cfg);
+    (void)config_stream_feed(&s, buf, len);
+    return config_stream_end(&s);
 }

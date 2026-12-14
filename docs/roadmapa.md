@@ -108,6 +108,66 @@ openHAB jest dla domowników. Administrator potrzebuje osobnego narzędzia.
 
 Do czasu bootloadera każda aktualizacja firmware wymaga podejścia do szafy z ST-LINK. Dobrze więc zostawić złącze SWD dostępne.
 
+## Firmware: backlog poprawek bramki (stan 2026-12-13)
+
+Punkt wyjścia: build 16d861e, flash 111,5 KB z 124 KB slotu (ok. 12 KB wolne do limitu 122 KB obrazu), RAM 98,5% z 40 KB (ok. 600 B wolne), CCM 96,6%. Każdy punkt robimy osobno, z testami hosta, czystym buildem i sprawdzeniem na płytce 2. Koszty poniżej to szacunki przed implementacją.
+
+**Kolejność:**
+
+1. **Wyścig LWT przy wspólnym prefiksie.** Planujemy prefiks z nazwą linii (`mqtt_topic_prefix=modbus/F2`) zamiast MAC. Po podmianie urządzenia LWT „offline” starej płytki przychodzi ok. 90 s później (1,5 × keepalive) i nadpisuje „online” nowej.
+   - Poprawka: subskrybujemy własny `<prefix>/status`. Gdy przyjdzie „offline”, a jesteśmy połączeni, od razu publikujemy „online” (retained).
+   - Nie reagujemy na własne „offline” wysyłane przed restartem (`cmd/reboot`, `cmd/update`).
+   - Koszt: flash ok. 0,3 KB, RAM ok. 0 B (temat `gStatusTopic` już jest), jedno dodatkowe miejsce na subskrypcję.
+   - **Stan 2026-12-14: zrobione razem z punktem 2,** testy hosta i build gotowe, czeka na sprawdzenie na płytce 2 (`tools\hil.ps1 run boot lwt`). Punkty 1 i 2 razem: flash +816 B, RAM +16 B. Poprawka obejmuje też LWT naszego własnego poprzedniego połączenia, który broker wysyła po ponownym połączeniu.
+2. **`<prefix>/info` (retained).** Publikowane po każdym połączeniu: MAC, wersja firmware (z nagłówka `.fw` przez `fwi_running_version`, „ST-LINK”, jeśli go brak), IP i nazwa pliku konfigu. Wtedy widać, który egzemplarz obsługuje linię.
+   - Format: krótki JSON, np. `{"mac":"02-2B-00-24-00-03","fw":"…","ip":"…","cfg":"…"}`.
+   - Koszt: flash ok. 0,3 KB, RAM do 0,1 KB (bufor treści, statyczny albo na stosie wątku tcpip).
+   - **Stan 2026-12-14: zrobione** (bufor na stosie wątku tcpip). Czeka na sprawdzenie na płytce 2: scenariusz HIL `boot` sprawdza teraz także `<prefix>/info`.
+3. **Więcej bitów na linię dla FC1/FC2.** Dziś limit `MODBUS_MAX_REGS`=8 dotyczy też cewek. Thessla potrzebuje bloków 11 i 12 bitów.
+   - Bity pakowane w istniejących `values[8]`/`published[8]` linii (128 bitów miejsca), więc tablice telemetrii nie rosną. Limit to 32 bity na linię, czyli szerokość maski `ValMask`.
+   - Do przebudowy: `confirm[]` w `ModbusTask.c` (dziś 1 bajt = 8 bitów na linię). Przy 32 bitach kosztuje to +192 B RAM. Wariant bez kosztu RAM: przenieść go do wolnego miejsca w `TelemLine`, ale wtedy limit to 24 bity.
+   - Koszt: flash ok. 0,3–0,5 KB, RAM 0–192 B.
+4. **Typy `float32` i `float32_swap`** w liniach `slave=` (`config_parser.c`, `MbValueType` w `device_config.h`, formatowanie w `telemetry.c`). Sinexel nie działa, więc punkt nie jest pilny.
+   - Bez `printf("%f")`: newlib-nano z `_printf_float` to 8–12 KB, a flash ma ok. 12 KB wolnego. Własne formatowanie: 3 cyfry po przecinku, bez zbędnych zer, `nan`, `inf`/`-inf`. Dla |x| ≥ 1e9 notacja wykładnicza (`1.235e12`). `TELEM_PAYLOAD_MAX` rośnie z 12 do 16 B.
+   - Deadband dla float: w jednostkach wartości, w konfigu dozwolony zapis dziesiętny (`0.5`, `100`). Przechowywany w obecnym polu `uint16_t` jako bfloat16, czyli górne 16 bitów float32 (ok. 3 cyfry znaczące, zakres jak float). Pole i struktura nie rosną. Porównanie `|cur − pub| ≥ deadband`. Zmiana z NaN lub na NaN zawsze jest publikowana.
+   - Koszt: flash ok. 0,8–1 KB (formatowanie i parser liczby dziesiętnej, bez `strtof`), RAM ok. 4 B. FPU jest, więc działania na float są tanie.
+5. **Zbadać pulę rejestrów** zamiast stałych 8 na linię (`TelemLine` w `telemetry.c`: 40 B × 64 linie = 2,5 KB). Chodzi o to, żeby falowniki (bloki ok. 40–60 rejestrów, 9600 bodów, wolne odpowiedzi) robiły mniej zapytań.
+   - Pomysł: wspólna pula ok. 500 rejestrów (wartość i ostatnio opublikowana, 4 B na rejestr) plus jedna mapa bitów „do wysłania” dla całej puli. Linia ma tylko przesunięcie w puli. Suma rejestrów ze wszystkich linii nie może przekroczyć puli; parser to sprawdza.
+   - Bilans RAM: z grubsza tyle samo co dziś (przesunięcie miejsca, nie przyrost).
+   - Do sprawdzenia przed decyzją:
+     - Bufory ramek `tx_frame`/`rx_frame` mają po 64 B, co daje dziś maks. 29 rejestrów na zapytanie. 60 rejestrów to odpowiedź 125 B.
+     - `regs[]` na stosie zadania Modbus, czyli w CCM zajętym w 96,6%: trzeba je przenieść do RAM albo dekodować wprost z ramki.
+     - `confirm[]` i maski 32-bitowe.
+   - Koszt: flash ok. 0,5–1 KB, RAM ok. 0 B netto plus ok. 0,2 KB buforów ramek. Wynikiem jest notatka z decyzją, implementacja dopiero po akceptacji.
+6. **`modbus_timeout_ms` dla wolnych falowników: sprawdzone, bez zmian w kodzie.**
+   - Zakres to 10–5000 ms (domyślnie 500), więc 300 ms jest dozwolone.
+   - Do limitu firmware sam dolicza czas przesyłu zapytania i odpowiedzi przy danej prędkości: 125 B przy 9600 bodach to ok. 130 ms.
+   - Przerwa w środku odpowiedzi nie przerywa odbioru, bo `transact()` zbiera dalej do pełnej długości.
+   - Ograniczenie: timeout jest jeden na całą magistralę. Moduł, który milknie, kosztuje wtedy 300 ms na zapytanie, dopóki nie zadziała wycofanie cichych linii. Timeout per linia byłby osobną funkcją, na razie niepotrzebną.
+7. **Zapas na rozmiar configu.** Według planu magistral config F2 ma 60–62 linie `slave=` i ok. 1900–1950 B przy limicie `CONFIG_FILE_MAX` 2048 B. Wersja z `migracja-F2` ma 1900 B, w tym 176 B komentarzy. Jest też blisko limitu 64 linii.
+   - Typowy wzór dla MR-RO-4 to 8 linii: 4 × (`slave=120,3,16,1` + `slave=120,3,18,6,,30s,int32_swap`). Najwięcej miejsca zajmują powtarzane `,,30s,int32_swap`.
+   - Bufor `cfg_buf[2048]` leży w CCM (wolne ok. 280 B), jest używany tylko przy starcie, a potem zajmuje miejsce na stałe.
+   - **Wariant A, zalecany: parsowanie strumieniowe.** Config jest czytany blok po bloku przez istniejące `tftp_client_stream()` (to samo, co pobiera `.fw`) i parsowany linia po linii, z buforem jednej linii (ok. 100 B).
+     - Limit rozmiaru pliku znika, zostaje tylko limit 64 linii.
+     - Zwalnia ok. 1,9 KB CCM, co przyda się też przy punkcie 5.
+     - Zasada „za duży albo uszkodzony config jest odrzucany w całości, a nie ucinany” zostaje: wynik trafia do `gConfig` dopiero po odebraniu całego pliku. Hostowe narzędzie walidacji dostaje ten sam parser.
+     - Koszt: flash ok. 0,3–0,5 KB, RAM/CCM ok. −1,9 KB.
+   - **Wariant B: większy limit (4096 B).** +2 KB RAM lub CCM, a tyle nie ma (RAM ok. 600 B, CCM ok. 280 B wolne). Wykonalny tylko po współdzieleniu bufora z innym, używanym dopiero po starcie. Ryzykowne, niezalecane.
+   - **Wariant C: krótsza składnia.** Domyślne wartości dla grupy, np. `slave_defaults=,30s,int32_swap` działające na kolejne linie `slave=` aż do następnej takiej linii. Dla F2 to ok. 15 B mniej na każdej linii 32-bitowej, czyli ok. 0,45 KB.
+     - Koszt: flash ok. 0,2 KB, RAM 0.
+     - Wada: znaczenie linii zależy od kolejności w pliku.
+     - Nie rozwiązuje limitu 64 linii.
+   - **Doraźnie, bez zmiany firmware:** bez komentarzy w pliku na urządzeniu (−176 B dla F2). Generator może trzymać komentarze w osobnym pliku.
+   - **Stan 2026-12-14: wariant A zrobiony,** testy hosta i build gotowe, czeka na sprawdzenie na płytce 2.
+     - `config_stream_begin/feed/end` w `config_parser.c`; `config_parse()` zostaje dla testów i narzędzi.
+     - `CONFIG_FILE_MAX` to teraz 8192 B: tylko limit rozsądku, nie kosztuje RAM.
+     - Bilans: CCM 96,6% → 71,6% (−2048 B), flash +132 B, RAM bez zmian.
+     - Przy okazji poprawka w `tftp_client.c`: blok, który przyszedł po timeoucie, zwalniał stan transferu drugi raz.
+     - Manager (`manager/`, `docs/manager.md`) sprawdza dziś limit 2048 B; po wgraniu tego firmware można go podnieść do 8192 B.
+   - **Limit 64 linii:** każda linia więcej to ok. 60 B RAM (`TelemLine`, `ModbusSlaveConfig`, harmonogram, liczniki), więc podniesienie limitu się nie mieści. Pomoże dopiero pula rejestrów (punkt 5), która pozwoli łączyć linie.
+
+Uzasadnienie kolejności: 1 i 2 są tanie i potrzebne przed przejściem na prefiksy z nazwą linii. 7 (wariant A) warto zrobić zaraz po nich, przed uruchomieniem F2, bo F2 ma tylko ok. 100–150 B zapasu. 3 odblokowuje Thesslę. 4 czeka, aż pojawi się urządzenie z float. 5 to badanie z największym ryzykiem dla RAM.
+
 ## Otwarte sprawy z uruchomienia F1
 
 - Moduł MR-RO-4 108 nie odpowiada (0 B). Firmware odpytuje go co 10 s i sam wróci do normalnej pracy po naprawie.

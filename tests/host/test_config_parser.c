@@ -439,6 +439,122 @@ static void slave_fields_strict(void)
     CHECK_EQ(c.slaves[0].reg_count, 2);
 }
 
+/* ---- streaming (config_stream_*): the firmware parses TFTP blocks as they arrive ---- */
+
+static int parse_in_pieces(const char *s, size_t piece, DeviceConfig *cfg)
+{
+    ConfigStream st;
+    config_stream_begin(&st, cfg);
+    size_t n = strlen(s);
+    for (size_t off = 0; off < n; off += piece) {
+        size_t k = n - off < piece ? n - off : piece;
+        if (config_stream_feed(&st, s + off, (uint16_t)k) != 0) return -2;
+    }
+    return config_stream_end(&st);
+}
+
+/* the F2 file of 2026-12: 60 slave= lines, 1900 B, CRLF */
+static void build_f2(char *s, size_t size)
+{
+    size_t n = (size_t)snprintf(s, size, "# F2 test\r\nmqtt_broker=192.0.2.10\r\n"
+                                "mqtt_topic_prefix=modbus/F2\r\nmodbus_poll_interval=200ms\r\n");
+    for (int dev = 0; dev < 7; dev++)
+        for (int q = 0; q < 4; q++) {
+            n += (size_t)snprintf(s + n, size - n, "slave=%d,3,%d,1\r\nslave=%d,3,%d,6,,30s,int32_swap\r\n",
+                                  120 + dev, 16 * (q + 1), 120 + dev, 16 * (q + 1) + 2);
+        }
+    n += (size_t)snprintf(s + n, size - n, "slave=129,2,0,4\r\nslave=130,2,0,4\r\nslave=122,1,0,8\r\n"
+                          "slave=123,1,0,8");                       /* no line ending at the end */
+}
+
+static void stream_any_piece_size_same_result(void)
+{
+    static char s[CONFIG_FILE_MAX];
+    build_f2(s, sizeof s);
+    DeviceConfig whole, piece;
+    CHECK_EQ(parse(s, &whole), 0);
+    CHECK_EQ(whole.slave_count, 60);
+    CHECK_STR(whole.mqtt_topic_prefix, "modbus/F2");
+    CHECK_EQ(whole.slaves[59].id, 123);
+    CHECK_EQ(whole.slaves[1].value_type, MB_TYPE_INT32_SWAP);
+    CHECK_EQ(whole.slaves[1].interval_ms, 30000);
+    CHECK_EQ(whole.slaves[0].interval_ms, 200);
+    const size_t pieces[] = { 1, 2, 3, 7, 64, 127, 128, 129, 512, 4096 };
+    for (size_t i = 0; i < sizeof pieces / sizeof pieces[0]; i++) {
+        memset(&piece, 0xA5, sizeof piece);
+        CHECK_EQ(parse_in_pieces(s, pieces[i], &piece), 0);
+        CHECK(memcmp(&whole, &piece, sizeof whole) == 0);
+    }
+}
+
+/* CRLF split between two TFTP blocks: one line ending, not an empty line */
+static void stream_crlf_split_across_pieces(void)
+{
+    DeviceConfig c;
+    ConfigStream st;
+    config_stream_begin(&st, &c);
+    CHECK_EQ(config_stream_feed(&st, "mqtt_broker=1.2.3.4\r", 20), 0);
+    CHECK_EQ(config_stream_feed(&st, "\nslave=5,3,", 11), 0);
+    CHECK_EQ(config_stream_feed(&st, "7,2\r\n", 5), 0);
+    CHECK_EQ(config_stream_end(&st), 0);
+    CHECK_STR(c.mqtt_broker, "1.2.3.4");
+    CHECK_EQ(c.slave_count, 1);
+    CHECK_EQ(c.slaves[0].start_reg, 7);
+    CHECK_EQ(c.slaves[0].reg_count, 2);
+}
+
+/* an overlong line split over pieces is skipped as a whole, the next line counts */
+static void stream_overlong_line_skipped(void)
+{
+    static char s[600];
+    int n = snprintf(s, sizeof s, "mqtt_broker=1.2.3.4\nslave=1,3,0,1 #");
+    memset(s + n, 'x', 300);
+    snprintf(s + n + 300, sizeof s - (size_t)n - 300, "\nslave=2,3,0,1\n");
+    DeviceConfig c;
+    CHECK_EQ(parse_in_pieces(s, 50, &c), 0);
+    CHECK_EQ(c.slave_count, 1);
+    CHECK_EQ(c.slaves[0].id, 2);
+    /* and as the very last line, without a line ending */
+    s[n + 300] = '\0';
+    CHECK_EQ(parse_in_pieces(s, 50, &c), -1);       /* no slave left */
+}
+
+/* larger than CONFIG_FILE_MAX: refused, not cut short */
+static void stream_file_too_large_refused(void)
+{
+    static char s[CONFIG_FILE_MAX + 64];
+    int n = snprintf(s, sizeof s, "mqtt_broker=1.2.3.4\nslave=1,3,0,1\n");
+    memset(s + n, '#', sizeof s - (size_t)n - 1);
+    s[sizeof s - 1] = '\0';
+    DeviceConfig c;
+    CHECK_EQ(parse_in_pieces(s, 512, &c), -2);
+    ConfigStream st;
+    config_stream_begin(&st, &c);
+    (void)config_stream_feed(&st, s, CONFIG_FILE_MAX);
+    CHECK_EQ(config_stream_feed(&st, "\n", 1), -1);
+    CHECK(st.too_large);
+    CHECK_EQ(config_stream_end(&st), -1);
+    /* exactly CONFIG_FILE_MAX is fine */
+    s[CONFIG_FILE_MAX - 1] = '\n';
+    s[CONFIG_FILE_MAX] = '\0';
+    CHECK_EQ(parse_in_pieces(s, 512, &c), 0);
+}
+
+/* a retry starts from the defaults: nothing of a broken first attempt is left */
+static void stream_begin_resets(void)
+{
+    DeviceConfig c;
+    ConfigStream st;
+    config_stream_begin(&st, &c);
+    CHECK_EQ(config_stream_feed(&st, "mqtt_port=1999\nslave=1,3,0,1\nslave=2,3,", 37), 0);
+    config_stream_begin(&st, &c);                 /* transfer timed out, try again */
+    CHECK_EQ(config_stream_feed(&st, "mqtt_broker=1.2.3.4\nslave=9,3,0,1\n", 34), 0);
+    CHECK_EQ(config_stream_end(&st), 0);
+    CHECK_EQ(c.mqtt_port, 1883);
+    CHECK_EQ(c.slave_count, 1);
+    CHECK_EQ(c.slaves[0].id, 9);
+}
+
 int main(void)
 {
     RUN(full_config_lf);
@@ -467,5 +583,10 @@ int main(void)
     RUN(poll_interval_units);
     RUN(bad_intervals_rejected);
     RUN(slave_fields_strict);
+    RUN(stream_any_piece_size_same_result);
+    RUN(stream_crlf_split_across_pieces);
+    RUN(stream_overlong_line_skipped);
+    RUN(stream_file_too_large_refused);
+    RUN(stream_begin_resets);
     TEST_MAIN_END();
 }

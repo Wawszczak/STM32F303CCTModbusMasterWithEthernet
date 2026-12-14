@@ -65,6 +65,9 @@ class MqttWatch:
                     return None
                 self.cond.wait(left)
 
+    def publish(self, topic: str, payload: str, retain: bool = False) -> None:
+        self.c.publish(topic, payload, qos=1, retain=retain).wait_for_publish(5)
+
     def since(self, idx: int):
         with self.cond:
             return list(self.msgs[idx:])

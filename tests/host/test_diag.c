@@ -172,8 +172,47 @@ static void update_payload(void)
         CHECK(diag_parse_update(bad[i], (uint16_t)strlen(bad[i]), f, sizeof f) != NULL);
 }
 
+static void status_payload(void)
+{
+    CHECK(diag_status_offline("offline", 7));
+    CHECK(diag_status_offline(" offline\r\n", 10));
+    CHECK(!diag_status_offline("online", 6));
+    CHECK(!diag_status_offline("offline2", 8));
+    CHECK(!diag_status_offline("", 0));
+    /* our status topic is not an admin command */
+    CHECK(diag_topic("modbus/F2", "modbus/F2/status") == DIAG_NONE);
+}
+
+static void info_payload(void)
+{
+    char out[DIAG_INFO_MAX];
+    const uint8_t mac[6] = { 0x02, 0x2B, 0x00, 0x24, 0x00, 0x03 };
+    int n = diag_format_info(out, sizeof out, mac, "v1.3-2-gabc", "192.0.2.50",
+                             "02-2B-00-24-00-03.cfg");
+    CHECK_STR(out, "{\"mac\":\"02-2B-00-24-00-03\",\"fw\":\"v1.3-2-gabc\","
+                   "\"ip\":\"192.0.2.50\",\"cfg\":\"02-2B-00-24-00-03.cfg\"}");
+    CHECK_EQ(n, (int)strlen(out));
+    /* quotes, backslashes and control characters cannot break the JSON */
+    diag_format_info(out, sizeof out, mac, "a\"b\\c\n", "", NULL);
+    CHECK_STR(out, "{\"mac\":\"02-2B-00-24-00-03\",\"fw\":\"a?b?c?\",\"ip\":\"\",\"cfg\":\"\"}");
+    /* longest fields fit */
+    char fw[44], cfg[64];
+    memset(fw, 'v', sizeof fw - 1); fw[sizeof fw - 1] = '\0';
+    memset(cfg, 'c', sizeof cfg - 1); cfg[sizeof cfg - 1] = '\0';
+    n = diag_format_info(out, sizeof out, mac, fw, "255.255.255.255", cfg);
+    CHECK(n < (int)sizeof out - 1);
+    CHECK(out[n - 1] == '}');
+    /* too small a buffer: cut, still terminated */
+    char small[20];
+    n = diag_format_info(small, sizeof small, mac, fw, "1.2.3.4", cfg);
+    CHECK_EQ(n, (int)strlen(small));
+    CHECK(n < (int)sizeof small);
+}
+
 int main(void)
 {
+    RUN(status_payload);
+    RUN(info_payload);
     RUN(topics);
     RUN(read_requests);
     RUN(bad_read_requests);
