@@ -453,10 +453,12 @@ Liczniki MR-RO-4 (liczba włączeń, czas włączenia) to liczby 32-bit zapisane
 | `int16` | 1 | — | −32768…32767 |
 | `uint32` / `int32` | 2 | starsze słowo w pierwszym rejestrze | 0…4294967295 / ze znakiem |
 | `uint32_swap` / `int32_swap` | 2 | młodsze słowo w pierwszym rejestrze | jw. |
+| `float32` / `float32_swap` (od 2026-12-14) | 2 | starsze / młodsze słowo w pierwszym rejestrze | do 3 miejsc po przecinku bez końcowych zer (`21.5`, `-0.125`); od 1e9 w górę i poniżej 0,001 notacja wykładnicza (`1.235e12`); `nan`, `inf`, `-inf` |
 
 - Typy działają tylko dla FC3/FC4. Cewki i wejścia dyskretne są bitami.
 - Dla typów 32-bit liczba rejestrów musi być parzysta. Każda wartość ma jeden temat, nazwany numerem jej pierwszego rejestru.
 - Strefa nieczułości dla typów 32-bit jest liczona na całej wartości 32-bit. Zmiana dowolnego z dwóch słów wysyła wartość ponownie.
+- Dla `float32` strefa nieczułości jest w jednostkach wartości i może być ułamkiem, np. `slave=30,4,0,4,0.5,,float32`. Firmware trzyma ją z dokładnością ok. 3 cyfr znaczących (bfloat16). Zmiana na NaN albo z NaN jest zawsze publikowana.
 - Rejestrów czytanych tylko jako część wartości 32-bit nie da się zapisać: komenda `/set` jest odrzucana z komunikatem „register is part of a 32-bit value”. Rejestr czytany też przez linię 16-bit da się zapisać.
 
 Przykład dla jednego przekaźnika MR-RO-4 (stan w rejestrze 16, liczniki w 18–23):

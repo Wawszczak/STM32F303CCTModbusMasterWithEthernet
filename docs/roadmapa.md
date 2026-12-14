@@ -138,6 +138,12 @@ Punkt wyjścia: build 16d861e, flash 111,5 KB z 124 KB slotu (ok. 12 KB wolne do
    - Bez `printf("%f")`: newlib-nano z `_printf_float` to 8–12 KB, a flash ma ok. 12 KB wolnego. Własne formatowanie: 3 cyfry po przecinku, bez zbędnych zer, `nan`, `inf`/`-inf`. Dla |x| ≥ 1e9 notacja wykładnicza (`1.235e12`). `TELEM_PAYLOAD_MAX` rośnie z 12 do 16 B.
    - Deadband dla float: w jednostkach wartości, w konfigu dozwolony zapis dziesiętny (`0.5`, `100`). Przechowywany w obecnym polu `uint16_t` jako bfloat16, czyli górne 16 bitów float32 (ok. 3 cyfry znaczące, zakres jak float). Pole i struktura nie rosną. Porównanie `|cur − pub| ≥ deadband`. Zmiana z NaN lub na NaN zawsze jest publikowana.
    - Koszt: flash ok. 0,8–1 KB (formatowanie i parser liczby dziesiętnej, bez `strtof`), RAM ok. 4 B. FPU jest, więc działania na float są tanie.
+   - **Stan 2026-12-14: zrobione na branchu `fw-backlog-3-5`,** testy hosta i build gotowe. Na sprzęcie nie ma czego sprawdzić, dopóki nie pojawi się urządzenie z float; na płytce 2 wystarczy sprawdzić, że nic się nie zepsuło.
+     - Typy `float32` i `float32_swap`, format i deadband jak wyżej; `telem_format_float()` w `telemetry.c`.
+     - Obraz nie ma `_printf_float` ani arytmetyki double (sprawdzone w `.elf`).
+     - Zapis `/set` do linii float jest odrzucany jak dla innych typów 32-bit.
+     - Bilans: flash +860 B, RAM +8 B (bufor treści 12 → 16 B).
+     - Manager zna dziś tylko typy do `int32_swap`; do dodania w wątku managera.
 5. **Zbadać pulę rejestrów** zamiast stałych 8 na linię (`TelemLine` w `telemetry.c`: 40 B × 64 linie = 2,5 KB). Chodzi o to, żeby falowniki (bloki ok. 40–60 rejestrów, 9600 bodów, wolne odpowiedzi) robiły mniej zapytań.
    - Pomysł: wspólna pula ok. 500 rejestrów (wartość i ostatnio opublikowana, 4 B na rejestr) plus jedna mapa bitów „do wysłania” dla całej puli. Linia ma tylko przesunięcie w puli. Suma rejestrów ze wszystkich linii nie może przekroczyć puli; parser to sprawdza.
    - Bilans RAM: z grubsza tyle samo co dziś (przesunięcie miejsca, nie przyrost).

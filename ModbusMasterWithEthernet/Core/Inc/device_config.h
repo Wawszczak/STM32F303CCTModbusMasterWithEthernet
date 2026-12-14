@@ -26,7 +26,8 @@ _Static_assert((MODBUS_MAX_BITS + 15) / 16 <= MODBUS_MAX_REGS, "packed bits fit 
 
 /* How the registers of a line are published (slave= 7th field). The 32-bit
  * types take two registers per value, named after the openHAB Modbus binding:
- * "int32"/"uint32" high word first, "*_swap" low word first. */
+ * "int32"/"uint32"/"float32" high word first, "*_swap" low word first.
+ * float32 is IEEE 754 single precision. */
 typedef enum {
     MB_TYPE_UINT16 = 0,   /* default */
     MB_TYPE_INT16,
@@ -34,11 +35,44 @@ typedef enum {
     MB_TYPE_INT32,
     MB_TYPE_UINT32_SWAP,
     MB_TYPE_INT32_SWAP,
+    MB_TYPE_FLOAT32,
+    MB_TYPE_FLOAT32_SWAP,
 } MbValueType;
 
 static inline uint8_t mb_type_width(uint8_t type)   /* registers per value */
 {
     return (type >= MB_TYPE_UINT32) ? 2u : 1u;
+}
+
+static inline int mb_type_is_float(uint8_t type)
+{
+    return type == MB_TYPE_FLOAT32 || type == MB_TYPE_FLOAT32_SWAP;
+}
+
+/* Low word first in the register pair */
+static inline int mb_type_swapped(uint8_t type)
+{
+    return type == MB_TYPE_UINT32_SWAP || type == MB_TYPE_INT32_SWAP ||
+           type == MB_TYPE_FLOAT32_SWAP;
+}
+
+/* The deadband of a float32 line is a float kept in the uint16_t deadband
+ * field as bfloat16: the top 16 bits of the IEEE 754 single (sign, exponent,
+ * 7 mantissa bits: ~3 significant digits, the full float range). */
+typedef union { float f; uint32_t u; } MbFloatBits;
+
+static inline uint16_t mb_bf16_from_float(float f)
+{
+    MbFloatBits b = { .f = f };
+    if ((b.u & 0x7F800000u) == 0x7F800000u) return (uint16_t)(b.u >> 16);   /* inf, nan */
+    b.u += 0x7FFFu + ((b.u >> 16) & 1u);                  /* round to nearest even */
+    return (uint16_t)(b.u >> 16);
+}
+
+static inline float mb_float_from_bf16(uint16_t h)
+{
+    MbFloatBits b = { .u = (uint32_t)h << 16 };
+    return b.f;
 }
 
 /* FC1/FC2: coils / discrete inputs, one bit per value */
@@ -60,7 +94,8 @@ typedef struct {
     uint8_t  value_type;   /* MbValueType */
     uint16_t start_reg;
     uint16_t deadband;   /* FC3/FC4: publish only when a value moved >= this far
-                          * from the last published one; 0 = every change */
+                          * from the last published one; 0 = every change.
+                          * float32 lines: bfloat16 (mb_float_from_bf16) */
     uint32_t interval_ms;  /* how often this line is read (modbus_poll_interval if not given) */
 } ModbusSlaveConfig;
 

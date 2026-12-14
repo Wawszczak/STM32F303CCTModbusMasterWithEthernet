@@ -58,14 +58,9 @@ static ValMask all_values(uint8_t line)
 /* Value `i` of a line from its raw registers, as an unsigned bit pattern. */
 static uint32_t raw_value(const uint16_t *regs, uint8_t type, uint8_t i)
 {
-    switch (type) {
-        case MB_TYPE_UINT32: case MB_TYPE_INT32:
-            return ((uint32_t)regs[2u * i] << 16) | regs[2u * i + 1u];
-        case MB_TYPE_UINT32_SWAP: case MB_TYPE_INT32_SWAP:
-            return ((uint32_t)regs[2u * i + 1u] << 16) | regs[2u * i];
-        default:
-            return regs[i];
-    }
+    if (mb_type_width(type) == 1u) return regs[i];
+    if (mb_type_swapped(type)) return ((uint32_t)regs[2u * i + 1u] << 16) | regs[2u * i];
+    return ((uint32_t)regs[2u * i] << 16) | regs[2u * i + 1u];
 }
 
 /* Value `i` of line `sl` held in `slots` (values[] or published[]) */
@@ -82,14 +77,10 @@ static void set_value(const ModbusSlaveConfig *sl, uint16_t *slots, uint8_t i, u
         if (v) slots[i / 16u] |= bit; else slots[i / 16u] &= (uint16_t)~bit;
         return;
     }
-    switch (sl->value_type) {
-        case MB_TYPE_UINT32: case MB_TYPE_INT32:
-            slots[2u * i] = (uint16_t)(v >> 16); slots[2u * i + 1u] = (uint16_t)v; break;
-        case MB_TYPE_UINT32_SWAP: case MB_TYPE_INT32_SWAP:
-            slots[2u * i + 1u] = (uint16_t)(v >> 16); slots[2u * i] = (uint16_t)v; break;
-        default:
-            slots[i] = (uint16_t)v; break;
-    }
+    if (mb_type_width(sl->value_type) == 1u) { slots[i] = (uint16_t)v; return; }
+    uint8_t hi = mb_type_swapped(sl->value_type) ? 1u : 0u;
+    slots[2u * i + hi] = (uint16_t)(v >> 16);
+    slots[2u * i + 1u - hi] = (uint16_t)v;
 }
 
 /* Coils / discrete inputs are 0/1: any change matters (the parser zeroes
@@ -104,6 +95,14 @@ static uint16_t deadband_of(const ModbusSlaveConfig *sl)
 static bool moved(uint32_t cur, uint32_t pub, uint16_t deadband, uint8_t type)
 {
     if (deadband == 0u) return cur != pub;
+    if (mb_type_is_float(type)) {
+        MbFloatBits c = { .u = cur }, p = { .u = pub };
+        /* to or from NaN: always; inf - inf = NaN: unchanged */
+        if (c.f != c.f || p.f != p.f) return cur != pub;
+        float d = c.f - p.f;
+        if (d < 0.0f) d = -d;
+        return d >= mb_float_from_bf16(deadband);
+    }
     uint32_t d;
     if (mb_type_width(type) == 1u) {
         d = (uint16_t)(cur - pub);
@@ -187,6 +186,47 @@ static const char *table_name(uint8_t function)
     }
 }
 
+/* A float as a plain decimal without printf("%f") (newlib-nano float printf
+ * costs 8-12 KB of flash): up to 3 decimals without trailing zeros ("21.5",
+ * "-0.125", "400"); |x| >= 1e9 or below 0.001 as "1.235e12" / "-4.5e-5";
+ * "nan", "inf", "-inf". Fits TELEM_PAYLOAD_MAX ("-999999999.999"). */
+int telem_format_float(char *out, size_t size, float v)
+{
+    if (v != v) return snprintf(out, size, "nan");
+    const char *sign = (v < 0.0f) ? "-" : "";
+    float x = (v < 0.0f) ? -v : v;
+    if (x > 3.4028235e38f) return snprintf(out, size, "%sinf", sign);
+    if (x == 0.0f) return snprintf(out, size, "0");
+
+    if (x >= 1e9f || x < 1e-3f) {           /* d.ddd e N */
+        int e = 0;
+        while (x >= 10.0f) { x /= 10.0f; e++; }
+        while (x < 1.0f)   { x *= 10.0f; e--; }
+        uint32_t m = (uint32_t)(x * 1000.0f + 0.5f);   /* 1000..10000 */
+        if (m >= 10000u) { m /= 10u; e++; }
+        uint32_t f = m % 1000u;
+        int n = snprintf(out, size, "%s%lu", sign, (unsigned long)(m / 1000u));
+        if (f != 0u) {
+            uint8_t digits = 3u;
+            while (f % 10u == 0u) { f /= 10u; digits--; }
+            n += snprintf(out + n, size - (size_t)n, ".%0*lu", (int)digits, (unsigned long)f);
+        }
+        return n + snprintf(out + n, size - (size_t)n, "e%d", e);
+    }
+
+    uint32_t ip = (uint32_t)x;              /* x < 1e9 fits */
+    uint32_t f = (uint32_t)((x - (float)ip) * 1000.0f + 0.5f);
+    if (f >= 1000u) { ip++; f -= 1000u; }
+    if (ip == 0u && f == 0u) sign = "";     /* never "-0" */
+    int n = snprintf(out, size, "%s%lu", sign, (unsigned long)ip);
+    if (f != 0u) {
+        uint8_t digits = 3u;
+        while (f % 10u == 0u) { f /= 10u; digits--; }
+        n += snprintf(out + n, size - (size_t)n, ".%0*lu", (int)digits, (unsigned long)f);
+    }
+    return n;
+}
+
 int telem_format(uint8_t line, uint8_t reg, uint32_t value, char *topic, char *payload)
 {
     const ModbusSlaveConfig *sl = &s_cfg->slaves[line];
@@ -199,6 +239,10 @@ int telem_format(uint8_t line, uint8_t reg, uint32_t value, char *topic, char *p
             return snprintf(payload, TELEM_PAYLOAD_MAX, "%d", (int)(int16_t)(uint16_t)value);
         case MB_TYPE_INT32: case MB_TYPE_INT32_SWAP:
             return snprintf(payload, TELEM_PAYLOAD_MAX, "%ld", (long)(int32_t)value);
+        case MB_TYPE_FLOAT32: case MB_TYPE_FLOAT32_SWAP: {
+            MbFloatBits b = { .u = value };
+            return telem_format_float(payload, TELEM_PAYLOAD_MAX, b.f);
+        }
         default:
             return snprintf(payload, TELEM_PAYLOAD_MAX, "%lu", (unsigned long)value);
     }

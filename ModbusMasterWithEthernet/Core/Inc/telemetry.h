@@ -8,7 +8,8 @@
  *            table = coil (FC1) | discrete (FC2) | holding (FC3) | input (FC4),
  *            the same names as the openHAB Modbus binding
  *   Payload: decimal value, e.g. "1234" (coil/discrete: "0" or "1"); signed
- *            for int16/int32 lines, e.g. "-5"
+ *            for int16/int32 lines, e.g. "-5"; float32 lines: up to 3 decimals,
+ *            e.g. "21.5", "1.235e12" from 1e9 up or below 0.001, "nan", "inf"
  *   32-bit lines (slave= type int32, uint32, *_swap): one topic per register
  *            pair, named after its first register.
  *   Availability: <prefix>/status = "online" / "offline" (retained, LWT)
@@ -27,9 +28,10 @@
 #include "device_config.h"
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 
 #define TELEM_TOPIC_MAX    128u
-#define TELEM_PAYLOAD_MAX  12u   /* "-2147483648" + NUL */
+#define TELEM_PAYLOAD_MAX  16u   /* "-999999999.999" (float32) + NUL */
 
 /* `reg` below is the index of a value within its line: the register index for
  * 16-bit lines, register pair index for 32-bit lines. */
@@ -59,6 +61,8 @@ bool     telem_has_pending(void);
 int      telem_publish_pending(telem_publish_fn fn, void *arg);
 /* "<prefix>/status" (exposed for nettask.c and tests). */
 void     telem_status_topic(char *topic);
+/* float32 payload (telemetry.h header comment); returns its length */
+int      telem_format_float(char *out, size_t size, float v);
 /* Topic and payload for one value (exposed for tests). Returns payload length. */
 int      telem_format(uint8_t line, uint8_t reg, uint32_t value,
                       char *topic, char *payload);

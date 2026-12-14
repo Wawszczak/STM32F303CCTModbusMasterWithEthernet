@@ -44,8 +44,11 @@
  *       interval: as modbus_poll_interval; an empty field keeps the default,
  *       e.g. slave=110,3,16,4,,20Hz
  *       type (FC3/FC4 only): uint16 (default), int16, or a 32-bit value in two
- *       registers: int32 / uint32 (high word first), int32_swap / uint32_swap
- *       (low word first) -- the openHAB Modbus binding's names. reg_count must
+ *       registers: int32 / uint32 / float32 (high word first), int32_swap /
+ *       uint32_swap / float32_swap (low word first) -- the openHAB Modbus
+ *       binding's names. float32 lines take a decimal deadband in the value's
+ *       own units, e.g. slave=30,4,0,4,0.5,,float32 (kept to ~3 significant
+ *       digits). reg_count must
  *       be even for 32-bit types; each value is published under its first
  *       register, e.g. slave=101,3,18,6,,30s,int32_swap -> .../holding/18, 20, 22.
  *       Lines with a 32-bit type cannot be written to.

@@ -97,6 +97,38 @@ static void long_bit_lines_accepted(void)
     CHECK_EQ(c.slaves[2].reg_count, 32);
 }
 
+static void float32_types_and_decimal_deadband(void)
+{
+    DeviceConfig c;
+    const char *s =
+        "mqtt_broker=1.2.3.4\n"
+        "slave=30,4,0,4,0.5,,float32\n"
+        "slave=30,3,10,2,,10s,Float32_Swap\n"
+        "slave=31,4,0,2,100,,float32\n"
+        "slave=31,4,2,2,.25,,float32\n"
+        "slave=31,4,4,2,1000000.,,float32\n"
+        "slave=40,3,0,2,0.5\n"                 /* decimal deadband needs float32 */
+        "slave=40,3,0,2,1.5,,int32\n"
+        "slave=41,4,0,2,1e3,,float32\n"        /* no exponent form */
+        "slave=41,4,0,2,-1,,float32\n"
+        "slave=41,4,0,2,.,,float32\n"
+        "slave=41,4,0,2,1.2.3,,float32\n"
+        "slave=41,4,0,2,1234567890,,float32\n"  /* 10 digits */
+        "slave=41,4,0,3,,,float32\n"           /* odd count */
+        "slave=41,1,0,2,,,float32\n";          /* coils are bits */
+    CHECK_EQ(parse(s, &c), 0);
+    CHECK_EQ(c.slave_count, 5);
+    CHECK_EQ(c.slaves[0].value_type, MB_TYPE_FLOAT32);
+    CHECK_EQ(c.slaves[0].deadband, mb_bf16_from_float(0.5f));
+    CHECK(mb_float_from_bf16(c.slaves[0].deadband) == 0.5f);
+    CHECK_EQ(c.slaves[1].value_type, MB_TYPE_FLOAT32_SWAP);
+    CHECK_EQ(c.slaves[1].deadband, 0);
+    CHECK(mb_float_from_bf16(c.slaves[2].deadband) == 100.0f);
+    CHECK(mb_float_from_bf16(c.slaves[3].deadband) == 0.25f);
+    float big = mb_float_from_bf16(c.slaves[4].deadband);   /* ~3 significant digits */
+    CHECK(big > 995000.0f && big < 1005000.0f);
+}
+
 /* ModbusTask only polls (read functions 1-4) and calls
  * modbus_constructRawFrame(..., writeRegisters = NULL). A write function
  * (5/6/15/16) in the config would make it dereference NULL and put garbage
@@ -194,7 +226,7 @@ static void bad_value_types_rejected(void)
         "slave=1,3,0,3,,,int32\n"        /* odd count: half a value */
         "slave=2,1,0,2,,,int16\n"        /* coils are bits */
         "slave=3,2,0,2,,,uint32\n"       /* discrete inputs too */
-        "slave=4,3,0,2,,,float32\n"      /* unknown type */
+        "slave=4,3,0,4,,,float64\n"      /* unknown type */
         "slave=5,3,0,2,,,int32,\n"       /* eighth field */
         "slave=6,3,0,2,,,uint16\n";
     CHECK_EQ(parse(s, &c), 0);
@@ -608,5 +640,6 @@ int main(void)
     RUN(stream_file_too_large_refused);
     RUN(stream_begin_resets);
     RUN(long_bit_lines_accepted);
+    RUN(float32_types_and_decimal_deadband);
     TEST_MAIN_END();
 }

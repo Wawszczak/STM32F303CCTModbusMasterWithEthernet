@@ -408,6 +408,111 @@ static void bit_line_retry_resumes_and_sends_latest(void)
     CHECK(!telem_has_pending());
 }
 
+/* ---------------------------------------------------------------- float32 */
+static uint32_t fbits(float f) { MbFloatBits b = { .f = f }; return b.u; }
+
+static void check_float(float v, const char *want)
+{
+    char out[TELEM_PAYLOAD_MAX];
+    int n = telem_format_float(out, sizeof out, v);
+    CHECK_STR(out, want);
+    CHECK_EQ(n, (int)strlen(want));
+}
+
+static void float_payload_plain_decimal(void)
+{
+    check_float(0.0f, "0");
+    check_float(-0.0f, "0");
+    check_float(21.5f, "21.5");
+    check_float(-0.125f, "-0.125");
+    check_float(400.0f, "400");
+    check_float(0.1f, "0.1");
+    check_float(1.0f / 3.0f, "0.333");
+    check_float(2.0f / 3.0f, "0.667");
+    check_float(0.9996f, "1");                /* rounds up into the integer */
+    check_float(-0.0004f, "-4e-4");           /* below 0.001: not "-0" */
+    check_float(0.001f, "0.001");
+    check_float(123456.789f, "123456.789");
+    check_float(100000000.0f, "100000000");   /* x * 1000 would round in float */
+    check_float(-999999936.0f, "-999999936"); /* longest plain form */
+    check_float(1e9f, "1e9");
+    check_float(1.2345e12f, "1.235e12");      /* also 1.2344999e12 in float */
+    check_float(-4.5e-5f, "-4.5e-5");
+    check_float(3.4028235e38f, "3.403e38");
+    check_float(1e-45f, "1.401e-45");         /* subnormal */
+    check_float(9.9996e9f, "1e10");           /* mantissa rounds up to 10 */
+    MbFloatBits nan = { .u = 0x7FC00000u }, inf = { .u = 0x7F800000u }, ninf = { .u = 0xFF800000u };
+    check_float(nan.f, "nan");
+    check_float(inf.f, "inf");
+    check_float(ninf.f, "-inf");
+}
+
+static void float32_word_order(void)
+{
+    setup(2, 4);
+    cfg.slaves[0].value_type = MB_TYPE_FLOAT32;
+    cfg.slaves[1].value_type = MB_TYPE_FLOAT32_SWAP;
+    uint32_t a = fbits(21.5f), b = fbits(-1013.25f);
+    uint16_t hi_first[4] = {(uint16_t)(a >> 16), (uint16_t)a, (uint16_t)(b >> 16), (uint16_t)b};
+    uint16_t lo_first[4] = {(uint16_t)a, (uint16_t)(a >> 16), (uint16_t)b, (uint16_t)(b >> 16)};
+    telem_update(0, hi_first, 4);
+    telem_update(1, lo_first, 4);
+    CHECK_EQ(telem_publish_pending(fake_publish, NULL), 4);
+    CHECK_STR(log_[0].topic, "plant/dev1/1/holding/0");
+    CHECK_STR(log_[0].payload, "21.5");
+    CHECK_STR(log_[1].topic, "plant/dev1/1/holding/2");
+    CHECK_STR(log_[1].payload, "-1013.25");
+    CHECK_STR(log_[2].topic, "plant/dev1/2/holding/100");
+    CHECK_STR(log_[2].payload, "21.5");
+    CHECK_STR(log_[3].payload, "-1013.25");
+}
+
+static void set_float(float f)
+{
+    uint32_t u = fbits(f);
+    uint16_t r[2] = {(uint16_t)(u >> 16), (uint16_t)u};
+    telem_update(0, r, 2);
+}
+
+static void float32_deadband_in_value_units(void)
+{
+    setup(1, 2);
+    cfg.slaves[0].value_type = MB_TYPE_FLOAT32;
+    cfg.slaves[0].deadband = mb_bf16_from_float(0.5f);
+    set_float(20.0f);
+    CHECK_EQ(telem_publish_pending(fake_publish, NULL), 1);
+    set_float(20.4f);                          /* 0.4 < 0.5 */
+    CHECK(!telem_has_pending());
+    set_float(19.5f);                          /* -0.5: far enough */
+    CHECK_EQ(telem_publish_pending(fake_publish, NULL), 1);
+    CHECK_STR(log_[1].payload, "19.5");
+    MbFloatBits nan = { .u = 0x7FC00000u }, inf = { .u = 0x7F800000u };
+    set_float(nan.f);                          /* to NaN: always */
+    CHECK_EQ(telem_publish_pending(fake_publish, NULL), 1);
+    CHECK_STR(log_[2].payload, "nan");
+    set_float(nan.f);                          /* NaN again: nothing new */
+    CHECK(!telem_has_pending());
+    set_float(19.6f);                          /* back from NaN: always */
+    CHECK_EQ(telem_publish_pending(fake_publish, NULL), 1);
+    set_float(inf.f);
+    CHECK_EQ(telem_publish_pending(fake_publish, NULL), 1);
+    CHECK_STR(log_[4].payload, "inf");
+    set_float(inf.f);                          /* inf - inf = NaN: unchanged */
+    CHECK(!telem_has_pending());
+}
+
+static void float32_deadband_zero_publishes_every_change(void)
+{
+    setup(1, 2);
+    cfg.slaves[0].value_type = MB_TYPE_FLOAT32;
+    set_float(1.0f);
+    set_float(1.0000001f);
+    CHECK_EQ(telem_publish_pending(fake_publish, NULL), 1);
+    CHECK_STR(log_[0].payload, "1");           /* the latest value, shown rounded */
+    set_float(1.0000001f);
+    CHECK(!telem_has_pending());
+}
+
 int main(void)
 {
     RUN(one_topic_per_register_with_plain_number);
@@ -432,5 +537,9 @@ int main(void)
     RUN(coil_line_of_12_bits_one_topic_per_coil);
     RUN(discrete_line_of_32_bits);
     RUN(bit_line_retry_resumes_and_sends_latest);
+    RUN(float_payload_plain_decimal);
+    RUN(float32_word_order);
+    RUN(float32_deadband_in_value_units);
+    RUN(float32_deadband_zero_publishes_every_change);
     TEST_MAIN_END();
 }
