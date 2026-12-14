@@ -1,0 +1,70 @@
+{% extends "base.html" %}
+{% block title %}{{ g.name or g.mac }}{% endblock %}
+{% block body %}
+<div class="titlebar">
+  <h1>{{ g.name or g.mac }}</h1>
+  <span class="state {{ state }}">{{ state }}</span>
+  <span class="grow"></span>
+  <a class="button {{ 'primary' if state == 'bare' else '' }}" href="/gw/{{ g.mac }}/setup">{{ 'Configure' if state == 'bare' else 'Edit settings' }}</a>
+  {% if state != 'bare' %}
+  <form method="post" action="/gw/{{ g.mac }}/reboot" class="inline" onsubmit="return confirm('Restart the gateway? Polling stops for about 10 s.')">
+    <input type="hidden" name="csrf" value="{{ csrf }}"><button>Restart</button></form>
+  {% endif %}
+</div>
+{% if request.query_params.get('saved') %}<p class="note">Config saved. The gateway reads it at its next start: restart it to apply.</p>{% endif %}
+{% if request.query_params.get('rebooting') %}<p class="note">Restart sent.</p>{% endif %}
+
+<section class="grid">
+<div class="card">
+  <h2>Runtime</h2>
+  <dl>
+    <dt>MAC</dt><dd class="mono">{{ g.mac }}</dd>
+    <dt>IP</dt><dd class="mono">{{ g.ip }} {% if g.netmask %}/ {{ g.netmask }}{% endif %}</dd>
+    <dt>Router</dt><dd class="mono">{{ g.gateway }}</dd>
+    <dt>Firmware</dt><dd>{{ g.version or '?' }} {% if g.built %}<span class="muted">(built {{ g.built }})</span>{% endif %}</dd>
+    <dt>Started</dt><dd data-time="{{ g.booted_at }}">{{ g.booted_at }}</dd>
+    <dt>Last reset</dt><dd>{{ g.reset_cause }}</dd>
+    <dt>MQTT</dt><dd>{{ g.mqtt_status or '?' }} <span class="muted mono">{{ prefix }}</span></dd>
+    <dt>Bus</dt><dd>{{ g.bus_stats }}</dd>
+    <dt>Last heard</dt><dd data-time="{{ g.last_seen }}">{{ g.last_seen }}</dd>
+  </dl>
+  <form method="post" action="/gw/{{ g.mac }}/name" class="row">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input name="name" value="{{ g.name }}" placeholder="Name, e.g. F1 cabinet" maxlength="64">
+    <button>Rename</button>
+  </form>
+</div>
+
+{% if state != 'bare' %}
+<div class="card">
+  <h2>Read registers</h2>
+  <p class="muted">Reads through the gateway; nothing is written to the bus.</p>
+  <form id="readform" class="row" data-mac="{{ g.mac }}">
+    <input name="req" placeholder="slave,fc,address,count e.g. 111,3,16,4" required pattern="\d+,[1-4],\d+(,\d+)?">
+    <button>Read</button>
+  </form>
+  <pre id="readout" class="out"></pre>
+</div>
+{% endif %}
+</section>
+
+<section class="card">
+  <h2>Log <span class="muted">(live)</span> <a class="small" href="/logs?host={{ g.host }}">history</a></h2>
+  <div id="live" class="log" data-host="{{ g.host }}">{% for e in recent %}<div class="lv-{{ e.level }}"><span class="t">{{ e.t[11:19] }}</span> {{ e.msg }}</div>{% endfor %}</div>
+</section>
+
+{% if cfg_text %}
+<section class="card">
+  <h2>Config file <span class="muted mono">{{ g.mac }}.cfg</span></h2>
+  <form method="post" action="/gw/{{ g.mac }}/cfg">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <textarea name="text" rows="16" class="mono" spellcheck="false">{{ cfg_text }}</textarea>
+    <button>Save file</button>
+  </form>
+</section>
+{% endif %}
+
+<form method="post" action="/gw/{{ g.mac }}/forget" class="danger" onsubmit="return confirm('Remove this gateway from the list? Its config file stays.')">
+  <input type="hidden" name="csrf" value="{{ csrf }}"><button class="link">Remove from the list</button>
+</form>
+{% endblock %}

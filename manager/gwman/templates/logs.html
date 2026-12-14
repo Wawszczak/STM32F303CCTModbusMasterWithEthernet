@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block title %}Logs{% endblock %}
+{% block body %}
+<h1>Logs</h1>
+<form class="row" method="get">
+  <select name="host" onchange="this.form.day.value='';this.form.submit()">
+    {% for h in hosts %}<option value="{{ h }}" {{ 'selected' if h == host }}>{{ names.get(h) or h }}{% if names.get(h) %} ({{ h }}){% endif %}</option>{% endfor %}
+  </select>
+  <select name="day" onchange="this.form.submit()">{% for d in days %}<option {{ 'selected' if d == day }}>{{ d }}</option>{% endfor %}</select>
+  <input id="filter" placeholder="Filter, e.g. timeout">
+  <label class="check"><input type="checkbox" id="onlywarn"> warnings only</label>
+</form>
+<div id="history" class="log tall">{% for l in lines %}<div>{{ l }}</div>{% endfor %}</div>
+{% endblock %}

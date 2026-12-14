@@ -35,3 +35,8 @@ device-configs/
 
 # bootloader build output (tools/build-boot.ps1)
 bootloader/build/
+
+# manager (gwman) development
+manager/.venv/
+manager/**/__pycache__/
+manager/.pytest_cache/

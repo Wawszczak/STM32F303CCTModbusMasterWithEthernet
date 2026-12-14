@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block body %}
+<h1>Gateways</h1>
+{% if not rows %}
+<p class="empty">No gateway yet. Point DHCP option 66 (TFTP server) at this machine and power a gateway on:
+it asks for its config file and shows up here.</p>
+{% else %}
+<table class="list">
+<thead><tr><th>Name</th><th>MAC</th><th>State</th><th>IP</th><th>Firmware</th><th>Last heard</th><th></th></tr></thead>
+<tbody>
+{% for g, st in rows %}
+<tr>
+  <td><a href="/gw/{{ g.mac }}">{{ g.name or '(no name)' }}</a></td>
+  <td class="mono">{{ g.mac }}</td>
+  <td><span class="state {{ st }}">{{ {'bare':'new, no config','online':'online','offline':'offline','configured':'configured'}[st] }}</span></td>
+  <td class="mono">{{ g.ip }}</td>
+  <td>{{ g.version }}</td>
+  <td class="muted" data-time="{{ g.last_seen }}">{{ g.last_seen }}</td>
+  <td>{% if st == 'bare' %}<a class="button primary" href="/gw/{{ g.mac }}/setup">Configure</a>{% endif %}</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+{% endif %}
+{% endblock %}
