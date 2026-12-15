@@ -198,13 +198,13 @@ Tests: rejection of a bad file, a run with a fake gateway (ok, CRC error, no ret
   47 characters). A file with the same name and other contents is refused: delete it first.
 - Update run: choose a file and gateways, type the file name to confirm. Gateways go one at a time:
   `cmd/update` → `reply/update` (up to 180 s for the TFTP fetch) → wait up to 150 s for the boot log
-  `[BOOT] Firmware: <version>` from that gateway. A gateway that already runs the version is skipped.
+  `<prefix>/info` with the new version (sent on every MQTT connect; older firmware: the boot log `[BOOT] Firmware: <version>`). A gateway that already runs the version is skipped.
   The first failure (error reply, no reply, restart with the old version, no return) stops the run;
   *Stop after this gateway* ends it after the current one. Progress refreshes on the page every 2 s
   (`GET /api/firmware/run`).
 - Old firmware without OTA cannot be told apart in advance (both report a version string), so it is not
   greyed out: it shows up as *no answer* with a hint, and the run stops there. Flash it with ST-LINK once.
-- The return is detected from syslog, so the gateway must send its log to this container
+- Without `<prefix>/info` (old firmware) the return is detected from syslog, so such a gateway must send its log to this container
   (`syslog_server=` or DHCP option 7).
 
 ### Stage 7. Generating openHAB configuration

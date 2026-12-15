@@ -7,8 +7,9 @@ the panel accepts is one the gateway accepts too.
 An update run goes through the chosen gateways one at a time:
   <prefix>/cmd/update <file>  ->  the gateway fetches the file over TFTP (from this
   container: DHCP option 66), checks it and answers on <prefix>/reply/update;
-  then it reboots, the bootloader installs the image, and the gateway's boot log
-  reports the new version. Any failure stops the run: the rest stay as they are.
+  then it reboots, the bootloader installs the image, and the gateway reports the
+  new version in <prefix>/info when it connects to MQTT again (or, older firmware,
+  in its boot log). Any failure stops the run: the rest stay as they are.
 """
 from __future__ import annotations
 
@@ -236,11 +237,13 @@ class Updater:
         while asyncio.get_running_loop().time() < deadline:
             await asyncio.sleep(self.poll)
             g = self.registry.get(t.mac)
-            if g and g.version == run.version and _after(g.booted_at, t0):
+            # back: a fresh <prefix>/info (every MQTT connect), or a boot log line
+            back = g and (_after(g.info_at, t0, 0) or _after(g.booted_at, t0))
+            if back and g.version == run.version:
                 t.state, t.detail = "done", f"runs {run.version}"
                 t.finished = _now().isoformat(timespec="seconds")
                 return True
-            if g and _after(g.booted_at, t0) and g.version and g.version != run.version:
+            if back and g.version and g.version != run.version:
                 t.state = "failed"
                 t.detail = (f"restarted with {g.version}: the bootloader did not install the image "
                             "(see the gateway's log)")
@@ -249,14 +252,14 @@ class Updater:
         g = self.registry.get(t.mac)
         back = g and g.mqtt_status == "online" and _after(g.mqtt_status_at, t0)
         t.state = "failed"
-        t.detail = ("back online, but no boot log with the new version arrived (does it send syslog here?)"
+        t.detail = ("back online, but it reported no version (no <prefix>/info, and no boot log here)"
                     if back else f"not back within {self.return_timeout:g} s")
         t.finished = _now().isoformat(timespec="seconds")
         return False
 
 
-def _after(iso: str, t0: dt.datetime) -> bool:
+def _after(iso: str, t0: dt.datetime, slack: float = 5) -> bool:
     try:
-        return dt.datetime.fromisoformat(iso) >= t0 - dt.timedelta(seconds=5)
+        return dt.datetime.fromisoformat(iso) >= t0 - dt.timedelta(seconds=slack)
     except (TypeError, ValueError):
         return False

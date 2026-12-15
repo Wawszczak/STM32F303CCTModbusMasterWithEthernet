@@ -60,6 +60,7 @@ class Gateway:
     gateway: str = ""
     tftp_server: str = ""
     bus_stats: str = ""
+    info_at: str = ""                  # last <prefix>/info: sent on every MQTT connect
     config_summary: str = ""
     mqtt_status: str = ""               # online / offline, from <prefix>/status
     mqtt_status_at: str = ""
@@ -190,6 +191,7 @@ class Registry:
             g = self.gw.get(mac)
             if not g:
                 return
+            self._set(g, info_at=now().isoformat())          # full precision: compared with the update start
             if isinstance(info.get("fw"), str) and info["fw"]:
                 self._set(g, version=info["fw"][:64])
             if isinstance(info.get("ip"), str) and IP_RE.fullmatch("[IP] " + info["ip"]):

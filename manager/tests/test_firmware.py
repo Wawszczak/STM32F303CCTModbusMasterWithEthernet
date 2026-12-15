@@ -68,8 +68,9 @@ def test_firmware_page_upload_and_delete(client):
 class FakeGateways:
     """Answers cmd/update like the firmware, then 'reboots' with a boot log."""
 
-    def __init__(self, core, fail=(), boot_version=None, silent=()):
+    def __init__(self, core, fail=(), boot_version=None, silent=(), info_only=False):
         self.core, self.fail, self.boot_version, self.silent = core, set(fail), boot_version, set(silent)
+        self.info_only = info_only
         self.sent = []
         core.mqtt.command = self.command
 
@@ -85,6 +86,9 @@ class FakeGateways:
         return {"file": payload, "result": "ok", "version": info.version, "bytes": info.length, "ms": 900}
 
     def boot(self, mac, version):
+        if self.info_only:                          # boot log to another syslog server: only MQTT
+            self.core.registry.on_info(mac, {"mac": mac, "fw": version})
+            return
         host = "stm32-" + mac.replace("-", "")
         now = dt.datetime.now().astimezone()
         for msg in ("[0.006] [BOOT] RST: SFT", f"[0.300] [BOOT] Firmware: {version} (built x)"):
@@ -159,3 +163,14 @@ def test_update_needs_confirmation_and_a_valid_file(two):
     assert "choose a valid firmware file" in start(two, [MAC], file="missing.fw").text
     assert "choose at least one gateway" in start(two, []).text
     assert gws.sent == [] and two.core.updater.run is None
+
+
+def test_update_confirmed_by_info_without_boot_log(two):
+    two.core.registry.on_info(MAC, {"fw": "v1"})          # retained info from before the update
+    FakeGateways(two.core, info_only=True)
+    start(two, [MAC])
+    t = wait_run(two).targets[0]
+    assert t.state == "done" and t.from_version == "v1"
+    assert "v3" in two.get("/firmware").text
+    start(two, [MAC])                                     # same file again: skipped
+    assert wait_run(two).targets[0].state == "skipped"
