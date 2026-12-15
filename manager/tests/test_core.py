@@ -62,3 +62,27 @@ def test_registry_learns(tmp_path):
     r.save()
     r2 = Registry(tmp_path, tftp)
     assert r2.get("02-2B-00-24-00-03").version == "ota-test-2"
+
+
+def test_registry_ip_sources(tmp_path):
+    """A laptop asking TFTP for a gateway's config, or sending a line as that gateway,
+    does not replace the address the gateway reported itself."""
+    tftp = tmp_path / "tftp"
+    tftp.mkdir()
+    r = Registry(tmp_path, tftp)
+    mac, host = "02-2B-00-24-00-03", "stm32-022B00240003"
+    now = dt.datetime.now().astimezone()
+    line = lambda ip, msg: r.on_log(logs.Entry(now, ip, host, "modbus-gw", "info", msg))
+    r.on_tftp("10.0.0.5", f"{mac}.cfg", True)
+    assert (r.get(mac).ip, r.get(mac).ip_from) == ("10.0.0.5", "tftp")
+    line("10.0.0.5", "[6.128] [IP] 10.0.0.5")
+    assert r.get(mac).ip_from == "boot"
+    r.on_tftp("172.16.9.9", f"{mac}.cfg", True)          # the laptop testing the TFTP server
+    line("172.16.9.9", "[9.000] [MB] test")               # or sending a test line
+    assert r.get(mac).ip == "10.0.0.5"
+    line("10.0.0.7", "[6.128] [IP] 10.0.0.7")             # a new DHCP lease, reported by the gateway
+    assert r.get(mac).ip == "10.0.0.7"
+    # an entry saved by an older version (no ip_from) is corrected by the next real line
+    r.gw[r.get(mac).mac].ip, r.gw[r.get(mac).mac].ip_from = "172.16.9.9", ""
+    line("10.0.0.7", "[70.1] [MB] Stats 60 s")
+    assert r.get(mac).ip == "10.0.0.7"

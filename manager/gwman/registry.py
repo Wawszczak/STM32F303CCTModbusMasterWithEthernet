@@ -22,10 +22,14 @@ HOST_RE = re.compile(r"^stm32-([0-9A-Fa-f]{12})$")
 SILENT_RE = re.compile(r"^\[MB\] Slave (\d+) fc(\d+) reg (\d+) silent")
 AGAIN_RE = re.compile(r"^\[MB\] Slave (\d+) answering again")
 UPTIME_RE = re.compile(r"^\[(\d+)\.(\d{3})\] ")
+IP_RE = re.compile(r"\[IP\] (\d+\.\d+\.\d+\.\d+)$")
+# How much an address says about the gateway itself: anyone can ask TFTP for <MAC>.cfg
+# (a laptop testing the server) or send a line as stm32-<MAC>; only the boot log line is
+# the gateway's own word. A weaker source never replaces a stronger one.
+IP_RANK = {"": 0, "tftp": 1, "syslog": 2, "boot": 3}
 LINE_FACTS = [
     (re.compile(r"\[BOOT\] Firmware: (.+?) \(built (.+)\)$"), ("version", "built")),
     (re.compile(r"\[BOOT\] RST: (.+)$"), ("reset_cause",)),
-    (re.compile(r"\[IP\] (\d+\.\d+\.\d+\.\d+)$"), ("ip",)),
     (re.compile(r"\[MASK\] (\S+)$"), ("netmask",)),
     (re.compile(r"\[GW\] (\S+)$"), ("gateway",)),
     (re.compile(r"\[NET\] TFTP server from \S+ \S+: (\S+)$"), ("tftp_server",)),
@@ -43,6 +47,7 @@ class Gateway:
     mac: str
     name: str = ""
     ip: str = ""
+    ip_from: str = ""                   # boot (its own [IP] line) > syslog (sender) > tftp (requester)
     first_seen: str = ""
     last_seen: str = ""
     last_cfg_request: str = ""
@@ -109,6 +114,10 @@ class Registry:
             self.dirty = True
         return g
 
+    def _ip(self, g: Gateway, ip: str, source: str) -> None:
+        if ip and IP_RANK[source] >= IP_RANK.get(g.ip_from, 0):
+            self._set(g, ip=ip, ip_from=source)
+
     def _set(self, g: Gateway, **kv) -> None:
         for k, v in kv.items():
             if getattr(g, k) != v:
@@ -141,7 +150,8 @@ class Registry:
         with self._lock:
             g = self._get(mac)
             t = now().isoformat(timespec="seconds")
-            self._set(g, ip=ip, last_seen=t, last_cfg_request=t, cfg_missing=not found)
+            self._set(g, last_seen=t, last_cfg_request=t, cfg_missing=not found)
+            self._ip(g, ip, "tftp")
 
     def on_log(self, e: Entry) -> None:
         m = HOST_RE.match(e.host)
@@ -149,9 +159,14 @@ class Registry:
             return
         with self._lock:
             g = self._get(cfgfile.norm_mac(m.group(1)))
-            self._set(g, ip=e.ip, last_seen=e.received.isoformat(timespec="seconds"))
+            self._set(g, last_seen=e.received.isoformat(timespec="seconds"))
             up = UPTIME_RE.match(e.msg)
             body = e.msg[up.end():] if up else e.msg
+            own = IP_RE.search(body)
+            if own:
+                self._ip(g, own.group(1), "boot")
+            elif e.ip:
+                self._ip(g, e.ip, "syslog")
             sm, am = SILENT_RE.match(body), AGAIN_RE.match(body)
             if sm:
                 key = f"{sm.group(1)} fc{sm.group(2)} reg {sm.group(3)}"
