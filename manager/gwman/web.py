@@ -9,6 +9,7 @@ import re
 from pathlib import Path
 from urllib.parse import urlencode
 
+import httpx
 from fastapi import Depends, FastAPI, Form, HTTPException, Request
 from fastapi.responses import (HTMLResponse, JSONResponse, RedirectResponse, Response,
                                StreamingResponse)
@@ -16,7 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from . import busload, cfgfile, devtypes, lines, logs
-from .auth import COOKIE, Auth, AuthError, Session
+from .auth import COOKIE, OH_REFRESH_KEY, OH_SESSION_COOKIE, Auth, AuthError, Session
 from .mqttc import Mqtt
 from .plans import PlanError, PlanStore
 from .registry import Registry
@@ -216,12 +217,32 @@ def create_app(opt: Options) -> FastAPI:
         return tpl.TemplateResponse(request, name, ctx)
 
     @web.get("/auth/login")
-    async def login(request: Request):
+    async def login(request: Request, sso: str = ""):
+        if core.opt.auth == "openhab" and sso != "0":
+            # first try the openHAB UI session of this browser (same origin), see Auth.sso
+            return tpl.TemplateResponse(request, "sso.html", {"base": B, "asset_v": asset_v(),
+                                                              "refresh_key": OH_REFRESH_KEY})
         try:
             url = await core.auth.login_url(request.state.session, str(request.base_url))
         except AuthError as ex:
             return page(request, "error.html", message=str(ex))
         return RedirectResponse(url, status_code=303)
+
+    @web.post("/auth/sso")
+    async def sso(request: Request, refresh_token: str = Form("")):
+        # A custom header: a page of another site cannot send it without a CORS preflight,
+        # so nobody can log this browser in with their own openHAB session.
+        if request.headers.get("x-gwman-sso") != "1":
+            raise HTTPException(403, "missing header")
+        s = request.state.session
+        origin = core.opt.public_url or str(request.base_url).rstrip("/")
+        origin = "/".join(origin.split("/")[:3])               # scheme://host[:port]
+        try:
+            await core.auth.sso(s, refresh_token, request.cookies.get(OH_SESSION_COOKIE, ""), origin)
+        except (AuthError, httpx.HTTPError) as ex:
+            log.info("login from the openHAB session failed: %s", ex)
+            return JSONResponse({"error": str(ex)}, status_code=401)
+        return {"next": B + (s.next_url or "/")}
 
     @web.get("/auth/callback")
     async def callback(request: Request, code: str = "", state: str = "", error: str = ""):

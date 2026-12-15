@@ -22,6 +22,8 @@ from .settings import Options
 
 log = logging.getLogger("gwman.auth")
 COOKIE = "gwman_sid"
+OH_SESSION_COOKIE = "X-OPENHAB-SESSIONID"     # openHAB UI session, Path=/ on its origin
+OH_REFRESH_KEY = "openhab.ui:refreshToken"   # where the openHAB UI keeps it (localStorage)
 SESSION_TTL = 12 * 3600
 
 
@@ -40,6 +42,7 @@ class Session:
     verifier: str = ""
     next_url: str = "/"
     redirect: str = ""                    # redirect_uri of the login, reused to refresh
+    oh_cookie: str = ""                   # openHAB UI session cookie, when logged in from that session
 
     @property
     def logged_in(self) -> bool:
@@ -137,6 +140,29 @@ class Auth:
             s.provider = "oidc"
         s.created = time.time()
 
+    async def sso(self, s: Session, refresh_token: str, oh_cookie: str, client_id: str) -> None:
+        """Log in from the openHAB UI's own session in the same browser.
+
+        The panel shares openHAB's origin, so its page can read the UI's refresh token
+        (localStorage) and the browser sends the UI's session cookie along. openHAB
+        refreshes such a session only together with that cookie. Logging out in openHAB
+        ends the session, and with it our next refresh.
+        """
+        if self.opt.auth != "openhab" or not self.opt.openhab_url:
+            raise AuthError("login from the openHAB session needs GWMAN_AUTH=openhab")
+        if not refresh_token:
+            raise AuthError("no openHAB session in this browser")
+        form = {"grant_type": "refresh_token", "refresh_token": refresh_token, "client_id": client_id}
+        tok = await self._post(f"{self.opt.openhab_url}/rest/auth/token", form, oh_cookie)
+        user = tok.get("user") or {}
+        if "administrator" not in (user.get("roles") or []):
+            raise AuthError(f"openHAB user {user.get('name', '?')} is not an administrator")
+        s.user, s.provider = user.get("name", "openHAB user"), "openhab"
+        s.access_token, s.refresh_token = tok.get("access_token", ""), tok.get("refresh_token", refresh_token)
+        s.token_expires = time.time() + int(tok.get("expires_in", 3600)) - 60
+        s.redirect, s.oh_cookie, s.state = client_id, oh_cookie, ""
+        s.created = time.time()
+
     async def openhab_token(self, s: Session) -> str | None:
         """A valid openHAB access token from the login, refreshed when needed."""
         if s.provider != "openhab" or not s.refresh_token:
@@ -145,16 +171,19 @@ class Auth:
             return s.access_token
         form = {"grant_type": "refresh_token", "refresh_token": s.refresh_token,
                 "client_id": s.redirect, "redirect_uri": s.redirect}
-        tok = await self._post(f"{self.opt.openhab_url}/rest/auth/token", form)
+        tok = await self._post(f"{self.opt.openhab_url}/rest/auth/token", form, s.oh_cookie)
         s.access_token = tok.get("access_token", "")
         s.refresh_token = tok.get("refresh_token", s.refresh_token)
         s.token_expires = time.time() + int(tok.get("expires_in", 3600)) - 60
         return s.access_token
 
     # -- helpers --------------------------------------------------------
-    async def _post(self, url: str, form: dict) -> dict:
+    async def _post(self, url: str, form: dict, oh_cookie: str = "") -> dict:
+        headers = {"Accept": "application/json"}
+        if oh_cookie:
+            headers["Cookie"] = f"{OH_SESSION_COOKIE}={oh_cookie}"
         async with httpx.AsyncClient(timeout=15) as c:
-            r = await c.post(url, data=form, headers={"Accept": "application/json"})
+            r = await c.post(url, data=form, headers=headers)
         if r.status_code != 200:
             raise AuthError(f"token request refused: HTTP {r.status_code} {r.text[:200]}")
         return r.json()

@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Signing in · gwman</title>
+<link rel="stylesheet" href="{{ base }}/static/app.css?v={{ asset_v }}">
+</head>
+<body>
+<main>
+<p class="muted">Signing in…</p>
+<noscript><p><a href="{{ base }}/auth/login?sso=0">Continue to the openHAB login</a></p></noscript>
+</main>
+<script>
+// Reuse the openHAB UI session of this browser if there is one, else the normal login.
+(async () => {
+  const base = {{ base | tojson }};
+  const fallback = () => location.replace(base + '/auth/login?sso=0');
+  let token = null;
+  try { token = localStorage.getItem({{ refresh_key | tojson }}); } catch (e) { /* storage blocked */ }
+  if (!token) return fallback();
+  try {
+    const r = await fetch(base + '/auth/sso', {method: 'POST', headers: {'X-Gwman-Sso': '1'},
+                                               body: new URLSearchParams({refresh_token: token})});
+    if (r.ok) return location.replace((await r.json()).next);
+  } catch (e) { /* openHAB unreachable */ }
+  fallback();
+})();
+</script>
+</body>
+</html>

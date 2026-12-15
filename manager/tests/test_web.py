@@ -329,7 +329,7 @@ def test_base_path_openhab_login(tmp_path):
     with TestClient(create_app(opt)) as c:
         r = c.get("/gwman/plans", follow_redirects=False)
         assert r.status_code == 303 and r.headers["location"] == "/gwman/auth/login"
-        r = c.get("/gwman/auth/login", follow_redirects=False)
+        r = c.get("/gwman/auth/login?sso=0", follow_redirects=False)
         loc = r.headers["location"]
         # same origin as openHAB: its login page accepts the redirect without a prompt
         assert loc.startswith("https://openhab.example/auth?")
@@ -352,7 +352,7 @@ def test_old_root_cookie_does_not_hide_session(tmp_path):
         raise AuthError("no openHAB here")
     app.state.core.auth._post = no_openhab
     with TestClient(app) as c:
-        r = c.get("/gwman/auth/login", follow_redirects=False)
+        r = c.get("/gwman/auth/login?sso=0", follow_redirects=False)
         sid = re.search(r"gwman_sid=([^;]+)", r.headers["set-cookie"]).group(1)
         state = re.search(r"state=([^&]+)", r.headers["location"]).group(1)
         c.cookies.clear()
@@ -361,3 +361,54 @@ def test_old_root_cookie_does_not_hide_session(tmp_path):
         # the state matched (the code exchange then fails: no openHAB here), and the stale cookie is dropped
         assert "login state does not match" not in r.text and "no openHAB here" in r.text
         assert any("Path=/;" in h and "gwman_sid=" in h for h in r.headers.get_list("set-cookie"))
+
+
+# ---------------------------------------------------------------- login from the openHAB UI session
+@pytest.fixture()
+def oh(tmp_path):
+    opt = Options(data=tmp_path, auth="openhab", feed_port=0, base_path="/gwman",
+                  public_url="https://openhab.example/gwman", openhab_url="https://openhab.example")
+    prepare_data_dir(opt)
+    app = create_app(opt)
+    calls = []
+    roles = {"value": ["administrator", "user"]}
+
+    async def fake_post(url, form, oh_cookie=""):
+        calls.append((url, dict(form), oh_cookie))
+        return {"access_token": "AT", "refresh_token": form.get("refresh_token", "RT"), "expires_in": 3600,
+                "user": {"name": "anna", "roles": roles["value"]}}
+    app.state.core.auth._post = fake_post
+    with TestClient(app, base_url="https://openhab.example") as c:
+        c.core, c.calls, c.roles = app.state.core, calls, roles
+        yield c
+
+
+def test_sso_page_then_login_from_openhab_session(oh):
+    r = oh.get("/gwman/plans", follow_redirects=False)
+    assert r.headers["location"] == "/gwman/auth/login"
+    page = oh.get("/gwman/auth/login").text
+    assert "openhab.ui:refreshToken" in page and "/auth/login?sso=0" in page
+    # without the header (e.g. a form on another site) nothing happens
+    assert oh.post("/gwman/auth/sso", data={"refresh_token": "UIRT"}).status_code == 403
+    oh.cookies.set("X-OPENHAB-SESSIONID", "UISESSION", domain="openhab.example", path="/")
+    r = oh.post("/gwman/auth/sso", data={"refresh_token": "UIRT"}, headers={"X-Gwman-Sso": "1"})
+    assert r.status_code == 200 and r.json()["next"] == "/gwman/plans"
+    url, form, cookie = oh.calls[-1]
+    assert url == "https://openhab.example/rest/auth/token" and cookie == "UISESSION"
+    assert form == {"grant_type": "refresh_token", "refresh_token": "UIRT", "client_id": "https://openhab.example"}
+    assert "anna" in oh.get("/gwman/plans").text
+    # the later refresh of the openHAB token goes with the same UI session cookie
+    s = next(s for s in oh.core.auth.sessions.values() if s.user == "anna")
+    s.token_expires = 0
+    import asyncio
+    assert asyncio.run(oh.core.auth.openhab_token(s)) == "AT"
+    assert oh.calls[-1][2] == "UISESSION" and oh.calls[-1][1]["grant_type"] == "refresh_token"
+
+
+def test_sso_refused_for_non_admin_and_without_session(oh):
+    oh.roles["value"] = ["user"]
+    r = oh.post("/gwman/auth/sso", data={"refresh_token": "UIRT"}, headers={"X-Gwman-Sso": "1"})
+    assert r.status_code == 401 and "not an administrator" in r.json()["error"]
+    r = oh.post("/gwman/auth/sso", data={"refresh_token": ""}, headers={"X-Gwman-Sso": "1"})
+    assert r.status_code == 401
+    assert oh.get("/gwman/plans", follow_redirects=False).status_code == 303   # still logged out
