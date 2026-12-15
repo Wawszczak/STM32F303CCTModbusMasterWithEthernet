@@ -7,7 +7,7 @@ import json
 import logging
 import re
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import httpx
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
@@ -193,6 +193,14 @@ def create_app(opt: Options) -> FastAPI:
         sid, s = core.auth.session(sids)
         request.state.sid, request.state.session = sid, s
         path = request.url.path
+        public = core.auth.redirect_uri("")[:-len("/auth/callback")] if core.opt.public_url else ""
+        if (public and not s.logged_in and request.method == "GET"
+                and (path == "/auth/login" or not path.startswith(PUBLIC + ("/api/",)))
+                and request.url.netloc != urlsplit(public).netloc):
+            # Opened at another address (e.g. http://<ip>:8080): the login has to start where it
+            # ends, at public_url, or the callback there cannot find this browser's login state.
+            q = f"?{request.url.query}" if request.url.query else ""
+            return RedirectResponse(public + path + q, status_code=303)
         if not s.logged_in and not path.startswith(PUBLIC):
             if path.startswith("/api/"):
                 resp = JSONResponse({"error": "login needed"}, status_code=401)

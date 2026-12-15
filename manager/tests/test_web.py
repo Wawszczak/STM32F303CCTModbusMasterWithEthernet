@@ -326,7 +326,13 @@ def test_base_path_openhab_login(tmp_path):
     opt = Options(data=tmp_path, auth="openhab", feed_port=0, base_path="/gwman",
                   public_url="https://openhab.example", openhab_url="https://openhab.example")
     prepare_data_dir(opt)
-    with TestClient(create_app(opt)) as c:
+    with TestClient(create_app(opt), base_url="http://192.0.2.194:8080") as c:
+        # opened at the container's own address: go to public_url first, where the login ends
+        r = c.get("/logs?level=err", follow_redirects=False)
+        assert r.status_code == 303 and r.headers["location"] == "https://openhab.example/gwman/logs?level=err"
+        assert c.get("/auth/login", follow_redirects=False).headers["location"] == "https://openhab.example/gwman/auth/login"
+        assert c.get("/health").status_code == 200 and c.get("/api/firmware/run").status_code == 401
+    with TestClient(create_app(opt), base_url="https://openhab.example") as c:
         r = c.get("/gwman/plans", follow_redirects=False)
         assert r.status_code == 303 and r.headers["location"] == "/gwman/auth/login"
         r = c.get("/gwman/auth/login?sso=0", follow_redirects=False)
@@ -351,7 +357,7 @@ def test_old_root_cookie_does_not_hide_session(tmp_path):
     async def no_openhab(*_a, **_k):
         raise AuthError("no openHAB here")
     app.state.core.auth._post = no_openhab
-    with TestClient(app) as c:
+    with TestClient(app, base_url="https://openhab.example") as c:
         r = c.get("/gwman/auth/login?sso=0", follow_redirects=False)
         sid = re.search(r"gwman_sid=([^;]+)", r.headers["set-cookie"]).group(1)
         state = re.search(r"state=([^&]+)", r.headers["location"]).group(1)
