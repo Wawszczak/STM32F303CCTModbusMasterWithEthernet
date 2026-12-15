@@ -23,12 +23,12 @@ A device moves with all its lines, only between buses of the same speed and fram
   {% if m %}<p class="small muted">Measured now: {{ m.polls_per_s }} polls/s, timeout {{ m.timeout }}, slots missed {{ m.slots_missed }} (current config on the gateway)</p>{% endif %}
   {% for e in errors %}<p class="lvl error small mono">{{ e }}</p>{% endfor %}
   {% if load.devices %}
-  <table class="list compact">
+  <table class="list compact bustable">
     <thead><tr><th>Slave</th><th>Lines</th><th>Load</th><th>Reply ms</th><th>Move to</th><th></th></tr></thead>
     <tbody>
     {% for d in load.devices %}
     <tr>
-      <td class="mono">{{ d.slave }}</td><td>{{ d.lines }}</td><td>{{ '%.1f' % d.pct }} %</td>
+      <td class="mono">{{ d.slave }}</td><td>{{ d.lines }}</td><td class="nowrap">{{ '%.1f' % d.pct }} %</td>
       <td><form method="post" action="{{ base }}/plans/{{ plan.id }}/response" class="inline">
         <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="bus" value="{{ b.id }}">
         <input type="hidden" name="slave" value="{{ d.slave }}">
@@ -93,7 +93,7 @@ A device moves with all its lines, only between buses of the same speed and fram
 
 <section class="card">
   <h2>Add a bus</h2>
-  <form method="post" action="{{ base }}/plans/{{ plan.id }}/bus" class="wizard">
+  <form method="post" action="{{ base }}/plans/{{ plan.id }}/bus" class="wizard busform">
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <label>Name (becomes the line, e.g. DI-B) <input name="name" required maxlength="40"></label>
     <label>Baud <select name="baud">{% for x in bauds %}<option {{ 'selected' if x == 115200 }}>{{ x }}</option>{% endfor %}</select></label>
