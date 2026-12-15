@@ -64,12 +64,14 @@ class Auth:
         self._jwks: jwt.PyJWKClient | None = None
 
     # -- sessions -------------------------------------------------------
-    def session(self, sid: str | None) -> tuple[str, Session]:
+    def session(self, sids: str | list[str] | None) -> tuple[str, Session]:
+        """The session of the first known id (the browser may send several), or a new one."""
         now = time.time()
         for k in [k for k, s in self.sessions.items() if now - s.created > SESSION_TTL]:
             del self.sessions[k]
-        if sid and sid in self.sessions:
-            return sid, self.sessions[sid]
+        for sid in [sids] if isinstance(sids, str) else (sids or []):
+            if sid in self.sessions:
+                return sid, self.sessions[sid]
         sid = secrets.token_urlsafe(32)
         s = self.sessions[sid] = Session()
         if self.opt.auth == "none":

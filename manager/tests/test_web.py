@@ -336,3 +336,28 @@ def test_base_path_openhab_login(tmp_path):
         assert "redirect_uri=https%3A%2F%2Fopenhab.example%2Fgwman%2Fauth%2Fcallback" in loc
         # openHAB 5.2.3+: client_id must equal redirect_uri
         assert "client_id=https%3A%2F%2Fopenhab.example%2Fgwman%2Fauth%2Fcallback&" in loc
+
+
+def test_old_root_cookie_does_not_hide_session(tmp_path):
+    """A gwman_sid with Path=/ from before GWMAN_BASE_PATH comes after the current one."""
+    from gwman.web import cookie_values
+    assert cookie_values('a=1; gwman_sid=X; gwman_sid="Y"', "gwman_sid") == ["X", "Y"]
+    opt = Options(data=tmp_path, auth="openhab", feed_port=0, base_path="/gwman",
+                  public_url="https://openhab.example", openhab_url="https://openhab.example")
+    prepare_data_dir(opt)
+    app = create_app(opt)
+    from gwman.auth import AuthError
+
+    async def no_openhab(*_a, **_k):
+        raise AuthError("no openHAB here")
+    app.state.core.auth._post = no_openhab
+    with TestClient(app) as c:
+        r = c.get("/gwman/auth/login", follow_redirects=False)
+        sid = re.search(r"gwman_sid=([^;]+)", r.headers["set-cookie"]).group(1)
+        state = re.search(r"state=([^&]+)", r.headers["location"]).group(1)
+        c.cookies.clear()
+        r = c.get(f"/gwman/auth/callback?code=x&state={state}", follow_redirects=False,
+                  headers={"cookie": f"gwman_sid={sid}; gwman_sid=stale-from-root"})
+        # the state matched (the code exchange then fails: no openHAB here), and the stale cookie is dropped
+        assert "login state does not match" not in r.text and "no openHAB here" in r.text
+        assert any("Path=/;" in h and "gwman_sid=" in h for h in r.headers.get_list("set-cookie"))

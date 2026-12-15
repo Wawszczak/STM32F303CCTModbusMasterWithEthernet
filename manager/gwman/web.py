@@ -110,6 +110,16 @@ class App:
         self.refresh_prefixes()
 
 
+def cookie_values(header: str, name: str) -> list[str]:
+    """All values of one cookie name, in the order the browser sent them."""
+    out = []
+    for part in header.split(";"):
+        k, _, v = part.strip().partition("=")
+        if k == name and v:
+            out.append(v.strip('"'))
+    return out
+
+
 class StripBasePath:
     """Serves the panel under a path prefix (GWMAN_BASE_PATH), e.g. https://openhab.example/gwman/
     next to openHAB: the routes stay at "/" and the prefix is taken off here. A request
@@ -175,7 +185,10 @@ def create_app(opt: Options) -> FastAPI:
     # -- sessions and login ----------------------------------------------
     @web.middleware("http")
     async def session_mw(request: Request, call_next):
-        sid, s = core.auth.session(request.cookies.get(COOKIE))
+        # Every gwman_sid the browser sends: an old one with another path (e.g. "/" from before
+        # GWMAN_BASE_PATH was set) must not hide the current one. request.cookies keeps only one.
+        sids = cookie_values(request.headers.get("cookie", ""), COOKIE)
+        sid, s = core.auth.session(sids)
         request.state.sid, request.state.session = sid, s
         path = request.url.path
         if not s.logged_in and not path.startswith(PUBLIC):
@@ -188,6 +201,8 @@ def create_app(opt: Options) -> FastAPI:
             resp = await call_next(request)
         resp.set_cookie(COOKIE, sid, httponly=True, samesite="lax", path=B or "/",
                         secure=request.url.scheme == "https", max_age=12 * 3600)
+        if B and len(sids) > 1:
+            resp.delete_cookie(COOKIE, path="/")                # a leftover from before the prefix
         return resp
 
     def asset_v() -> str:
