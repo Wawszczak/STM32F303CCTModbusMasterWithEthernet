@@ -29,6 +29,6 @@
   <p class="muted">MR-DI4 modules need a gap of at least 10 ms.</p>
 </fieldset>
 <p class="muted">Devices on the bus (slave lines) are kept as they are: {{ cfg.slaves|length }} line(s).</p>
-<button class="primary">Save</button> <a href="/gw/{{ g.mac }}">Cancel</a>
+<button class="primary">Save</button> <a href="{{ base }}/gw/{{ g.mac }}">Cancel</a>
 </form>
 {% endblock %}

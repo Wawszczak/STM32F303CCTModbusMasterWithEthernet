@@ -237,6 +237,7 @@ The panel has no accounts of its own. The login provider is chosen with environm
 in the IoT Edge manifest:
 
 - **`GWMAN_AUTH=openhab`.** Login with an openHAB account through its OAuth2, i.e. the same one the openHAB UI uses. The `administrator` role is required. The token obtained is also used to create Things and Items through the REST API, so no separate API token is needed.
+  openHAB releases from October 2026 on send the browser back only to their own origin, or to another HTTPS site after the user types its host name; a panel on plain HTTP at another address gets `unauthorized_client`. Serve the panel under a path of openHAB's own HTTPS address instead (see [Behind Traefik](#behind-traefik-https-next-to-openhab)).
 - **`GWMAN_AUTH=oidc`.** Any OpenID Connect provider, e.g. Azure Entra ID. Access can be limited to a group or role (`GWMAN_OIDC_REQUIRE`). The openHAB REST API then needs a separate token in the settings.
 - **`GWMAN_AUTH=none`.** Only for tests on a trusted network.
 
@@ -248,6 +249,7 @@ in the IoT Edge manifest:
 | `GWMAN_HTTP_PORT` | panel port (8080) |
 | `GWMAN_SYSLOG_PORT` | 514 (TFTP always 69) |
 | `GWMAN_PUBLIC_URL` | panel address as seen from the browser, needed for login redirects |
+| `GWMAN_BASE_PATH` | path prefix behind a reverse proxy, e.g. `/gwman`; empty = the panel at the root |
 | `GWMAN_AUTH` | `openhab` / `oidc` / `none` |
 | `GWMAN_OPENHAB_URL` | e.g. `http://192.0.2.10:8080` |
 | `GWMAN_OIDC_ISSUER`, `GWMAN_OIDC_CLIENT_ID`, `GWMAN_OIDC_CLIENT_SECRET`, `GWMAN_OIDC_REQUIRE` | OIDC login; `REQUIRE` in the form `claim=value`, e.g. `groups=<group id>` |
@@ -341,6 +343,105 @@ docker buildx build --platform linux/amd64,linux/arm64,linux/arm/v7 \
 **Address.** If the old TFTP container had its own address (e.g. .194 via macvlan), in host mode the container has the Pi's address. Then DHCP option 66 in Unifi must be changed. Option 7 (syslog) too, if the logs should go to this container.
 
 **Configuration files.** Copy the existing `<MAC>.cfg` and `.fw` files to `/iotedgestorage/gwman/tftp/`. The gateways will appear in the panel at their next start.
+
+## Behind Traefik (HTTPS, next to openHAB)
+
+openHAB and the panel share one HTTPS address: `https://openhab.example.com/` is openHAB,
+`https://openhab.example.com/gwman/` the panel. Being on openHAB's own origin is what lets the
+openHAB login send the browser back to the panel without a prompt.
+
+**Panel.** Module environment variables:
+
+| Variable | Value |
+|---|---|
+| `GWMAN_BASE_PATH` | `/gwman` |
+| `GWMAN_PUBLIC_URL` | `https://openhab.example.com/gwman` |
+| `GWMAN_OPENHAB_URL` | an address of openHAB the container can reach (also `https://openhab.example.com`) |
+| `GWMAN_AUTH` | `openhab` |
+
+The panel takes the prefix off itself, so the proxy must not strip it (it may, both work).
+Requests without the prefix are still served, e.g. `http://<panel IP>:8080/` on the local network.
+
+**Certificate: Let's Encrypt with a DNS-01 challenge in Azure DNS.** The challenge only writes a
+temporary `TXT _acme-challenge` record into the public zone; no address of the house goes there and
+nothing has to be reachable from the internet.
+
+1. A service principal limited to the zone:
+   ```
+   az ad sp create-for-rbac --name traefik-dns --role "DNS Zone Contributor" \
+     --scopes /subscriptions/<subscription>/resourceGroups/<group>/providers/Microsoft.Network/dnszones/example.com
+   ```
+   It prints `appId`, `password` and `tenant`. Keep them in the module's environment, never in a repository.
+2. The certificate is issued for the host names in the routers' `Host()` rules. Every certificate is
+   published in Certificate Transparency logs, so those names become public (their addresses do not).
+   A wildcard certificate (`*.example.com`) hides them, if that matters.
+
+**Split DNS.** The `A` record `openhab.example.com` → the private address of Traefik is entered only in the
+local DNS (e.g. a local DNS record in the UniFi controller), not in the Azure zone. Outside the house the name
+does not resolve; the certificate is valid anyway, because DNS-01 does not need the `A` record.
+
+**Traefik static configuration** (`traefik.yml`):
+
+```yaml
+entryPoints:
+  web:
+    address: ":80"
+    http:
+      redirections:
+        entryPoint: { to: websecure, scheme: https }
+  websecure:
+    address: ":443"
+providers:
+  file: { filename: /etc/traefik/dynamic.yml, watch: true }
+certificatesResolvers:
+  le:
+    acme:
+      email: you@example.com
+      storage: /data/acme.json
+      dnsChallenge: { provider: azuredns }
+```
+
+Environment of the Traefik module: `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `AZURE_TENANT_ID`,
+`AZURE_SUBSCRIPTION_ID`, `AZURE_RESOURCE_GROUP` (the zone's group). `/data` must be a volume, so the
+certificate survives a restart (Let's Encrypt limits how often it is issued).
+
+**Dynamic configuration** (`dynamic.yml`):
+
+```yaml
+http:
+  routers:
+    openhab:
+      rule: Host(`openhab.example.com`)
+      entryPoints: [websecure]
+      service: openhab
+      tls: { certResolver: le }
+    gwman:
+      rule: Host(`openhab.example.com`) && PathPrefix(`/gwman`)
+      entryPoints: [websecure]
+      service: gwman
+      tls: { certResolver: le }
+  services:
+    openhab:
+      loadBalancer: { servers: [{ url: "http://openhab:8080" }] }      # module name on azure-iot-edge
+    gwman:
+      loadBalancer: { servers: [{ url: "http://192.0.2.21:8080" }] }
+```
+
+The longer rule wins, so `/gwman` goes to the panel and everything else to openHAB. Traefik sends
+`X-Forwarded-Host` and `X-Forwarded-Proto`; openHAB uses them to see that the panel is on its own origin.
+
+**Networks.** The house network and the IoT network stay apart: the Pi, Traefik and openHAB live in the
+main LAN, the IoT VLAN holds only what talks to the gateways (the panel with TFTP and syslog, the gateways).
+- Traefik runs on the IoT Edge bridge network (`azure-iot-edge`), like openHAB, with ports 80 and 443
+  published on the Pi. The `A` record points to the Pi's address.
+- openHAB is reached by its module name on that network, `http://openhab:8080`; its own published ports
+  are then no longer needed from the outside.
+- The panel is on the macvlan network in the IoT VLAN, e.g. `http://192.0.2.21:8080`. Traffic from the
+  bridge leaves through the Pi's main address and the router forwards it into the IoT VLAN. This works because
+  the Pi has no address of its own in the IoT VLAN: a macvlan container cannot reach its host only through
+  the same parent interface.
+- The router's rules between the VLANs must allow the Pi → panel (TCP 8080) and the panel → the Pi
+  (MQTT broker, HTTPS for `GWMAN_OPENHAB_URL`).
 
 ## Local development
 

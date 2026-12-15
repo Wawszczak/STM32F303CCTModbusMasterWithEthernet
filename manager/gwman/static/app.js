@@ -1,5 +1,6 @@
 // Small helpers for the server-rendered pages: live log, register reads, log filter.
 (function () {
+  const BASE = window.BASE || '';
   const esc = s => String(s).replace(/[&<>]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;'}[c]));
 
   // ISO times -> local "12 Dec 19:53" with "3 min ago" as a tooltip
@@ -14,7 +15,7 @@
   const live = document.getElementById('live');
   if (live) {
     live.scrollTop = live.scrollHeight;
-    const es = new EventSource('/api/logs/stream?host=' + encodeURIComponent(live.dataset.host));
+    const es = new EventSource(BASE + '/api/logs/stream?host=' + encodeURIComponent(live.dataset.host));
     es.onmessage = ev => {
       const e = JSON.parse(ev.data);
       const stick = live.scrollTop + live.clientHeight >= live.scrollHeight - 20;
@@ -120,7 +121,7 @@
       const out = document.getElementById('readout');
       out.textContent = '…';
       const f = +fc.value, a = +addr.value;
-      try { showReply(out, await post('/api/gw/' + rf.dataset.mac + '/read', rf), f, a); }
+      try { showReply(out, await post(BASE + '/api/gw/' + rf.dataset.mac + '/read', rf), f, a); }
       catch (e) { out.textContent = String(e); }
     });
   }
@@ -159,7 +160,7 @@
         '\n\nOne attempt, sent now through ' + (document.title.split(' · ')[0]) + '.';
       if (!confirm(text)) { out.textContent = 'Not sent.'; return; }
       out.textContent = '…';
-      try { showReply(out, await post('/api/gw/' + wf.dataset.mac + '/write', wf, {value, confirm: req}), +f, +addr.value); }
+      try { showReply(out, await post(BASE + '/api/gw/' + wf.dataset.mac + '/write', wf, {value, confirm: req}), +f, +addr.value); }
       catch (e) { out.textContent = String(e); }
     });
   }

@@ -294,3 +294,44 @@ def test_plan_edit_devices(client):
     assert "not+saved" in str(r.url)
     # the gateway's own file is untouched by all of it
     assert client.core.cfg_path(MAC).read_bytes() == CFG_A.encode()
+
+
+# ---------------------------------------------------------------- behind a reverse proxy
+@pytest.fixture()
+def proxied(tmp_path):
+    opt = Options(data=tmp_path, auth="none", feed_port=0, base_path="/gwman")
+    prepare_data_dir(opt)
+    app = create_app(opt)
+    with TestClient(app) as c:
+        c.core = app.state.core
+        yield c
+
+
+def test_base_path_links_and_redirects(proxied):
+    page = proxied.get("/gwman/").text
+    assert 'href="/gwman/static/app.css' in page and 'href="/gwman/plans"' in page
+    assert 'window.BASE = "/gwman"' in page and 'href="/plans"' not in page
+    assert proxied.get("/gwman").status_code == 200                 # no trailing slash
+    assert proxied.get("/gwman/static/app.js").status_code == 200
+    assert proxied.get("/plans").status_code == 200                 # a proxy that strips the prefix
+    token = csrf(proxied, "/gwman/plans")
+    r = proxied.post("/gwman/plans", data={"csrf": token, "name": "P"}, follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"].startswith("/gwman/plans/")
+    assert "Path=/gwman;" in r.headers["set-cookie"]
+
+
+def test_base_path_openhab_login(tmp_path):
+    from gwman.settings import norm_base_path
+    assert norm_base_path("gwman/") == "/gwman" and norm_base_path("/") == ""
+    opt = Options(data=tmp_path, auth="openhab", feed_port=0, base_path="/gwman",
+                  public_url="https://openhab.example", openhab_url="https://openhab.example")
+    prepare_data_dir(opt)
+    with TestClient(create_app(opt)) as c:
+        r = c.get("/gwman/plans", follow_redirects=False)
+        assert r.status_code == 303 and r.headers["location"] == "/gwman/auth/login"
+        r = c.get("/gwman/auth/login", follow_redirects=False)
+        loc = r.headers["location"]
+        # same origin as openHAB: its login page accepts the redirect without a prompt
+        assert loc.startswith("https://openhab.example/auth?")
+        assert "redirect_uri=https%3A%2F%2Fopenhab.example%2Fgwman%2Fauth%2Fcallback" in loc
+        assert "client_id=https%3A%2F%2Fopenhab.example%2Fgwman&" in loc

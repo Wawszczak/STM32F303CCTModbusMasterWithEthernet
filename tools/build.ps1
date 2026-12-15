@@ -40,7 +40,7 @@ function Find-ToolDir([string]$pattern, [string]$exe) {
         $bin = Join-Path $d.FullName 'tools\bin'
         if (Test-Path (Join-Path $bin $exe)) { return $bin }
     }
-    throw "Nie znaleziono $exe w $CubeIdeRoot\plugins\$pattern (ustaw CUBEIDE_ROOT)."
+    throw "$exe not found in $CubeIdeRoot\plugins\$pattern (set CUBEIDE_ROOT)."
 }
 
 $gccBin  = Find-ToolDir 'com.st.stm32cube.ide.mcu.externaltools.gnu-tools-for-stm32.*' 'arm-none-eabi-gcc.exe'
@@ -49,7 +49,7 @@ $env:PATH = "$gccBin;$makeBin;$env:PATH"
 Write-Host "Toolchain: $gccBin"
 
 if (-not (Test-Path (Join-Path $buildDir 'makefile'))) {
-    throw "Brak $buildDir\makefile. Pliki make generuje CubeIDE (katalog $Config jest w .gitignore): zbuduj raz w IDE albo przejdz na CMake (etap E3)."
+    throw "$buildDir\makefile is missing. CubeIDE generates the make files (the $Config directory is in .gitignore): build once in the IDE, or move to CMake (stage E3)."
 }
 
 # CubeIDE lists sources explicitly in its generated subdir.mk (compile) and

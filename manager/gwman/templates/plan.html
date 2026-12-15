@@ -4,7 +4,7 @@
 <div class="titlebar">
   <h1>{{ plan.name }}</h1><span class="muted">draft: nothing changes on a gateway until you assign a bus to it</span>
   <span class="grow"></span>
-  <form method="post" action="/plans/{{ plan.id }}/delete" class="inline" onsubmit="return confirm('Delete this plan?')">
+  <form method="post" action="{{ base }}/plans/{{ plan.id }}/delete" class="inline" onsubmit="return confirm('Delete this plan?')">
     <input type="hidden" name="csrf" value="{{ csrf }}"><button>Delete plan</button></form>
 </div>
 {% if err %}<p class="err">{{ err }}</p>{% endif %}
@@ -29,17 +29,17 @@ A device moves with all its lines, only between buses of the same speed and fram
     {% for d in load.devices %}
     <tr>
       <td class="mono">{{ d.slave }}</td><td>{{ d.lines }}</td><td>{{ '%.1f' % d.pct }} %</td>
-      <td><form method="post" action="/plans/{{ plan.id }}/response" class="inline">
+      <td><form method="post" action="{{ base }}/plans/{{ plan.id }}/response" class="inline">
         <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="bus" value="{{ b.id }}">
         <input type="hidden" name="slave" value="{{ d.slave }}">
         <input name="ms" type="number" step="0.5" min="0" max="5000" value="{{ d.response_ms }}" class="num" onchange="this.form.submit()"></form></td>
-      <td><form method="post" action="/plans/{{ plan.id }}/move" class="inline">
+      <td><form method="post" action="{{ base }}/plans/{{ plan.id }}/move" class="inline">
         <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="src" value="{{ b.id }}">
         <input type="hidden" name="slave" value="{{ d.slave }}">
         <select name="dst" onchange="if(this.value)this.form.submit()"><option value="">…</option>
           {% for o, ol, _ in rows if o.id != b.id %}<option value="{{ o.id }}" {{ 'disabled' if ol.bus.label != load.bus.label }}>{{ o.name }}{{ ' (' ~ ol.bus.label ~ ')' if ol.bus.label != load.bus.label }}</option>{% endfor %}
         </select></form></td>
-      <td><form method="post" action="/plans/{{ plan.id }}/bus/{{ b.id }}/remove" class="inline"
+      <td><form method="post" action="{{ base }}/plans/{{ plan.id }}/bus/{{ b.id }}/remove" class="inline"
             onsubmit="return confirm('Remove slave {{ d.slave }} ({{ d.lines }} lines) from {{ b.name }} in this plan?')">
         <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="slave" value="{{ d.slave }}">
         <button class="link" title="Remove from this bus">✕</button></form></td>
@@ -50,7 +50,7 @@ A device moves with all its lines, only between buses of the same speed and fram
   {% else %}<p class="muted">No devices.</p>{% endif %}
   <details class="edit">
     <summary>Add a device</summary>
-    <form method="post" action="/plans/{{ plan.id }}/bus/{{ b.id }}/device" class="wizard regform adddev">
+    <form method="post" action="{{ base }}/plans/{{ plan.id }}/bus/{{ b.id }}/device" class="wizard regform adddev">
       <input type="hidden" name="csrf" value="{{ csrf }}">
       <label>Slave address <input name="slave" type="number" min="1" max="247" required class="num"></label>
       <label>Device type <select name="type" class="addtype"><option value="">custom: one line below</option>
@@ -68,7 +68,7 @@ A device moves with all its lines, only between buses of the same speed and fram
   </details>
   <details class="edit">
     <summary>Edit config</summary>
-    <form method="post" action="/plans/{{ plan.id }}/bus/{{ b.id }}/cfg">
+    <form method="post" action="{{ base }}/plans/{{ plan.id }}/bus/{{ b.id }}/cfg">
       <input type="hidden" name="csrf" value="{{ csrf }}">
       <textarea name="text" rows="14" class="mono" spellcheck="false">{{ b.cfg }}</textarea>
       <p class="muted small">Any change: extra registers of a device, periods, bus settings. Checked like the gateway checks it.</p>
@@ -76,16 +76,16 @@ A device moves with all its lines, only between buses of the same speed and fram
     </form>
   </details>
   <div class="row">
-    <a class="button" href="/plans/{{ plan.id }}/bus/{{ b.id }}.cfg">Download config</a>
+    <a class="button" href="{{ base }}/plans/{{ plan.id }}/bus/{{ b.id }}.cfg">Download config</a>
     {% if not errors and load.devices %}
-    <form method="post" action="/plans/{{ plan.id }}/bus/{{ b.id }}/apply" class="inline"
+    <form method="post" action="{{ base }}/plans/{{ plan.id }}/bus/{{ b.id }}/apply" class="inline"
           onsubmit="return confirm('Write the config of {{ b.name }} to ' + this.mac.selectedOptions[0].text + '? Its current file is kept as .bak; the gateway loads it at its next restart.')">
       <input type="hidden" name="csrf" value="{{ csrf }}">
       <select name="mac" required>{% for g, st in gws %}<option value="{{ g.mac }}" {{ 'selected' if g.mac == b.mac }}>{{ g.name or g.mac }}{{ ' (new)' if st == 'bare' }}</option>{% endfor %}</select>
       <input type="hidden" name="overwrite" value="1">
       <button>Assign to gateway</button></form>
     {% endif %}
-    {% if not load.devices %}<form method="post" action="/plans/{{ plan.id }}/bus/{{ b.id }}/delete" class="inline">
+    {% if not load.devices %}<form method="post" action="{{ base }}/plans/{{ plan.id }}/bus/{{ b.id }}/delete" class="inline">
       <input type="hidden" name="csrf" value="{{ csrf }}"><button>Remove bus</button></form>{% endif %}
   </div>
 </section>
@@ -93,7 +93,7 @@ A device moves with all its lines, only between buses of the same speed and fram
 
 <section class="card">
   <h2>Add a bus</h2>
-  <form method="post" action="/plans/{{ plan.id }}/bus" class="wizard">
+  <form method="post" action="{{ base }}/plans/{{ plan.id }}/bus" class="wizard">
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <label>Name (becomes the line, e.g. DI-B) <input name="name" required maxlength="40"></label>
     <label>Baud <select name="baud">{% for x in bauds %}<option {{ 'selected' if x == 115200 }}>{{ x }}</option>{% endfor %}</select></label>

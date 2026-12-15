@@ -10,7 +10,7 @@ param([switch]$Clean)
 
 $ErrorActionPreference = 'Stop'
 $hostDir = Join-Path (Split-Path -Parent $PSScriptRoot) 'tests\host'
-if (-not (Get-Command wsl -ErrorAction SilentlyContinue)) { throw 'Brak WSL: testy hosta wymagaja gcc (WSL Ubuntu).' }
+if (-not (Get-Command wsl -ErrorAction SilentlyContinue)) { throw 'WSL not found: the host tests need gcc (WSL Ubuntu).' }
 
 $linuxDir = (& wsl -e wslpath -a ($hostDir -replace '\\', '/')).Trim()
 $target = if ($Clean) { 'clean run' } else { 'run' }

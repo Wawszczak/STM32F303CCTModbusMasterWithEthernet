@@ -81,7 +81,11 @@ class Auth:
 
     # -- login ----------------------------------------------------------
     def redirect_uri(self, base: str) -> str:
-        return f"{self.opt.public_url or base.rstrip('/')}/auth/callback"
+        # public_url may be given with or without the base path
+        root = self.opt.public_url or base.rstrip("/")
+        if self.opt.base_path and not root.endswith(self.opt.base_path):
+            root += self.opt.base_path
+        return f"{root}/auth/callback"
 
     async def login_url(self, s: Session, base: str) -> str:
         s.state = secrets.token_urlsafe(24)

@@ -38,7 +38,7 @@ it asks for its config file and shows up here.</p>
   {% for g, st in rows %}
   {% set l = loads.get(g.mac) %}{% set ms = measured.get(g.mac) %}
   <div class="card gwcard">
-    <div class="head"><a class="stretch" href="/gw/{{ g.mac }}"><b>{{ g.name or '(no name)' }}</b></a>
+    <div class="head"><a class="stretch" href="{{ base }}/gw/{{ g.mac }}"><b>{{ g.name or '(no name)' }}</b></a>
       <span class="state {{ st }}">{{ {'bare':'new, no config','online':'online','offline':'offline','configured':'configured'}[st] }}</span></div>
     <div class="ids small"><span class="mono" title="MAC">{{ g.mac }}</span>{% if prefixes.get(g.mac) %}<span class="mono muted" title="line (MQTT prefix)">{{ prefixes[g.mac] }}</span>{% endif %}</div>
     {% set h = healths.get(g.mac) %}
@@ -61,7 +61,7 @@ it asks for its config file and shows up here.</p>
       {% if l %}<span>{{ l.devices|length }} devices</span><span>{{ l.lines }}/64 lines</span><span>{{ l.bus.label }}</span>{% endif %}</div>
     {% endif %}
     {% elif st == 'bare' %}
-    <p class="small">Asked for its config. <a class="button primary small above" href="/gw/{{ g.mac }}/setup">Configure</a></p>
+    <p class="small">Asked for its config. <a class="button primary small above" href="{{ base }}/gw/{{ g.mac }}/setup">Configure</a></p>
     {% endif %}
     <div class="facts muted small"><span class="mono">{{ g.ip or '–' }}</span><span>fw {{ g.version or '?' }}</span>
       <span data-time="{{ g.last_seen }}">{{ g.last_seen }}</span></div>
@@ -74,10 +74,10 @@ it asks for its config file and shows up here.</p>
   <div class="card">
   {% if attention %}
     <ul class="attn">{% for lvl, g, text in attention %}
-      <li class="lvl {{ lvl }}">{{ '▲' if lvl == 'error' else '●' }} {% if g %}<a href="/gw/{{ g.mac }}">{{ text }}</a>{% else %}{{ text }}{% endif %}</li>{% endfor %}</ul>
+      <li class="lvl {{ lvl }}">{{ '▲' if lvl == 'error' else '●' }} {% if g %}<a href="{{ base }}/gw/{{ g.mac }}">{{ text }}</a>{% else %}{{ text }}{% endif %}</li>{% endfor %}</ul>
   {% else %}<p class="lvl ok">✓ Nothing: every gateway is fine.</p>{% endif %}
   </div>
-  <h2 class="sect">Recent warnings <a class="small" href="/logs">logs</a></h2>
+  <h2 class="sect">Recent warnings <a class="small" href="{{ base }}/logs">logs</a></h2>
   <div class="card">
   {% if events %}
     <div class="log short">{% for e in events %}<div class="lv-{{ e.level }}"><span class="t">{{ e.t[11:19] }}</span> {{ names.get(e.host, e.host) }}: {{ e.msg }}</div>{% endfor %}</div>

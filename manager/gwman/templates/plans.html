@@ -4,7 +4,7 @@
 <h1>Bus plans</h1>
 <p class="muted">A plan is a draft: copies of the gateways' configs where devices can be moved between buses
 to see the load, the number of lines and the file size of every bus. Nothing is written to the gateways.</p>
-<form method="post" action="/plans" class="row card">
+<form method="post" action="{{ base }}/plans" class="row card">
   <input type="hidden" name="csrf" value="{{ csrf }}">
   <input name="name" placeholder="Plan name, e.g. after the new gateways" maxlength="60" required>
   <button class="primary">New plan from the current configs</button>
@@ -14,7 +14,7 @@ to see the load, the number of lines and the file size of every bus. Nothing is 
 <thead><tr><th>Plan</th><th>Buses</th><th>Created</th></tr></thead>
 <tbody>
 {% for p in plans %}
-<tr><td><a href="/plans/{{ p.id }}">{{ p.name }}</a></td><td>{{ p.buses | length }}</td><td data-time="{{ p.created }}">{{ p.created }}</td></tr>
+<tr><td><a href="{{ base }}/plans/{{ p.id }}">{{ p.name }}</a></td><td>{{ p.buses | length }}</td><td data-time="{{ p.created }}">{{ p.created }}</td></tr>
 {% endfor %}
 </tbody></table>
 {% else %}<p class="empty">No plan yet.</p>{% endif %}

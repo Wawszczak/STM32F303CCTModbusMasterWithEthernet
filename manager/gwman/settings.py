@@ -19,6 +19,7 @@ class Options:
     bind: str = "0.0.0.0"
     feed_port: int = 5515                  # syslog-ng -> panel, JSON lines on 127.0.0.1
     public_url: str = ""
+    base_path: str = ""                    # e.g. "/gwman" behind a reverse proxy; "" = at the root
     auth: str = "openhab"                  # openhab | oidc | none
     openhab_url: str = ""
     oidc_issuer: str = ""
@@ -43,18 +44,25 @@ def parse_options(argv: list[str] | None = None) -> Options:
     p.add_argument("--syslog-port", type=int, default=int(env("GWMAN_SYSLOG_PORT", "514")))
     p.add_argument("--bind", default=env("GWMAN_BIND", "0.0.0.0"))
     p.add_argument("--public-url", default=env("GWMAN_PUBLIC_URL", ""))
+    p.add_argument("--base-path", default=env("GWMAN_BASE_PATH", ""))
     p.add_argument("--auth", choices=["openhab", "oidc", "none"], default=env("GWMAN_AUTH", "openhab"))
     p.add_argument("--openhab-url", default=env("GWMAN_OPENHAB_URL", ""))
     a = p.parse_args(argv)
     return Options(
         data=Path(a.data), http_port=a.http_port,
-        syslog_port=a.syslog_port, bind=a.bind, public_url=a.public_url.rstrip("/"),
+        syslog_port=a.syslog_port, bind=a.bind, public_url=a.public_url.rstrip("/"), base_path=norm_base_path(a.base_path),
         auth=a.auth, openhab_url=a.openhab_url.rstrip("/"),
         oidc_issuer=env("GWMAN_OIDC_ISSUER", "").rstrip("/"),
         oidc_client_id=env("GWMAN_OIDC_CLIENT_ID", ""),
         oidc_client_secret=env("GWMAN_OIDC_CLIENT_SECRET", ""),
         oidc_require=env("GWMAN_OIDC_REQUIRE", ""),
     )
+
+
+def norm_base_path(v: str) -> str:
+    """"gwman", "/gwman/" -> "/gwman"; "" or "/" -> "" (the panel at the root)."""
+    v = v.strip().strip("/")
+    return f"/{v}" if v else ""
 
 
 @dataclass

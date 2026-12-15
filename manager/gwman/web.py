@@ -110,8 +110,26 @@ class App:
         self.refresh_prefixes()
 
 
+class StripBasePath:
+    """Serves the panel under a path prefix (GWMAN_BASE_PATH), e.g. https://openhab.example/gwman/
+    next to openHAB: the routes stay at "/" and the prefix is taken off here. A request
+    without the prefix is served too, so a proxy may strip it or not."""
+
+    def __init__(self, app, base: str):
+        self.app, self.base = app, base
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] in ("http", "websocket"):
+            path = scope["path"]
+            if path == self.base or path.startswith(self.base + "/"):
+                rest = path[len(self.base):] or "/"
+                scope = dict(scope, path=rest, raw_path=rest.encode())
+        await self.app(scope, receive, send)
+
+
 def create_app(opt: Options) -> FastAPI:
     core = App(opt)
+    B = opt.base_path                                     # "" or "/gwman": prefix of every URL we give out
 
     async def check_csrf(request: Request):
         """Every POST outside /auth/ carries the session's token (form field or header)."""
@@ -165,10 +183,10 @@ def create_app(opt: Options) -> FastAPI:
                 resp = JSONResponse({"error": "login needed"}, status_code=401)
             else:
                 s.next_url = path
-                resp = RedirectResponse("/auth/login", status_code=303)
+                resp = RedirectResponse(B + "/auth/login", status_code=303)
         else:
             resp = await call_next(request)
-        resp.set_cookie(COOKIE, sid, httponly=True, samesite="lax",
+        resp.set_cookie(COOKIE, sid, httponly=True, samesite="lax", path=B or "/",
                         secure=request.url.scheme == "https", max_age=12 * 3600)
         return resp
 
@@ -178,7 +196,7 @@ def create_app(opt: Options) -> FastAPI:
 
     def page(request: Request, name: str, **ctx):
         s: Session = request.state.session
-        ctx.update(request=request, user=s.user, csrf=s.csrf, opt=core.opt, asset_v=asset_v(),
+        ctx.update(request=request, base=B, user=s.user, csrf=s.csrf, opt=core.opt, asset_v=asset_v(),
                    mqtt_ok=core.mqtt.connected, mqtt_error=core.mqtt.error)
         return tpl.TemplateResponse(request, name, ctx)
 
@@ -199,12 +217,12 @@ def create_app(opt: Options) -> FastAPI:
             await core.auth.callback(s, code, state)
         except AuthError as ex:
             return page(request, "error.html", message=str(ex))
-        return RedirectResponse(s.next_url or "/", status_code=303)
+        return RedirectResponse(B + (s.next_url or "/"), status_code=303)
 
     @web.post("/auth/logout")
     async def logout(request: Request):
         core.auth.logout(request.state.sid)
-        return RedirectResponse("/", status_code=303)
+        return RedirectResponse(B + "/", status_code=303)
 
     @web.get("/health")
     async def health():
@@ -307,7 +325,7 @@ def create_app(opt: Options) -> FastAPI:
         else:
             rs[key] = v
         core.settings.save(response_ms=rs)
-        return RedirectResponse(f"/gw/{g.mac}#load", status_code=303)
+        return RedirectResponse(f"{B}/gw/{g.mac}#load", status_code=303)
 
     @web.post("/gw/{mac}/type")
     async def gw_type(mac: str, slave: int = Form(...), type: str = Form("")):
@@ -320,11 +338,11 @@ def create_app(opt: Options) -> FastAPI:
         else:
             ts.pop(key, None)
         core.settings.save(device_types=ts)
-        return RedirectResponse(f"/gw/{g.mac}#devices", status_code=303)
+        return RedirectResponse(f"{B}/gw/{g.mac}#devices", status_code=303)
 
     def gw_back(mac: str, msg: str = "", err: str = "", anchor: str = ""):
         q = urlencode({k: v for k, v in (("msg", msg), ("err", err)) if v})
-        return RedirectResponse(f"/gw/{mac}" + (f"?{q}" if q else "") + anchor, status_code=303)
+        return RedirectResponse(f"{B}/gw/{mac}" + (f"?{q}" if q else "") + anchor, status_code=303)
 
     @web.post("/gw/{mac}/line")
     async def gw_line(mac: str, src: str = Form(...), mode: str = Form("move"), overwrite: str = Form("")):
@@ -341,7 +359,7 @@ def create_app(opt: Options) -> FastAPI:
     @web.post("/gw/{mac}/name")
     async def rename(mac: str, name: str = Form("")):
         core.registry.rename(mac, name)
-        return RedirectResponse(f"/gw/{cfgfile.norm_mac(mac)}", status_code=303)
+        return RedirectResponse(f"{B}/gw/{cfgfile.norm_mac(mac)}", status_code=303)
 
     @web.get("/gw/{mac}/setup", response_class=HTMLResponse)
     async def setup_form(request: Request, mac: str):
@@ -383,7 +401,7 @@ def create_app(opt: Options) -> FastAPI:
         if f.get("name"):
             core.registry.rename(g.mac, str(f.get("name")))
         core.write_cfg(g.mac, cfg)
-        return RedirectResponse(f"/gw/{g.mac}?saved=1", status_code=303)
+        return RedirectResponse(f"{B}/gw/{g.mac}?saved=1", status_code=303)
 
     @web.post("/gw/{mac}/cfg", response_class=HTMLResponse)
     async def cfg_save(request: Request, mac: str, text: str = Form(...)):
@@ -395,7 +413,7 @@ def create_app(opt: Options) -> FastAPI:
         old = core.read_cfg(g.mac)          # a browser always sends CRLF: keep the file's own line ends
         cfg.crlf = old.crlf if old else False
         core.write_cfg(g.mac, cfg)
-        return RedirectResponse(f"/gw/{g.mac}?saved=1", status_code=303)
+        return RedirectResponse(f"{B}/gw/{g.mac}?saved=1", status_code=303)
 
     @web.post("/gw/{mac}/reboot")
     async def reboot(mac: str):
@@ -404,7 +422,7 @@ def create_app(opt: Options) -> FastAPI:
             await core.mqtt.command(core.prefix(g.mac), "reboot", "reboot", want_reply=False)
         except RuntimeError as ex:
             raise HTTPException(503, str(ex))
-        return RedirectResponse(f"/gw/{g.mac}?rebooting=1", status_code=303)
+        return RedirectResponse(f"{B}/gw/{g.mac}?rebooting=1", status_code=303)
 
     @web.post("/api/gw/{mac}/read")
     async def read_reg(mac: str, slave: str = Form(""), fc: str = Form("3"), addr: str = Form("0"),
@@ -444,7 +462,7 @@ def create_app(opt: Options) -> FastAPI:
     async def forget(mac: str):
         g = gateway_or_404(mac)
         core.registry.forget(g.mac)
-        return RedirectResponse("/", status_code=303)
+        return RedirectResponse(B + "/", status_code=303)
 
     # -- bus plans -----------------------------------------------------------
     def plan_or_404(pid: str):
@@ -455,7 +473,7 @@ def create_app(opt: Options) -> FastAPI:
 
     def back(pid: str, msg: str = "", err: str = ""):
         q = urlencode({k: v for k, v in (("msg", msg), ("err", err)) if v})
-        return RedirectResponse(f"/plans/{pid}" + (f"?{q}" if q else ""), status_code=303)
+        return RedirectResponse(f"{B}/plans/{pid}" + (f"?{q}" if q else ""), status_code=303)
 
     @web.get("/plans", response_class=HTMLResponse)
     async def plans_page(request: Request):
@@ -634,7 +652,7 @@ def create_app(opt: Options) -> FastAPI:
     async def plan_delete(pid: str):
         plan_or_404(pid)
         core.plans.delete(pid)
-        return RedirectResponse("/plans", status_code=303)
+        return RedirectResponse(B + "/plans", status_code=303)
 
     # -- logs ---------------------------------------------------------------
     @web.get("/logs", response_class=HTMLResponse)
@@ -694,7 +712,7 @@ def create_app(opt: Options) -> FastAPI:
                 default_response_ms=min(5000.0, max(0.0, float(str(f.get("default_response_ms") or cur.default_response_ms).replace(",", ".")))),
             )
         except ValueError as ex:
-            return RedirectResponse(f"/settings?msg=Not saved: {ex}", status_code=303)
+            return RedirectResponse(f"{B}/settings?msg=Not saved: {ex}", status_code=303)
         if f.get("mqtt_password"):                           # empty field keeps the stored one
             changes["mqtt_password"] = str(f.get("mqtt_password"))
         if f.get("openhab_token"):
@@ -708,6 +726,8 @@ def create_app(opt: Options) -> FastAPI:
             msg += " " + await asyncio.to_thread(logs.apply_forward, core.opt.data, forward)
         if mqtt_changed:
             core.start_mqtt()
-        return RedirectResponse(f"/settings?msg={msg}", status_code=303)
+        return RedirectResponse(f"{B}/settings?msg={msg}", status_code=303)
 
+    if B:
+        web.add_middleware(StripBasePath, base=B)          # outermost: before the session check
     return web
