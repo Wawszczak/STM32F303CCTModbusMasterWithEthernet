@@ -10,13 +10,13 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 import httpx
-from fastapi import Depends, FastAPI, Form, HTTPException, Request
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import (HTMLResponse, JSONResponse, RedirectResponse, Response,
                                StreamingResponse)
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
-from . import busload, cfgfile, devtypes, lines, logs
+from . import busload, cfgfile, devtypes, firmware, lines, logs
 from .auth import COOKIE, OH_REFRESH_KEY, OH_SESSION_COOKIE, Auth, AuthError, Session
 from .mqttc import Mqtt
 from .plans import PlanError, PlanStore
@@ -39,6 +39,7 @@ class App:
         self.auth = Auth(opt)
         self.mqtt = Mqtt(self.registry.on_mqtt_status)
         self.plans = PlanStore(opt.data)
+        self.updater = firmware.Updater(self.mqtt, self.registry)
         self.profiles = devtypes.load_profiles()
         self.logs.listeners.add(self._on_log)
 
@@ -724,6 +725,74 @@ def create_app(opt: Options) -> FastAPI:
             finally:
                 core.logs.listeners.discard(listener)
         return StreamingResponse(events(), media_type="text/event-stream")
+
+    # -- firmware -----------------------------------------------------------
+    def fw_targets():
+        """Gateways that can be updated: with a config, so they have an MQTT prefix."""
+        out = []
+        for g, st in core.registry.all():
+            if st != "bare":
+                out.append((g, st, core.prefix(g.mac)))
+        return out
+
+    @web.get("/firmware", response_class=HTMLResponse)
+    async def firmware_page(request: Request, msg: str = ""):
+        files = await asyncio.to_thread(firmware.list_files, core.opt.tftp_dir)
+        run = core.updater.run
+        return page(request, "firmware.html", files=files, gateways=fw_targets(), msg=msg,
+                    run=run.as_dict() if run else None, max_image=firmware.MAX_IMAGE)
+
+    @web.post("/firmware/upload")
+    async def firmware_upload(request: Request, fw: UploadFile = File(...)):
+        data = await fw.read(firmware.HEADER + firmware.MAX_IMAGE + 1)
+        try:
+            info = await asyncio.to_thread(firmware.save, core.opt.tftp_dir, fw.filename or "", data)
+            msg = f"{info.name}: version {info.version}, {info.length} B, ready"
+        except firmware.FirmwareError as ex:
+            msg = f"Not stored: {ex}"
+        return RedirectResponse(f"{B}/firmware?{urlencode({'msg': msg})}", status_code=303)
+
+    @web.post("/firmware/delete")
+    async def firmware_delete(request: Request):
+        name = str((await request.form()).get("name", ""))
+        if core.updater.run and core.updater.run.running and core.updater.run.file == name:
+            msg = f"{name} is being installed"
+        else:
+            try:
+                firmware.delete(core.opt.tftp_dir, name)
+                msg = f"{name} deleted"
+            except firmware.FirmwareError as ex:
+                msg = str(ex)
+        return RedirectResponse(f"{B}/firmware?{urlencode({'msg': msg})}", status_code=303)
+
+    @web.post("/firmware/update")
+    async def firmware_update(request: Request):
+        f = await request.form()
+        name, macs = str(f.get("file", "")), [str(m) for m in f.getlist("mac")]
+        info = next((i for i in firmware.list_files(core.opt.tftp_dir) if i.name == name), None)
+        known = {g.mac: (g, p) for g, _st, p in fw_targets()}
+        try:
+            if not info or not info.ok:
+                raise firmware.FirmwareError("choose a valid firmware file")
+            if str(f.get("confirm", "")) != name:
+                raise firmware.FirmwareError("type the file name to confirm")
+            targets = [firmware.Target(mac=m, name=known[m][0].name, prefix=known[m][1],
+                                       from_version=known[m][0].version) for m in macs if m in known]
+            core.updater.start(name, info.version, targets)
+            msg = f"Updating {len(targets)} gateway(s) to {info.version}"
+        except firmware.FirmwareError as ex:
+            msg = f"Not started: {ex}"
+        return RedirectResponse(f"{B}/firmware?{urlencode({'msg': msg})}#run", status_code=303)
+
+    @web.post("/firmware/stop")
+    async def firmware_stop(request: Request):
+        core.updater.request_stop()
+        return RedirectResponse(f"{B}/firmware#run", status_code=303)
+
+    @web.get("/api/firmware/run")
+    async def firmware_run():
+        run = core.updater.run
+        return run.as_dict() if run else {}
 
     # -- settings -----------------------------------------------------------
     @web.get("/settings", response_class=HTMLResponse)

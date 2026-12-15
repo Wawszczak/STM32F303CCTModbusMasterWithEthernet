@@ -178,6 +178,27 @@
     };
     f.addEventListener('input', apply); w.addEventListener('change', apply);
   }
+  // Firmware page: while an update runs, reload the run block every 2 s
+  const fwrun = document.getElementById('fwrun');
+  if (fwrun && fwrun.dataset.running === '1') {
+    const tick = async () => {
+      try {
+        const r = await fetch(fwrun.dataset.api);
+        const run = await r.json();
+        if (!run.running) { location.reload(); return; }
+        const rows = fwrun.querySelectorAll('tbody tr');
+        run.targets.forEach((t, i) => {
+          const tr = rows[i];
+          if (!tr) return;
+          const st = tr.querySelector('.fwstate');
+          st.textContent = t.state; st.className = 'fwstate ' + t.state.replace(' ', '-');
+          tr.lastElementChild.textContent = t.detail;
+        });
+      } catch (e) { /* try again */ }
+      setTimeout(tick, 2000);
+    };
+    setTimeout(tick, 2000);
+  }
 })();
 
 // Plan page: a device type with its own lines hides the custom line fields

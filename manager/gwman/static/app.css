@@ -65,3 +65,12 @@ button:not(.link),.button{background:var(--accent);border-color:var(--accent);co
 button:not(.link):hover,.button:hover{filter:brightness(1.12)}
 button:disabled{opacity:.5;cursor:default}
 .ids{display:flex;flex-wrap:wrap;gap:.2rem .8rem}
+.fwform label.row{margin:.4rem 0}.fwform select{min-width:20rem}
+.fwstate{font-size:.8rem;padding:.1rem .5rem;border-radius:999px;border:1px solid currentColor;white-space:nowrap;color:var(--muted)}
+.fwstate.downloading,.fwstate.installing{color:var(--accent)}.fwstate.done{color:var(--ok)}.fwstate.failed{color:var(--bad)}.fwstate.skipped,.fwstate.not-started{color:var(--warn)}
+.nowrap{white-space:nowrap}
+.buses{grid-template-columns:repeat(auto-fill,minmax(400px,1fr))}.buses .card{min-width:0}
+.buses .card h2{flex-wrap:wrap}.buses .card h2 .small{overflow-wrap:anywhere}
+.bustable{table-layout:fixed}.bustable th:nth-child(1){width:3.5rem}.bustable th:nth-child(2){width:3.4rem}.bustable th:nth-child(3){width:4.6rem}.bustable th:nth-child(4){width:5.4rem}.bustable th:nth-child(6){width:2rem}
+.bustable input.num,.bustable select{width:100%;min-width:0;box-sizing:border-box}
+.busform label{grid-template-columns:minmax(0,1fr) minmax(0,1fr);max-width:none}.busform input,.busform select{width:100%;min-width:0;box-sizing:border-box}

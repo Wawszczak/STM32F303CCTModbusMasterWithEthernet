@@ -12,7 +12,7 @@ and hand-written openHAB configuration.
 | 2 | Global section wizard | Broker, prefix, bus (speed, parity, gaps, timeout), syslog → writes `<MAC>.cfg` to the TFTP directory | first version |
 | 3 | Slave discovery | Scan of addresses 1–247 via `cmd/read` (MQTT) | to do; needs a firmware change (config without `slave=` lines) |
 | 4 | Register wizard | Library of device profiles (MR-DI4, MR-RO-4, panels…) + manual editing of `slave=` lines | to do |
-| 5 | Firmware update | Upload `.fw` to the panel → it is placed in the TFTP directory → `cmd/update` → tracking of the reply and the return | to do (the firmware command exists) |
+| 5 | Firmware update | Upload `.fw` to the panel → it is placed in the TFTP directory → `cmd/update` → tracking of the reply and the return | done (2026-12-15, Firmware page) |
 | 6 | Logs | syslog-ng (UDP 514): daily files on the volume, live view and history in the panel, retention, optional forwarding to a central syslog (setting in the panel → `forward.conf` + reload) | first version |
 | 7 | Runtime parameters | IP, MAC, version, reset cause, uptime, bus statistics | partial (from logs); full needs the `<prefix>/info` topic in firmware |
 | 8 | openHAB configuration | Things/Items via the openHAB REST API | to do |
@@ -189,6 +189,23 @@ to `cmd/write`; a test that a write without confirmation is rejected.
 - Gateways without OTA (old firmware, e.g. F1): the button is disabled with a note that ST-LINK is needed.
 
 Tests: rejection of a bad file, a run with a fake gateway (ok, CRC error, no return in time).
+
+**Done (2026-12-15), `gwman/firmware.py`, page *Firmware*:**
+
+- Upload: the file is checked exactly like `fw_image.c` checks it (magic, format, header CRC, size,
+  image CRC, vectors linked for 0x08001000) and stored in the TFTP directory only if it passes. The
+  name must be what `cmd/update` accepts (letters, digits, `.`, `_`, `-`, ending in `.fw`, at most
+  47 characters). A file with the same name and other contents is refused: delete it first.
+- Update run: choose a file and gateways, type the file name to confirm. Gateways go one at a time:
+  `cmd/update` → `reply/update` (up to 180 s for the TFTP fetch) → wait up to 150 s for the boot log
+  `[BOOT] Firmware: <version>` from that gateway. A gateway that already runs the version is skipped.
+  The first failure (error reply, no reply, restart with the old version, no return) stops the run;
+  *Stop after this gateway* ends it after the current one. Progress refreshes on the page every 2 s
+  (`GET /api/firmware/run`).
+- Old firmware without OTA cannot be told apart in advance (both report a version string), so it is not
+  greyed out: it shows up as *no answer* with a hint, and the run stops there. Flash it with ST-LINK once.
+- The return is detected from syslog, so the gateway must send its log to this container
+  (`syslog_server=` or DHCP option 7).
 
 ### Stage 7. Generating openHAB configuration
 

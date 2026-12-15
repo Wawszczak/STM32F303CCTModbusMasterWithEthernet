@@ -1,0 +1,87 @@
+{% extends "base.html" %}
+{% block title %}Firmware{% endblock %}
+{% block body %}
+<h1>Firmware</h1>
+<p class="muted">Update files (.fw, made by <span class="mono">tools/mkfw.py</span>) are kept next to the configs and
+served over TFTP. A gateway fetches the file, checks it, reboots, and its bootloader installs it; a damaged file is
+never installed and the old firmware keeps running. Gateways are updated one at a time; any failure stops the rest.</p>
+{% if msg %}<p class="note">{{ msg }}</p>{% endif %}
+
+<h2>Files</h2>
+<form method="post" action="{{ base }}/firmware/upload" enctype="multipart/form-data" class="row card">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="file" name="fw" accept=".fw" required>
+  <button class="primary">Upload</button>
+  <span class="muted small">checked like the gateway checks it: header, CRC, size up to {{ max_image }} B, linked for slot A</span>
+</form>
+{% if files %}
+<table class="list">
+<thead><tr><th>File</th><th>Version</th><th>Image</th><th>Uploaded</th><th></th></tr></thead>
+<tbody>
+{% for f in files %}
+<tr>
+  <td class="mono">{{ f.name }}</td>
+  <td>{% if f.ok %}<span class="mono">{{ f.version }}</span>{% else %}<span class="pill bad">{{ f.error }}</span>{% endif %}</td>
+  <td>{{ f.length }} B{% if f.ok %} <span class="muted small mono">crc {{ '%08X' % f.crc }}</span>{% endif %}</td>
+  <td data-time="{{ f.mtime }}">{{ f.mtime }}</td>
+  <td><form method="post" action="{{ base }}/firmware/delete" class="inline" onsubmit="return confirm('Delete {{ f.name }}?')">
+    <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="name" value="{{ f.name }}">
+    <button class="link">delete</button></form></td>
+</tr>
+{% endfor %}
+</tbody></table>
+{% else %}<p class="empty">No .fw file yet.</p>{% endif %}
+
+<h2 id="run">Update gateways</h2>
+{% if run and run.running %}
+<p class="muted">An update is running; a new one can start when it ends.</p>
+{% elif not files or not gateways %}
+<p class="empty">{{ 'Upload a firmware file first.' if not files else 'No gateway with a config yet.' }}</p>
+{% else %}
+<form method="post" action="{{ base }}/firmware/update" class="card fwform">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label class="row">File
+    <select name="file" required>
+    {% for f in files if f.ok %}<option value="{{ f.name }}">{{ f.name }} ({{ f.version }})</option>{% endfor %}
+    </select>
+  </label>
+  <table class="list compact">
+  <thead><tr><th></th><th>Gateway</th><th>Line</th><th>State</th><th>Firmware now</th></tr></thead>
+  <tbody>
+  {% for g, st, prefix in gateways %}
+  <tr>
+    <td><input type="checkbox" name="mac" value="{{ g.mac }}" {{ '' if st == 'online' else '' }}></td>
+    <td><a href="{{ base }}/gw/{{ g.mac }}">{{ g.name or '(no name)' }}</a> <span class="muted small mono">{{ g.mac }}</span></td>
+    <td class="mono">{{ prefix }}</td>
+    <td><span class="state {{ st }}">{{ st }}</span></td>
+    <td class="mono small">{{ g.version or '?' }}</td>
+  </tr>
+  {% endfor %}
+  </tbody></table>
+  <p class="muted small">Each gateway stops polling for the download and about 6 s of installing, then starts again.
+  A gateway that is not online will not answer: the run stops there.</p>
+  <label class="row">Type the file name to confirm <input name="confirm" autocomplete="off" required></label>
+  <button class="primary">Update the chosen gateways</button>
+</form>
+{% endif %}
+
+<div id="fwrun" data-api="{{ base }}/api/firmware/run" {% if run %}data-running="{{ 1 if run.running else 0 }}"{% endif %}>
+{% if run %}
+<div class="card">
+  <div class="titlebar"><b>{{ run.file }}</b> <span class="mono small">{{ run.version }}</span>
+    <span class="muted small">started <span data-time="{{ run.started }}">{{ run.started }}</span>{% if run.finished %}, ended <span data-time="{{ run.finished }}">{{ run.finished }}</span>{% endif %}</span>
+    {% if run.running %}<form method="post" action="{{ base }}/firmware/stop" class="inline"><input type="hidden" name="csrf" value="{{ csrf }}">
+      <button {{ 'disabled' if run.stop else '' }}>{{ 'Stopping after this gateway' if run.stop else 'Stop after this gateway' }}</button></form>{% endif %}
+  </div>
+  <table class="list compact">
+  <thead><tr><th>Gateway</th><th>From</th><th>State</th><th>Detail</th></tr></thead>
+  <tbody>
+  {% for t in run.targets %}
+  <tr><td>{{ t.name or t.mac }}</td><td class="mono small">{{ t.from_version or '?' }}</td>
+      <td><span class="fwstate {{ t.state | replace(' ', '-') }}">{{ t.state }}</span></td><td>{{ t.detail }}</td></tr>
+  {% endfor %}
+  </tbody></table>
+</div>
+{% endif %}
+</div>
+{% endblock %}
