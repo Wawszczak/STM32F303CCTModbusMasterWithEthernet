@@ -1,6 +1,7 @@
 """MQTT side: gateway status, and commands with their replies (diag.h in the firmware).
 
   <prefix>/status            online / offline (retained, LWT)
+  <prefix>/info              {"mac", "fw", "ip", "cfg"} (retained)
   <prefix>/cmd/<name>        read, reboot, update
   <prefix>/reply/<name>      JSON answer
 """
@@ -18,8 +19,10 @@ log = logging.getLogger("gwman.mqtt")
 
 
 class Mqtt:
-    def __init__(self, on_status: Callable[[str, str], None]):
+    def __init__(self, on_status: Callable[[str, str], None],
+                 on_info: Callable[[str, dict], None] | None = None):
         self.on_status = on_status              # (mac, "online"/"offline")
+        self.on_info = on_info                  # (mac, the <prefix>/info JSON)
         self.client: mqtt.Client | None = None
         self.loop: asyncio.AbstractEventLoop | None = None
         self.prefixes: dict[str, str] = {}      # prefix -> mac
@@ -79,7 +82,8 @@ class Mqtt:
         if not (self.client and self.connected):
             return
         with self._mu:
-            want = {f"{p}/status" for p in self.prefixes} | {f"{p}/reply/+" for p in self.prefixes}
+            want = ({f"{p}/status" for p in self.prefixes} | {f"{p}/info" for p in self.prefixes}
+                    | {f"{p}/reply/+" for p in self.prefixes})
             for t in want - self.subscribed:
                 self.client.subscribe(t, qos=1)
             for t in self.subscribed - want:
@@ -92,6 +96,15 @@ class Mqtt:
             mac = self.prefixes.get(topic[:-len("/status")])
             if mac and payload in ("online", "offline"):
                 self.on_status(mac, payload)
+            return
+        if topic.endswith("/info"):
+            mac = self.prefixes.get(topic[:-len("/info")])
+            try:
+                info = json.loads(payload)
+            except ValueError:
+                return
+            if mac and self.on_info and isinstance(info, dict):
+                self.on_info(mac, info)
             return
         if "/reply/" in topic and self.loop:
             self.loop.call_soon_threadsafe(self._deliver, topic, payload)

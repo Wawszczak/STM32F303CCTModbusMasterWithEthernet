@@ -37,7 +37,7 @@ class App:
         self.registry = Registry(opt.data, opt.tftp_dir)
         self.logs = logs.LogStore(opt.log_dir)
         self.auth = Auth(opt)
-        self.mqtt = Mqtt(self.registry.on_mqtt_status)
+        self.mqtt = Mqtt(self.registry.on_mqtt_status, self.registry.on_info)
         self.plans = PlanStore(opt.data)
         self.updater = firmware.Updater(self.mqtt, self.registry)
         self.profiles = devtypes.load_profiles()

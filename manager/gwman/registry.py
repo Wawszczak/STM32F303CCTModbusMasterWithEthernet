@@ -161,7 +161,7 @@ class Registry:
             g = self._get(cfgfile.norm_mac(m.group(1)))
             self._set(g, last_seen=e.received.isoformat(timespec="seconds"))
             up = UPTIME_RE.match(e.msg)
-            body = e.msg[up.end():] if up else e.msg
+            body = (e.msg[up.end():] if up else e.msg).rstrip()
             own = IP_RE.search(body)
             if own:
                 self._ip(g, own.group(1), "boot")
@@ -175,7 +175,7 @@ class Registry:
             elif am:
                 self._set(g, silent=[k for k in g.silent if k.split()[0] != am.group(1)])
             if up and body.startswith("[BOOT] RST"):
-                self._set(g, silent=[])
+                self._set(g, silent=[], bus_stats="")          # Stats of the run before do not count
                 ms = int(up.group(1)) * 1000 + int(up.group(2))
                 self._set(g, booted_at=(e.received - dt.timedelta(milliseconds=ms))
                           .isoformat(timespec="seconds"))
@@ -183,6 +183,17 @@ class Registry:
                 mm = rx.search(body)
                 if mm:
                     self._set(g, **dict(zip(names, mm.groups())))
+
+    def on_info(self, mac: str, info: dict) -> None:
+        """<prefix>/info (retained): {"mac", "fw", "ip", "cfg"} from the gateway itself."""
+        with self._lock:
+            g = self.gw.get(mac)
+            if not g:
+                return
+            if isinstance(info.get("fw"), str) and info["fw"]:
+                self._set(g, version=info["fw"][:64])
+            if isinstance(info.get("ip"), str) and IP_RE.fullmatch("[IP] " + info["ip"]):
+                self._ip(g, info["ip"], "boot")
 
     def on_mqtt_status(self, mac: str, status: str) -> None:
         with self._lock:

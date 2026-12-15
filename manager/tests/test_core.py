@@ -86,3 +86,36 @@ def test_registry_ip_sources(tmp_path):
     r.gw[r.get(mac).mac].ip, r.gw[r.get(mac).mac].ip_from = "172.16.9.9", ""
     line("10.0.0.7", "[70.1] [MB] Stats 60 s")
     assert r.get(mac).ip == "10.0.0.7"
+
+
+def test_registry_version_from_info_and_boot(tmp_path):
+    tftp = tmp_path / "tftp"
+    tftp.mkdir()
+    r = Registry(tmp_path, tftp)
+    mac, host = "02-2B-00-24-00-03", "stm32-022B00240003"
+    now = dt.datetime.now().astimezone()
+    line = lambda msg: r.on_log(logs.Entry(now, "10.0.0.5", host, "modbus-gw", "info", msg))
+    r.on_tftp("10.0.0.5", f"{mac}.cfg", True)
+    r.on_info(mac, {"mac": mac, "fw": "6a22bcb", "ip": "10.0.0.6", "cfg": f"{mac}.cfg"})
+    assert (r.get(mac).version, r.get(mac).ip) == ("6a22bcb", "10.0.0.6")
+    r.on_info(mac, {"fw": 5, "ip": "nonsense"})                       # ignored
+    assert (r.get(mac).version, r.get(mac).ip) == ("6a22bcb", "10.0.0.6")
+    line("[0.300] [BOOT] Firmware: a7338d6 (built Dec 15 2026 12:00:00)\r")   # a trailing CR
+    assert r.get(mac).version == "a7338d6"
+    line("[70.1] [MB] Stats 60 s: 50 polls/s (ok 2970, timeout 30, uart err 0, bad 0), slots missed 4")
+    assert r.get(mac).bus_stats
+    line("[0.006] [BOOT] RST: SFT")                                    # a new run: no Stats yet
+    assert r.get(mac).bus_stats == ""
+
+
+def test_mqtt_info_topic_reaches_the_registry():
+    from types import SimpleNamespace
+    from gwman.mqttc import Mqtt
+    got = []
+    m = Mqtt(lambda *a: None, lambda mac, info: got.append((mac, info)))
+    m.prefixes = {"modbus/T1": "02-00-00-00-00-01"}
+    msg = lambda t, p: SimpleNamespace(topic=t, payload=p.encode())
+    m._on_message(None, None, msg("modbus/T1/info", '{"fw":"6a22bcb"}'))
+    m._on_message(None, None, msg("modbus/T1/info", "not json"))
+    m._on_message(None, None, msg("other/info", '{"fw":"x"}'))
+    assert got == [("02-00-00-00-00-01", {"fw": "6a22bcb"})]

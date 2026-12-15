@@ -13,7 +13,7 @@ it asks for its config file and shows up here.</p>
       {% if counts.bare %}<span class="lvl warn">● {{ counts.bare }} new</span> {% endif %}
       {% if counts.configured %}<span class="muted">{{ counts.configured }} no MQTT status</span>{% endif %}</div></div>
   <div class="tile"><div class="k">Buses without errors</div>
-    <div class="v"><span class="lvl {{ 'error' if total.bad else 'warn' if total.warn else 'ok' }}">{{ total.clean }}</span><span class="of"> / {{ total.buses }}</span></div>
+    <div class="v"><span class="lvl {{ 'error' if total.bad else 'warn' if total.warn else 'ok' }}">{{ total.clean }}</span><span class="of"> / {{ total.buses - total.unknown }}</span></div>
     <div class="s">{% if total.bad %}<span class="lvl error">▲ {{ total.bad }} with errors</span> {% endif %}
       {% if total.warn %}<span class="lvl warn">● {{ total.warn }} warnings</span> {% endif %}
       {% if total.unknown %}<span class="muted">{{ total.unknown }} no Stats yet</span>{% endif %}</div></div>
