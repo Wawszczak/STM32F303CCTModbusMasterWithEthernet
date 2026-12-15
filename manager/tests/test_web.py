@@ -334,4 +334,5 @@ def test_base_path_openhab_login(tmp_path):
         # same origin as openHAB: its login page accepts the redirect without a prompt
         assert loc.startswith("https://openhab.example/auth?")
         assert "redirect_uri=https%3A%2F%2Fopenhab.example%2Fgwman%2Fauth%2Fcallback" in loc
-        assert "client_id=https%3A%2F%2Fopenhab.example%2Fgwman&" in loc
+        # openHAB 5.2.3+: client_id must equal redirect_uri
+        assert "client_id=https%3A%2F%2Fopenhab.example%2Fgwman%2Fauth%2Fcallback&" in loc

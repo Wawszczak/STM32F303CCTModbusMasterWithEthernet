@@ -94,8 +94,8 @@ class Auth:
         if self.opt.auth == "openhab":
             if not self.opt.openhab_url:
                 raise AuthError("GWMAN_OPENHAB_URL is not set")
-            # openHAB checks that redirect_uri starts with client_id
-            q = {"response_type": "code", "client_id": cb.rsplit("/auth/", 1)[0],
+            # openHAB 5.2.3+ requires client_id == redirect_uri (older ones: a prefix of it)
+            q = {"response_type": "code", "client_id": cb,
                  "redirect_uri": cb, "scope": "admin", "state": s.state,
                  "code_challenge": challenge, "code_challenge_method": "S256"}
             return f"{self.opt.openhab_url}/auth?{urlencode(q)}"
@@ -114,7 +114,7 @@ class Auth:
         cb = s.redirect
         if self.opt.auth == "openhab":
             form = {"grant_type": "authorization_code", "code": code, "redirect_uri": cb,
-                    "client_id": cb.rsplit("/auth/", 1)[0], "code_verifier": s.verifier}
+                    "client_id": cb, "code_verifier": s.verifier}
             tok = await self._post(f"{self.opt.openhab_url}/rest/auth/token", form)
             user = tok.get("user") or {}
             if "administrator" not in (user.get("roles") or []):
@@ -142,7 +142,7 @@ class Auth:
         if time.time() < s.token_expires:
             return s.access_token
         form = {"grant_type": "refresh_token", "refresh_token": s.refresh_token,
-                "client_id": s.redirect.rsplit("/auth/", 1)[0], "redirect_uri": s.redirect}
+                "client_id": s.redirect, "redirect_uri": s.redirect}
         tok = await self._post(f"{self.opt.openhab_url}/rest/auth/token", form)
         s.access_token = tok.get("access_token", "")
         s.refresh_token = tok.get("refresh_token", s.refresh_token)
