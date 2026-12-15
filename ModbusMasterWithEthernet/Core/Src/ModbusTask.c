@@ -71,6 +71,8 @@ static uint8_t           s_rq_buf[sizeof(DiagRead)];
 static mb_read_done_fn   s_read_done;
 
 static TaskHandle_t      s_task;
+static volatile bool     s_pause_req; /* ModbusTask_Pause(): keep off the bus */
+static volatile bool     s_paused;    /* the task has seen it and is idle */
 static volatile uint16_t s_rx_size;   /* bytes delivered by the last RX event */
 static volatile uint8_t  s_rx_error;  /* USART error (overrun, framing, noise) */
 static uint8_t          *s_rx_buf;    /* armed by the TX-complete interrupt */
@@ -382,6 +384,24 @@ static void modbus_task(void *arg) {
     uint32_t n_ok = 0, n_timeout = 0, n_uart = 0, n_bad = 0, n_wr_ok = 0, n_wr_fail = 0;
 
     for (;;) {
+        if (s_pause_req) {
+            /* between two transactions: the bus is ours to leave */
+            if (!s_paused) {
+                s_paused = true;
+                printf("[MB] Polling paused\n");
+            }
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
+        if (s_paused) {
+            /* every line is overdue now: start the schedule afresh instead
+             * of counting the pause as missed slots */
+            s_paused = false;
+            sched_init(&sched, period, cfg->slave_count, xTaskGetTickCount());
+            polls_reported = 0;
+            skipped_reported = 0;
+            printf("[MB] Polling resumed\n");
+        }
         if (cfg->slave_count == 0) {
             vTaskDelay(pdMS_TO_TICKS(500));
             continue;
@@ -533,12 +553,14 @@ static void modbus_task(void *arg) {
                 if (sched_silent(&sched, i)) silent++;
             }
             printf("[MB] Stats %lu s: %lu polls/s (ok %lu, timeout %lu, uart err %lu, bad %lu), slots missed %lu, "
-                   "writes ok %lu failed %lu, silent lines %u\n",
+                   "writes ok %lu failed %lu, silent lines %u, stack free %lu B\n",
                    (unsigned long)report_s,
                    (unsigned long)((polls - polls_reported) / report_s), (unsigned long)n_ok,
                    (unsigned long)n_timeout, (unsigned long)n_uart, (unsigned long)n_bad,
                    (unsigned long)(sched.skipped - skipped_reported),
-                   (unsigned long)n_wr_ok, (unsigned long)n_wr_fail, silent);
+                   (unsigned long)n_wr_ok, (unsigned long)n_wr_fail, silent,
+                   /* lowest free stack since boot: room left for longer frames */
+                   (unsigned long)(uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t)));
             n_ok = n_timeout = n_uart = n_bad = n_wr_ok = n_wr_fail = 0;
             if (sched.skipped != skipped_reported) {
                 printf("[MB] Bus overloaded: %lu polls/s done, %lu slots missed in %lu s -- lower the "
@@ -590,4 +612,21 @@ bool ModbusTask_SubmitRead(const DiagRead *r, mb_read_done_fn done)
     if (s_rq == NULL || s_task == NULL) return false;
     s_read_done = done;
     return xQueueSend(s_rq, r, 0) == pdTRUE;
+}
+
+bool ModbusTask_Pause(uint32_t timeout_ms)
+{
+    s_pause_req = true;
+    if (s_task == NULL) return true;
+    /* a transaction lasts at most the reply timeout plus the frames */
+    for (uint32_t t = 0; !s_paused; t += 5u) {
+        if (t >= timeout_ms) return false;
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+    return true;
+}
+
+void ModbusTask_Resume(void)
+{
+    s_pause_req = false;
 }

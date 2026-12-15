@@ -28,3 +28,12 @@ typedef void (*mb_read_done_fn)(const DiagRead *r, const char *result, uint16_t 
 /* Queue a diagnostic read or write (function 5/6); `done` gets the result. One at a time: false if
  * the previous one has not started yet, or the task is not running. */
 bool ModbusTask_SubmitRead(const DiagRead *r, mb_read_done_fn done);
+
+/* Stop using the bus, e.g. while a firmware update writes flash: every page
+ * erase stalls the CPU for up to 40 ms, the UART receiver overruns and polls
+ * fail. Waits until the transaction in progress has ended (at most
+ * timeout_ms); true when the task is idle or not running. Queued writes and
+ * diagnostic reads wait until ModbusTask_Resume(), which also restarts the
+ * poll schedule (a pause is not counted as missed slots). Any task. */
+bool ModbusTask_Pause(uint32_t timeout_ms);
+void ModbusTask_Resume(void);
