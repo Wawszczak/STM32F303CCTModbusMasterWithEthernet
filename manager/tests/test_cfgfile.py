@@ -29,9 +29,9 @@ def test_good_file():
 
 
 @pytest.mark.parametrize("line,why", [
-    ("slave=10,3,16,9", "count 1-8"),
-    ("slave=10,1,0,9", "count 1-8"),
-    ("slave=10,3,16,0", "count 1-8"),
+    ("slave=10,3,16,61", "count 1-60"),
+    ("slave=10,1,0,33", "count 1-32 for coils"),
+    ("slave=10,3,16,0", "count 1-60"),
     ("slave=0,3,16,1", "slave id"),
     ("slave=248,3,16,1", "slave id"),
     ("slave=10,5,16,1", "function 1-4"),
@@ -70,16 +70,18 @@ def test_globals():
 def test_line_count_and_size():
     many = "mqtt_broker=192.0.2.10\n" + "".join(f"slave={i},3,16,1\n" for i in range(1, 66))
     assert "65 slave lines, at most 64" in errs(many)
-    # 64 lines fit in 2048 B with LF; the same file with CRLF is 64 bytes longer
+    # 64 lines and comments up to 8192 B with LF; the same file with CRLF is longer
     lines = "".join(f"slave={100 + i},3,16,4,,100ms\n" for i in range(64))
-    base = parse("mqtt_broker=192.0.2.10\n#\n" + lines).size()
-    body = "mqtt_broker=192.0.2.10\n#" + "x" * (2040 - base) + "\n" + lines
+    pad = ""
+    while parse("mqtt_broker=192.0.2.10\n" + pad + "# " + "x" * 100 + "\n" + lines).size() <= 8192:
+        pad += "# " + "x" * 100 + "\n"
+    body = "mqtt_broker=192.0.2.10\n" + pad + lines
     lf = parse(body)
-    assert 2030 <= lf.size() <= 2048 and lf.errors() == []
+    assert 8100 <= lf.size() <= 8192 and lf.errors() == []
     crlf = parse(body.replace("\n", "\r\n"))
     assert crlf.crlf and crlf.size() == lf.size() + len(crlf.render().splitlines())
     assert crlf.render().count("\r\n") == len(crlf.render().splitlines())
-    assert "at most 2048" in " ".join(crlf.errors())
+    assert "at most 8192" in " ".join(crlf.errors())
 
 
 def test_long_line():
@@ -103,3 +105,17 @@ def test_comments_kept():
     for s in ("# Header", "# about the bus", "# group A\n# first device\nslave=1,3,0,1"):
         assert s in out
     assert parse(out).render() == out
+
+
+def test_register_pool():
+    head = "mqtt_broker=192.0.2.10\n"
+    six = head + "".join(f"slave={i},3,0,60\n" for i in range(1, 7)) + "slave=9,1,0,24\n"   # 360 + 24
+    c = parse(six)
+    assert c.pool_used() == 384 and c.errors() == []
+    assert any("firmware without the register pool" in w for w in c.warnings())
+    over = parse(six + "slave=10,4,0,2,,,int32\n")
+    assert "read 386 registers/coils, at most 384" in errs(six + "slave=10,4,0,2,,,int32\n")
+    assert over.pool_used() == 386
+    # a refused line takes no slot
+    assert parse(head + "slave=1,3,0,61\nslave=2,3,0,8\n").pool_used() == 8
+    assert parse(head + "slave=1,3,0,8\n").warnings() == []

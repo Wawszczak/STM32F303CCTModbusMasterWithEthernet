@@ -58,7 +58,7 @@ A device moves with all its lines, only between buses of the same speed and fram
       <div class="custom">
         <label>Function <select name="fc">{% for f, n in functions.items() %}<option value="{{ f }}" {{ 'selected' if f == 3 }}>{{ n }}</option>{% endfor %}</select></label>
         <label>Address <input name="addr" type="number" min="0" max="65535" value="0" class="num"></label>
-        <label>Count <input name="count" type="number" min="1" max="8" value="1" class="num"></label>
+        <label>Count <input name="count" type="number" min="1" max="60" value="1" class="num"></label>
         <label>Data type <select name="dtype"><option value="">uint16 (default)</option>{% for t in data_types if t != 'uint16' %}<option>{{ t }}</option>{% endfor %}</select></label>
         <label>Period <input name="interval" placeholder="empty = bus default, e.g. 100ms, 2s"></label>
       </div>

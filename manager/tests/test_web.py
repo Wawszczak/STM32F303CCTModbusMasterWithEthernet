@@ -114,13 +114,13 @@ MAC_B = "02-00-00-00-00-02"
 
 
 def test_gateway_page_load_and_check(client):
-    configured(client, MAC, CFG_A + "slave=6,3,16,9\nmodbus_timout_ms=5\n", "T1")
+    configured(client, MAC, CFG_A + "slave=6,3,16,61\nmodbus_timout_ms=5\n", "T1")
     client.core.logs.add(logs.entry_from_json(ev("modbus-gw", "[70.1] [MB] Stats 60 s: 48 polls/s (ok 2880, "
                                                  "timeout 3, uart err 0, bad 0), slots missed 7, writes ok 0 failed 0, silent lines 0")))
     page = client.get(f"/gw/{MAC}").text
     assert "Bus load" in page and "89 %" in page and "115200 8N1" in page
     assert "48 polls/s" in page and "slots missed 7" in page
-    assert "count 1-8" in page and "unknown key, ignored by the gateway: modbus_timout_ms" in page
+    assert "count 1-60" in page and "unknown key, ignored by the gateway: modbus_timout_ms" in page
     assert "89 %" in client.get("/").text
     # a slower device: reply time set on the gateway page counts in the model
     client.post(f"/gw/{MAC}/response", data={"csrf": csrf(client), "slave": "1", "ms": "26"})
@@ -159,7 +159,7 @@ def test_line_ends_kept(client):
     configured(client, MAC, CFG_A.replace("\n", "\r\n"), "T1")
     page = client.get(f"/gw/{MAC}").text
     crlf_size = len(CFG_A.replace("\n", "\r\n").encode())
-    assert f"{crlf_size}/2048 B" in page
+    assert f"{crlf_size}/8192 B" in page and "/384 slots" in page
     # the edit box comes back with CRLF from any browser: the file keeps its own ends
     configured(client, MAC_B, CFG_B, "T2")
     client.post(f"/gw/{MAC_B}/cfg", data={"csrf": csrf(client), "text": CFG_B.replace("\n", "\r\n")})
@@ -280,8 +280,8 @@ def test_plan_edit_devices(client):
     assert "# new relays\nslave=40,3,16,1,,2s" in cfg and "slave=40,3,64,1,,2s" in cfg
     r = client.post(bus + "/device", data={"csrf": token, "slave": "40", "type": ""})
     assert "already+used" in str(r.url)
-    r = client.post(bus + "/device", data={"csrf": token, "slave": "41", "fc": "3", "addr": "0", "count": "9"})
-    assert "count+1-8" in str(r.url) and "slave=41" not in client.get(bus + ".cfg").text
+    r = client.post(bus + "/device", data={"csrf": token, "slave": "41", "fc": "1", "addr": "0", "count": "33"})
+    assert "count+1-32" in str(r.url) and "slave=41" not in client.get(bus + ".cfg").text
     client.post(bus + "/device", data={"csrf": token, "slave": "41", "fc": "4", "addr": "10", "count": "2",
                                        "dtype": "int32", "interval": "5s"})
     assert "slave=41,4,10,2,,5s,int32" in client.get(bus + ".cfg").text

@@ -83,6 +83,7 @@ class BusLoad:
     lines: int
     size: int
     bus: BusParams
+    slots: int = 0                                          # register pool used
     devices: list[DeviceLoad] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)       # over the limits: error level
     notes: list[str] = field(default_factory=list)          # warning level
@@ -112,13 +113,15 @@ def compute(cfg: cfgfile.GatewayConfig, response_ms: dict[int, float] | None = N
     total = sum(d.pct for d in devs.values())
     res = BusLoad(pct=total, polls_per_s=sum(d.polls_per_s for d in devs.values()),
                   lines=len(cfg.slaves), size=cfg.source_size or cfg.size(), bus=BusParams.of(cfg),
-                  devices=sorted(devs.values(), key=lambda d: d.slave))
+                  devices=sorted(devs.values(), key=lambda d: d.slave), slots=cfg.pool_used())
     if total > ERROR_PCT:
         res.problems.append(f"bus load {total:.0f} % (over {ERROR_PCT:.0f} %): polls will be late or missed")
     elif total > WARN_PCT:
         res.notes.append(f"bus load {total:.0f} % (over {WARN_PCT:.0f} %): little headroom")
     if res.lines > cfgfile.MAX_SLAVE_LINES:
         res.problems.append(f"{res.lines} slave lines, the firmware takes {cfgfile.MAX_SLAVE_LINES}")
+    if res.slots > cfgfile.POOL_SLOTS:
+        res.problems.append(f"{res.slots} register slots, the firmware takes {cfgfile.POOL_SLOTS}")
     if size_limit and res.size > size_limit:
         res.problems.append(f"config file {res.size} B, the firmware takes {size_limit} B")
     return res

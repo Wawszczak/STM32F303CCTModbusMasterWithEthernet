@@ -30,11 +30,14 @@ and a check in the container.
 Today the panel lets through files that the firmware will reject or silently truncate. These checks
 from `config_parser.h` / `device_config.h` are missing:
 
-- `reg_count` 1–8 (`MODBUS_MAX_REGS`) for every `slave=` line, FC1/FC2 included;
+- `reg_count` 1–60 for FC3/FC4 (`MODBUS_MAX_REGS`), 1–32 for FC1/FC2 (`MODBUS_MAX_BITS`); before the
+  register pool firmware: 1–8 for every line (the panel warns about longer lines);
+- the register pool: the counts of all accepted `slave=` lines add up to at most 384 (`MODBUS_POOL_SLOTS`),
+  else the firmware refuses the whole file; the load bar shows `slots N/384`;
 - 32-bit types only with FC3/FC4 and an even number of registers; `deadband` only FC3/FC4;
 - `interval` in the firmware format (`250`, `250ms`, `5s`, `2min`, `20Hz`; 10 ms – 1 h), `modbus_poll_interval` included;
 - `mqtt_broker` required; at least one `slave=` line (as long as the firmware requires it, see "Required firmware changes" item 1);
-- file size counted as it is stored on TFTP (with CRLF, if the file has CRLF), limit 2048 B;
+- file size counted as it is stored on TFTP (with CRLF, if the file has CRLF), limit 8192 B (2048 B before streamed parsing);
 - unknown keys: a warning instead of silently passing them (the typo `modbus_timout_ms` gives the default 500 ms today).
 
 Tests: edge cases of every limit, the existing F2/DI configs as a model of a valid file

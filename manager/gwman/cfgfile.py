@@ -12,8 +12,11 @@ MAC_RE = re.compile(r"^([0-9A-F]{2})-([0-9A-F]{2})-([0-9A-F]{2})-([0-9A-F]{2})-(
 BAUDS = (1200, 2400, 4800, 9600, 14400, 19200, 38400, 57600, 115200, 230400)
 TYPES = ("uint16", "int16", "int32", "uint32", "int32_swap", "uint32_swap")
 MAX_SLAVE_LINES = 64        # MODBUS_MAX_SLAVES in the firmware
-MAX_REGS = 8                # MODBUS_MAX_REGS: registers (or coils) one slave= line reads
-CONFIG_FILE_MAX = 2048      # CONFIG_FILE_MAX in the firmware
+MAX_REGS = 60               # MODBUS_MAX_REGS: registers one FC3/FC4 slave= line reads
+MAX_BITS = 32               # MODBUS_MAX_BITS: coils or inputs one FC1/FC2 slave= line reads
+POOL_SLOTS = 384            # MODBUS_POOL_SLOTS: registers + coils + inputs of all accepted lines
+OLD_MAX_REGS = 8            # firmware before the register pool skips lines reading more
+CONFIG_FILE_MAX = 8192      # CONFIG_FILE_MAX in the firmware (streamed parsing)
 LINE_MAX = 127              # longer lines are skipped by the firmware (char line[128])
 TOPIC_PREFIX_MAX = 63       # MQTT_TOPIC_MAXLEN - 1
 INTERVAL_MIN_MS, INTERVAL_MAX_MS = 10, 3600000
@@ -79,8 +82,9 @@ class SlaveLine:
             p.append("slave id 1-247")
         if self.func not in (1, 2, 3, 4):
             p.append("function 1-4 (reads only)")
-        if not 1 <= self.count <= MAX_REGS:
-            p.append(f"count 1-{MAX_REGS}")
+        top = MAX_BITS if self.func in (1, 2) else MAX_REGS
+        if not 1 <= self.count <= top:
+            p.append(f"count 1-{top}" + (" for coils and inputs" if self.func in (1, 2) else ""))
         if self.start < 0 or self.start + self.count - 1 > 65535:
             p.append("address past 65535")
         if self.deadband is not None and not 0 <= self.deadband <= 65535:
@@ -190,10 +194,17 @@ class GatewayConfig:
         for line in self.render().splitlines():
             if len(line) > LINE_MAX and not line.lstrip().startswith("#"):   # comments: harmless
                 e.append(f"line longer than {LINE_MAX} characters: {line[:40]}...")
+        used = self.pool_used()
+        if used > POOL_SLOTS:
+            e.append(f"the slave lines read {used} registers/coils, at most {POOL_SLOTS} are supported")
         size = self.size()
         if size > CONFIG_FILE_MAX:
             e.append(f"file is {size} bytes, at most {CONFIG_FILE_MAX}")
         return e
+
+    def pool_used(self) -> int:
+        """Slots of the firmware's register pool: one per register, coil or input of an accepted line."""
+        return sum(s.count for s in self.slaves[:MAX_SLAVE_LINES] if not s.problems())
 
     def warnings(self) -> list[str]:
         """Accepted by the firmware, but probably not what was meant."""
@@ -208,6 +219,10 @@ class GatewayConfig:
                 w.append(f"ignored by the gateway (no '='): {line}")
             else:
                 w.append(f"unknown key, ignored by the gateway: {key}")
+        big = [s for s in self.slaves if s.count > OLD_MAX_REGS and not s.problems()]
+        if big:
+            w.append(f"{len(big)} slave line(s) read more than {OLD_MAX_REGS}: firmware without "
+                     "the register pool skips them")
         for s in self.slaves:
             if s.deadband and s.func in (1, 2):
                 w.append(f"{s.render()}: deadband is ignored for coils and discrete inputs")

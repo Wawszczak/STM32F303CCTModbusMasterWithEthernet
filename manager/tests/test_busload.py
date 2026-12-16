@@ -59,8 +59,10 @@ def test_limits_and_levels():
     many = load(HEAD + "".join(f"slave={i},3,0,1,,1min\n" for i in range(1, 66)))
     assert many.level == "error" and any("65 slave lines" in p for p in many.problems)
     assert load(HEAD + "slave=1,3,0,1\n").level == "ok"
-    big = HEAD + "#" + "x" * 2100 + "\nslave=1,3,0,1\n"
-    assert any("B, the firmware takes 2048" in p for p in load(big).problems)
+    big = HEAD + "".join(f"#{'x' * 100}\n" for _ in range(82)) + "slave=1,3,0,1\n"
+    assert any("B, the firmware takes 8192" in p for p in load(big).problems)
+    pool = load(HEAD + "".join(f"slave={i},3,0,60,,1min\n" for i in range(1, 8)))     # 420 slots
+    assert pool.slots == 420 and any("420 register slots" in p for p in pool.problems)
     assert load(big, size_limit=None).level == "ok"           # streaming parser: no file limit
 
 

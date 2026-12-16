@@ -3,6 +3,7 @@
 <p class="loadsum"><b class="lvl {{ load.level }}">{{ '%.0f' % load.pct }} %</b>
   · {{ '%.1f' % load.polls_per_s }} polls/s
   · <span class="{{ 'lvl error' if load.lines > 64 else '' }}">{{ load.lines }}/64 lines</span>
-  {% set lim = size_limit if size_limit is defined else 2048 %}· {{ load.size }}{% if lim %}/{{ lim }}{% endif %} B</p>
+  · <span class="{{ 'lvl error' if load.slots > 384 else '' }}" title="register pool: registers, coils and inputs read">{{ load.slots }}/384 slots</span>
+  {% set lim = size_limit if size_limit is defined else 8192 %}· {{ load.size }}{% if lim %}/{{ lim }}{% endif %} B</p>
 {% for p in load.problems %}<p class="lvl error small">{{ p }}</p>{% endfor %}
 {% for p in load.notes %}<p class="lvl warn small">{{ p }}</p>{% endfor %}

@@ -223,6 +223,8 @@ class PlanStore:
         d = json.loads(p.read_text(encoding="utf-8"))
         d["buses"] = [Bus(**b) for b in d.get("buses", [])]
         known = {k: v for k, v in d.items() if k in Plan.__dataclass_fields__}
+        if known.get("size_limit") == 2048:             # the firmware's limit before streamed parsing
+            known["size_limit"] = cfgfile.CONFIG_FILE_MAX
         return Plan(**known)
 
     def save(self, plan: Plan) -> None:
