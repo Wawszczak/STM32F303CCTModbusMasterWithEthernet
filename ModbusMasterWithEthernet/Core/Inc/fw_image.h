@@ -58,7 +58,7 @@ typedef struct {
     uint16_t applied;     /* FWI_PENDING in the file; the bootloader writes FWI_APPLIED */
     uint32_t length;      /* image bytes after the header */
     uint32_t crc;         /* CRC-32 (zlib) of the image */
-    char     version[FWI_VERSION_LEN];   /* NUL-terminated, e.g. git describe */
+    char     version[FWI_VERSION_LEN];   /* NUL-terminated, the build time YY-MM-DD.HH-MM */
     uint32_t hdr_crc;     /* CRC-32 of bytes 0-59 with applied = FWI_PENDING */
 } FwHeader;
 

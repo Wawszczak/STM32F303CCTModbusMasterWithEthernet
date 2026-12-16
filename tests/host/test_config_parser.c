@@ -70,12 +70,113 @@ static void invalid_slave_id_and_count_rejected(void)
         "slave=0,3,0,1\n"       /* id 0 = broadcast, not pollable */
         "slave=248,3,0,1\n"     /* id > 247 */
         "slave=1,3,0,0\n"       /* count 0 */
-        "slave=1,3,0,9\n"       /* count > MODBUS_MAX_REGS */
+        "slave=1,3,0,61\n"      /* count > MODBUS_MAX_REGS */
+        "slave=1,4,0,61\n"      /* the same for input registers */
+        "slave=1,1,0,33\n"      /* count > MODBUS_MAX_BITS */
+        "slave=1,2,0,33\n"
         "slave=1,3,0\n"         /* too few fields */
         "slave=5,3,0,2\n";      /* the only valid one */
     CHECK_EQ(parse(s, &c), 0);
     CHECK_EQ(c.slave_count, 1);
     CHECK_EQ(c.slaves[0].id, 5);
+}
+
+/* Coils / discrete inputs go up to MODBUS_MAX_BITS (Thessla: 11 and 12) */
+static void long_bit_lines_accepted(void)
+{
+    DeviceConfig c;
+    const char *s =
+        "mqtt_broker=1.2.3.4\n"
+        "slave=10,1,0,11\n"
+        "slave=10,2,100,12\n"
+        "slave=11,1,0,32\n";
+    CHECK_EQ(parse(s, &c), 0);
+    CHECK_EQ(c.slave_count, 3);
+    CHECK_EQ(c.slaves[0].reg_count, 11);
+    CHECK_EQ(c.slaves[1].reg_count, 12);
+    CHECK_EQ(c.slaves[2].reg_count, 32);
+}
+
+/* Inverters are read in blocks: up to MODBUS_MAX_REGS registers per line,
+ * any type; the last register still within 65535 */
+static void long_register_lines_accepted(void)
+{
+    DeviceConfig c;
+    const char *s =
+        "mqtt_broker=1.2.3.4\n"
+        "slave=1,4,0,60\n"
+        "slave=1,3,65476,60\n"
+        "slave=2,3,100,60,,5s,int32_swap\n"
+        "slave=2,4,200,60,0.5,,float32\n"
+        "slave=2,4,300,59,,,int32\n";   /* odd count for a 32-bit type: skipped */
+    CHECK_EQ(parse(s, &c), 0);
+    CHECK_EQ(c.slave_count, 4);
+    for (int i = 0; i < 4; i++) CHECK_EQ(c.slaves[i].reg_count, 60);
+    CHECK_EQ(c.slaves[1].start_reg, 65476);
+    CHECK_EQ(c.slaves[2].value_type, MB_TYPE_INT32_SWAP);
+    CHECK_EQ(c.slaves[3].value_type, MB_TYPE_FLOAT32);
+}
+
+/* n lines of `count` with function `fc`, then `extra`; parse result */
+static int parse_pool(int n, int fc, int count, const char *extra, DeviceConfig *c)
+{
+    static char s[CONFIG_FILE_MAX];
+    size_t len = (size_t)snprintf(s, sizeof s, "mqtt_broker=1.2.3.4\n");
+    for (int i = 0; i < n; i++)
+        len += (size_t)snprintf(s + len, sizeof s - len, "slave=%d,%d,%d,%d\n", i + 1, fc, i * 100, count);
+    snprintf(s + len, sizeof s - len, "%s", extra);
+    return parse(s, c);
+}
+
+/* All lines together read at most MODBUS_POOL_SLOTS registers / coils: one
+ * more and the whole config is refused, not cut short */
+static void register_pool_limit(void)
+{
+    DeviceConfig c;
+    _Static_assert(MODBUS_POOL_SLOTS == 384, "the numbers below assume 384");
+    CHECK_EQ(parse_pool(6, 3, 60, "slave=7,4,0,24\n", &c), 0);          /* 360 + 24 = 384 */
+    CHECK_EQ(c.slave_count, 7);
+    CHECK_EQ(parse_pool(6, 3, 60, "slave=7,4,0,25\n", &c), -1);         /* 385 */
+    CHECK_EQ(parse_pool(12, 1, 32, "", &c), 0);                          /* coils: one slot each */
+    CHECK_EQ(parse_pool(12, 2, 32, "slave=99,1,0,1\n", &c), -1);
+    CHECK_EQ(parse_pool(64, 3, 6, "", &c), 0);                           /* 64 x 6 = 384 */
+    CHECK_EQ(parse_pool(64, 3, 6, "slave=99,3,0,1\n", &c), -1);          /* 65 lines anyway */
+    CHECK_EQ(parse_pool(63, 3, 6, "slave=99,3,0,7\n", &c), -1);          /* 385 in 64 lines */
+    /* a skipped (bad) line takes no slots */
+    CHECK_EQ(parse_pool(6, 3, 60, "slave=7,3,0,24\nslave=8,3,0,61\n", &c), 0);
+    CHECK_EQ(c.slave_count, 7);
+}
+
+static void float32_types_and_decimal_deadband(void)
+{
+    DeviceConfig c;
+    const char *s =
+        "mqtt_broker=1.2.3.4\n"
+        "slave=30,4,0,4,0.5,,float32\n"
+        "slave=30,3,10,2,,10s,Float32_Swap\n"
+        "slave=31,4,0,2,100,,float32\n"
+        "slave=31,4,2,2,.25,,float32\n"
+        "slave=31,4,4,2,1000000.,,float32\n"
+        "slave=40,3,0,2,0.5\n"                 /* decimal deadband needs float32 */
+        "slave=40,3,0,2,1.5,,int32\n"
+        "slave=41,4,0,2,1e3,,float32\n"        /* no exponent form */
+        "slave=41,4,0,2,-1,,float32\n"
+        "slave=41,4,0,2,.,,float32\n"
+        "slave=41,4,0,2,1.2.3,,float32\n"
+        "slave=41,4,0,2,1234567890,,float32\n"  /* 10 digits */
+        "slave=41,4,0,3,,,float32\n"           /* odd count */
+        "slave=41,1,0,2,,,float32\n";          /* coils are bits */
+    CHECK_EQ(parse(s, &c), 0);
+    CHECK_EQ(c.slave_count, 5);
+    CHECK_EQ(c.slaves[0].value_type, MB_TYPE_FLOAT32);
+    CHECK_EQ(c.slaves[0].deadband, mb_bf16_from_float(0.5f));
+    CHECK(mb_float_from_bf16(c.slaves[0].deadband) == 0.5f);
+    CHECK_EQ(c.slaves[1].value_type, MB_TYPE_FLOAT32_SWAP);
+    CHECK_EQ(c.slaves[1].deadband, 0);
+    CHECK(mb_float_from_bf16(c.slaves[2].deadband) == 100.0f);
+    CHECK(mb_float_from_bf16(c.slaves[3].deadband) == 0.25f);
+    float big = mb_float_from_bf16(c.slaves[4].deadband);   /* ~3 significant digits */
+    CHECK(big > 995000.0f && big < 1005000.0f);
 }
 
 /* ModbusTask only polls (read functions 1-4) and calls
@@ -175,7 +276,7 @@ static void bad_value_types_rejected(void)
         "slave=1,3,0,3,,,int32\n"        /* odd count: half a value */
         "slave=2,1,0,2,,,int16\n"        /* coils are bits */
         "slave=3,2,0,2,,,uint32\n"       /* discrete inputs too */
-        "slave=4,3,0,2,,,float32\n"      /* unknown type */
+        "slave=4,3,0,4,,,float64\n"      /* unknown type */
         "slave=5,3,0,2,,,int32,\n"       /* eighth field */
         "slave=6,3,0,2,,,uint16\n";
     CHECK_EQ(parse(s, &c), 0);
@@ -588,5 +689,9 @@ int main(void)
     RUN(stream_overlong_line_skipped);
     RUN(stream_file_too_large_refused);
     RUN(stream_begin_resets);
+    RUN(long_bit_lines_accepted);
+    RUN(float32_types_and_decimal_deadband);
+    RUN(long_register_lines_accepted);
+    RUN(register_pool_limit);
     TEST_MAIN_END();
 }

@@ -5,7 +5,13 @@
 #include <stdint.h>
 
 #define MODBUS_MAX_SLAVES   64   /* slave= lines, not devices: one device often needs several */
-#define MODBUS_MAX_REGS      8
+#define MODBUS_MAX_REGS     60   /* FC3/FC4 registers per slave= line (125 B reply) */
+#define MODBUS_MAX_BITS     32   /* FC1/FC2 coils / inputs per slave= line */
+/* The values of all lines share one pool (telemetry.c): each register, coil
+ * or input of a slave= line takes one slot. A config needing more is refused. */
+#define MODBUS_POOL_SLOTS  384
+_Static_assert(MODBUS_MAX_BITS <= MODBUS_MAX_REGS, "a reply buffer for registers holds the bits too");
+_Static_assert(MODBUS_POOL_SLOTS <= 0xFFFF, "pool offsets are uint16_t");
 #define CONFIG_FILE_MAX   8192   /* bytes; a larger config file is refused, not cut short.
                                  * Parsed as it arrives (config_stream_*): costs no RAM */
 
@@ -22,7 +28,8 @@
 
 /* How the registers of a line are published (slave= 7th field). The 32-bit
  * types take two registers per value, named after the openHAB Modbus binding:
- * "int32"/"uint32" high word first, "*_swap" low word first. */
+ * "int32"/"uint32"/"float32" high word first, "*_swap" low word first.
+ * float32 is IEEE 754 single precision. */
 typedef enum {
     MB_TYPE_UINT16 = 0,   /* default */
     MB_TYPE_INT16,
@@ -30,11 +37,63 @@ typedef enum {
     MB_TYPE_INT32,
     MB_TYPE_UINT32_SWAP,
     MB_TYPE_INT32_SWAP,
+    MB_TYPE_FLOAT32,
+    MB_TYPE_FLOAT32_SWAP,
 } MbValueType;
 
 static inline uint8_t mb_type_width(uint8_t type)   /* registers per value */
 {
     return (type >= MB_TYPE_UINT32) ? 2u : 1u;
+}
+
+static inline int mb_type_is_float(uint8_t type)
+{
+    return type == MB_TYPE_FLOAT32 || type == MB_TYPE_FLOAT32_SWAP;
+}
+
+/* Low word first in the register pair */
+static inline int mb_type_swapped(uint8_t type)
+{
+    return type == MB_TYPE_UINT32_SWAP || type == MB_TYPE_INT32_SWAP ||
+           type == MB_TYPE_FLOAT32_SWAP;
+}
+
+/* The deadband of a float32 line is a float kept in the uint16_t deadband
+ * field as bfloat16: the top 16 bits of the IEEE 754 single (sign, exponent,
+ * 7 mantissa bits: ~3 significant digits, the full float range). */
+typedef union { float f; uint32_t u; } MbFloatBits;
+
+static inline uint16_t mb_bf16_from_float(float f)
+{
+    MbFloatBits b = { .f = f };
+    if ((b.u & 0x7F800000u) == 0x7F800000u) return (uint16_t)(b.u >> 16);   /* inf, nan */
+    b.u += 0x7FFFu + ((b.u >> 16) & 1u);                  /* round to nearest even */
+    return (uint16_t)(b.u >> 16);
+}
+
+static inline float mb_float_from_bf16(uint16_t h)
+{
+    MbFloatBits b = { .u = (uint32_t)h << 16 };
+    return b.f;
+}
+
+/* FC1/FC2: coils / discrete inputs, one bit per value */
+static inline int mb_is_bits(uint8_t function)
+{
+    return function == 1u || function == 2u;
+}
+
+/* Largest reg_count a slave= line may have for this function */
+static inline uint8_t mb_max_count(uint8_t function)
+{
+    return mb_is_bits(function) ? MODBUS_MAX_BITS : MODBUS_MAX_REGS;
+}
+
+/* Pool slots a slave= line takes: one per register, coil or input */
+static inline uint16_t mb_line_slots(uint8_t function, uint8_t reg_count)
+{
+    uint8_t max = mb_max_count(function);
+    return reg_count > max ? max : reg_count;
 }
 
 typedef struct {
@@ -44,7 +103,8 @@ typedef struct {
     uint8_t  value_type;   /* MbValueType */
     uint16_t start_reg;
     uint16_t deadband;   /* FC3/FC4: publish only when a value moved >= this far
-                          * from the last published one; 0 = every change */
+                          * from the last published one; 0 = every change.
+                          * float32 lines: bfloat16 (mb_float_from_bf16) */
     uint32_t interval_ms;  /* how often this line is read (modbus_poll_interval if not given) */
 } ModbusSlaveConfig;
 

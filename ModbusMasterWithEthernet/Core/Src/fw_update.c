@@ -10,6 +10,7 @@
 #include "fw_update.h"
 #include "fw_image.h"
 #include "tftp_client.h"
+#include "ModbusTask.h"
 #include "stm32f3xx_hal.h"
 #include "FreeRTOS.h"
 #include "task.h"
@@ -17,6 +18,7 @@
 #include <string.h>
 
 #define FWU_TIMEOUT_MS  90000u   /* the whole file; ~3 s on a quiet LAN */
+#define FWU_PAUSE_WAIT_MS 2000u  /* longest Modbus transaction to wait out */
 
 static bool in_slot_b(uint32_t addr, uint32_t len)
 {
@@ -84,6 +86,10 @@ int fwu_run(const ip_addr_t *server, const char *file, char *reply, size_t size)
         return -1;
     }
     fwi_writer_begin(w, &s_ops);
+    /* flash erases stall the CPU and the Modbus UART would overrun: keep
+     * the bus quiet for the few seconds of the download */
+    if (!ModbusTask_Pause(FWU_PAUSE_WAIT_MS))
+        printf("[FW] Modbus did not pause in %u ms, fetching anyway\r\n", FWU_PAUSE_WAIT_MS);
     printf("[FW] Update: fetching %s\r\n", file);
     int32_t got = tftp_client_stream(server, file, sink, w, FWU_TIMEOUT_MS);
     const char *err = NULL;
@@ -96,6 +102,7 @@ int fwu_run(const ip_addr_t *server, const char *file, char *reply, size_t size)
     int r;
     if (err) {
         printf("[FW] Update %s failed: %s\r\n", file, err);
+        ModbusTask_Resume();               /* staying on this firmware */
         snprintf(reply, size, "{\"file\":\"%s\",\"result\":\"error\",\"error\":\"%s\",\"ms\":%lu}",
                  file, err, (unsigned long)ms);
         r = -1;

@@ -71,6 +71,8 @@ static uint8_t           s_rq_buf[sizeof(DiagRead)];
 static mb_read_done_fn   s_read_done;
 
 static TaskHandle_t      s_task;
+static volatile bool     s_pause_req; /* ModbusTask_Pause(): keep off the bus */
+static volatile bool     s_paused;    /* the task has seen it and is idle */
 static volatile uint16_t s_rx_size;   /* bytes delivered by the last RX event */
 static volatile uint8_t  s_rx_error;  /* USART error (overrun, framing, noise) */
 static uint8_t          *s_rx_buf;    /* armed by the TX-complete interrupt */
@@ -356,11 +358,13 @@ static void modbus_task(void *arg) {
     const DeviceConfig *cfg = (const DeviceConfig *)arg;
 
     uint8_t tx_frame[64];
-    uint8_t rx_frame[64];
+    uint8_t rx_frame[128];
+    _Static_assert(5u + MODBUS_MAX_REGS * 2u <= sizeof rx_frame, "longest reply fits in rx_frame");
+    _Static_assert(5u + DIAG_MAX_REGS * 2u <= sizeof rx_frame, "diagnostic reply fits in rx_frame");
+    /* one line's reply decoded: RAM, not this stack (FC1/FC2: bits packed 16 per entry) */
+    static uint16_t  regs[MODBUS_MAX_REGS];
     static PollSched sched;                       /* RAM, not this stack */
     static uint16_t  fails[MODBUS_MAX_SLAVES];    /* consecutive failures per line */
-    static uint8_t   confirm[MODBUS_MAX_SLAVES];  /* written regs to publish after the read-back */
-    _Static_assert(MODBUS_MAX_REGS <= 8, "confirm[] holds one bit per register");
 
     /* Silence between two requests: the configured gap, never below t3.5. */
     uint32_t gap_us = cfg->modbus_poll_delay_ms * 1000u;
@@ -380,6 +384,24 @@ static void modbus_task(void *arg) {
     uint32_t n_ok = 0, n_timeout = 0, n_uart = 0, n_bad = 0, n_wr_ok = 0, n_wr_fail = 0;
 
     for (;;) {
+        if (s_pause_req) {
+            /* between two transactions: the bus is ours to leave */
+            if (!s_paused) {
+                s_paused = true;
+                printf("[MB] Polling paused\n");
+            }
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
+        if (s_paused) {
+            /* every line is overdue now: start the schedule afresh instead
+             * of counting the pause as missed slots */
+            s_paused = false;
+            sched_init(&sched, period, cfg->slave_count, xTaskGetTickCount());
+            polls_reported = 0;
+            skipped_reported = 0;
+            printf("[MB] Polling resumed\n");
+        }
         if (cfg->slave_count == 0) {
             vTaskDelay(pdMS_TO_TICKS(500));
             continue;
@@ -418,7 +440,7 @@ static void modbus_task(void *arg) {
             unsigned shown = (w.function == 5u) ? (w.value ? 1u : 0u) : w.value;
             if (done) {
                 n_wr_ok++;
-                confirm[w.line] |= (uint8_t)(1u << w.reg);
+                telem_confirm_after_read(w.line, w.reg);
                 sched_poke(&sched, w.line, xTaskGetTickCount());
                 printf("[MB] Write slave %u %s %u = %u: OK%s\n", w.id, table, w.address, shown,
                        attempt > 1u ? " (retried)" : "");
@@ -466,18 +488,12 @@ static void modbus_task(void *arg) {
             TickType_t t_end = xTaskGetTickCount();
             const char *err = NULL;
             if (r == MB_OK) {
-                uint16_t regs[MODBUS_MAX_REGS] = {0};
+                /* FC1/FC2: the bits stay packed, 16 per entry (telem_update) */
                 modbus_processReply(rx_frame, got, &pkt, regs);
-                if (pkt.successful_requests > 0u && sl->function <= 2u) {
-                    uint16_t packed[(MODBUS_MAX_REGS + 15u) / 16u];   /* one coil per value */
-                    memcpy(packed, regs, sizeof(packed));
-                    modbus_unpackBits(packed, regs, sl->reg_count);
-                }
                 if (pkt.successful_requests > 0u) {
-                    telem_update(line, regs, sl->reg_count);
-                    for (uint8_t i = 0; confirm[line] && i < sl->reg_count; i++)
-                        if (confirm[line] & (1u << i)) telem_mark_dirty(line, i);
-                    confirm[line] = 0;
+                    uint8_t n = mb_is_bits(sl->function) ? (uint8_t)((sl->reg_count + 15u) / 16u)
+                                                         : sl->reg_count;
+                    telem_update(line, regs, n);   /* also publishes what was written */
                     n_ok++;
                 } else {
                     err = (pkt.exception_errors > 0u) ? "exception" : "bad reply";
@@ -533,12 +549,14 @@ static void modbus_task(void *arg) {
                 if (sched_silent(&sched, i)) silent++;
             }
             printf("[MB] Stats %lu s: %lu polls/s (ok %lu, timeout %lu, uart err %lu, bad %lu), slots missed %lu, "
-                   "writes ok %lu failed %lu, silent lines %u\n",
+                   "writes ok %lu failed %lu, silent lines %u, stack free %lu B\n",
                    (unsigned long)report_s,
                    (unsigned long)((polls - polls_reported) / report_s), (unsigned long)n_ok,
                    (unsigned long)n_timeout, (unsigned long)n_uart, (unsigned long)n_bad,
                    (unsigned long)(sched.skipped - skipped_reported),
-                   (unsigned long)n_wr_ok, (unsigned long)n_wr_fail, silent);
+                   (unsigned long)n_wr_ok, (unsigned long)n_wr_fail, silent,
+                   /* lowest free stack since boot: room left for longer frames */
+                   (unsigned long)(uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t)));
             n_ok = n_timeout = n_uart = n_bad = n_wr_ok = n_wr_fail = 0;
             if (sched.skipped != skipped_reported) {
                 printf("[MB] Bus overloaded: %lu polls/s done, %lu slots missed in %lu s -- lower the "
@@ -590,4 +608,21 @@ bool ModbusTask_SubmitRead(const DiagRead *r, mb_read_done_fn done)
     if (s_rq == NULL || s_task == NULL) return false;
     s_read_done = done;
     return xQueueSend(s_rq, r, 0) == pdTRUE;
+}
+
+bool ModbusTask_Pause(uint32_t timeout_ms)
+{
+    s_pause_req = true;
+    if (s_task == NULL) return true;
+    /* a transaction lasts at most the reply timeout plus the frames */
+    for (uint32_t t = 0; !s_paused; t += 5u) {
+        if (t >= timeout_ms) return false;
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+    return true;
+}
+
+void ModbusTask_Resume(void)
+{
+    s_pause_req = false;
 }

@@ -97,13 +97,36 @@ static int split_fields(char *s, char **f, int max_fields) {
     }
 }
 
-/* "uint16" "int16" "uint32" "int32" "uint32_swap" "int32_swap" (openHAB names) */
+/* "uint16" "int16" "uint32" "int32" "uint32_swap" "int32_swap" "float32"
+ * "float32_swap" (openHAB names), in MbValueType order */
 static bool parse_type(const char *s, uint8_t *type) {
     static const char *const names[] = {"uint16", "int16", "uint32", "int32",
-                                        "uint32_swap", "int32_swap"};
+                                        "uint32_swap", "int32_swap",
+                                        "float32", "float32_swap"};
     for (uint8_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
         if (ieq(s, names[i])) { *type = i; return true; }
     return false;
+}
+
+/* Non-negative decimal: "100", "0.5", ".25", "1e3" is not accepted. At most 9
+ * digits before the point; digits past the 7th after it are ignored. */
+static bool parse_decimal(const char *s, float *out) {
+    float v = 0.0f, scale = 1.0f;
+    uint8_t int_digits = 0, frac_digits = 0;
+    while (*s >= '0' && *s <= '9') {
+        if (++int_digits > 9u) return false;
+        v = v * 10.0f + (float)(*s++ - '0');
+    }
+    if (*s == '.') {
+        s++;
+        while (*s >= '0' && *s <= '9') {
+            if (frac_digits++ < 7u) { scale /= 10.0f; v += (float)(*s - '0') * scale; }
+            s++;
+        }
+    }
+    if (*s != '\0' || int_digits + frac_digits == 0u) return false;
+    *out = v;
+    return true;
 }
 
 /* One "slave=" value; returns false if the line must be skipped. */
@@ -118,13 +141,22 @@ static bool parse_slave(char *val, ModbusSlaveConfig *sl) {
     if (!parse_uint(f[1], &e, &func) || *e) return false;
     if (!parse_uint(f[2], &e, &start) || *e) return false;
     if (!parse_uint(f[3], &e, &count) || *e) return false;
-    if (n >= 5 && f[4][0] != '\0' && (!parse_uint(f[4], &e, &deadband) || *e)) return false;
     if (n >= 6 && f[5][0] != '\0' && !parse_interval(f[5], &interval)) return false;
     if (n == 7 && f[6][0] != '\0' && !parse_type(f[6], &type)) return false;
+    /* deadband: a whole number, or for float32 lines any decimal (kept as bfloat16) */
+    if (n >= 5 && f[4][0] != '\0') {
+        if (mb_type_is_float(type)) {
+            float db;
+            if (!parse_decimal(f[4], &db)) return false;
+            deadband = mb_bf16_from_float(db);
+        } else if (!parse_uint(f[4], &e, &deadband) || *e) {
+            return false;
+        }
+    }
     /* Only read functions 1-4: ModbusTask polls with no write buffer, so a
      * write function here would send garbage write frames to the slave. */
     if (id < 1u || id > 247u || func < 1u || func > 4u ||
-        count < 1u || count > MODBUS_MAX_REGS || start + count - 1u > 0xFFFFu ||
+        count < 1u || count > mb_max_count((uint8_t)func) || start + count - 1u > 0xFFFFu ||
         deadband > 0xFFFFu)
         return false;
     /* coils / discrete inputs are bits; a 32-bit value needs whole register pairs */
@@ -326,6 +358,14 @@ int config_stream_end(ConfigStream *s) {
     }
     if (cfg->slave_count == 0) {
         printf("[CFG] Error: no slaves configured\n");
+        return -1;
+    }
+    uint32_t slots = 0;
+    for (uint8_t i = 0; i < cfg->slave_count; i++)
+        slots += mb_line_slots(cfg->slaves[i].function, cfg->slaves[i].reg_count);
+    if (slots > MODBUS_POOL_SLOTS) {
+        printf("[CFG] Error: the slave lines read %lu registers/coils, at most %u are supported\n",
+               (unsigned long)slots, (unsigned)MODBUS_POOL_SLOTS);
         return -1;
     }
 

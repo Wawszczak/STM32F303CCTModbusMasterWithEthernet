@@ -2,6 +2,7 @@
  * logbuf.c — see logbuf.h
  */
 #include "logbuf.h"
+#include "ccmram.h"
 
 #ifndef LOGBUF_LOCK
 #include "stm32f3xx_hal.h"
@@ -16,7 +17,7 @@ extern uint32_t logbuf_host_now_ms;   /* host tests */
 #define LOGBUF_NOW_MS()  logbuf_host_now_ms
 #endif
 
-static char     s_buf[LOGBUF_SIZE];
+static char     s_buf[LOGBUF_SIZE] CCM_BSS;   /* the main RAM is nearly full */
 static uint16_t s_head;            /* next byte written */
 static uint16_t s_used;
 static uint16_t s_lines;           /* complete lines held */

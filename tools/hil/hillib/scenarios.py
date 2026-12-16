@@ -219,6 +219,12 @@ def soak(s: Session, minutes: float) -> None:
             rates.append(int(m.group(1)))
             for i in range(5):
                 tot[i] += int(m.group(i + 2))
+    stack = [int(m.group(1)) for _, l in s.uart.grep(r"^\[MB\] Stats \d+ s:", mark)
+             for m in [_re.search(r"stack free (\d+) B", l)] if m]
+    if stack:
+        # high-water mark since boot: the last line holds the lowest value
+        s.notes.append(f"Modbus task stack free (lowest since boot): {stack[-1]} B")
+        s.check("Modbus task stack keeps >= 256 B free", stack[-1] >= 256, f"{stack[-1]} B")
     if rates:
         polls = tot[0] + tot[1] + tot[2] + tot[3]
         s.notes.append(f"Modbus: {min(rates)}-{max(rates)} polls/s, ok {tot[0]}, timeout {tot[1]}, "

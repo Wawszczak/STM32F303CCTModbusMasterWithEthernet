@@ -58,6 +58,27 @@ static void fc03_reply_parsed(void)
     CHECK_EQ(regs[1], 0x0102);
 }
 
+/* An inverter block: 60 registers, a 125 B reply (byte count 120) */
+static void fc04_sixty_registers_parsed(void)
+{
+    Packet p = {0};
+    uint16_t regs[61];
+    for (int i = 0; i < 61; i++) regs[i] = 0xEEEE;
+    modbus_constructPacket(&p, 7, READ_INPUT_REGISTERS, 1000, 60);
+    uint8_t r[128] = {0x07, 0x04, 120};
+    for (int i = 0; i < 60; i++) { r[3 + 2 * i] = (uint8_t)(0xA0 + i); r[4 + 2 * i] = (uint8_t)i; }
+    uint8_t n = add_crc(r, 123);
+    CHECK_EQ(n, 125);
+    modbus_processReply(r, n, &p, regs);
+    CHECK_EQ(p.successful_requests, 1);
+    CHECK_EQ(regs[0], 0xA000);
+    CHECK_EQ(regs[59], 0xDB3B);
+    CHECK_EQ(regs[60], 0xEEEE);                /* nothing written past the 60 */
+    uint8_t f[8];
+    CHECK_EQ(modbus_constructRawFrame(f, &p, NULL), 8);
+    CHECK_EQ(f[5], 60);
+}
+
 static void fc01_reply_parsed(void)
 {
     Packet p = {0};
@@ -104,6 +125,21 @@ static void fc01_nine_coils_two_bytes(void)
     modbus_processReply(r, n, &p, regs);
     CHECK_EQ(p.successful_requests, 1);
     CHECK_EQ(regs[0], 0x01A5);
+}
+
+/* 32 coils: 4 data bytes, packed into two entries low byte first */
+static void fc01_thirty_two_coils_packed_in_two_entries(void)
+{
+    Packet p = {0};
+    uint16_t regs[8] = {0};
+    modbus_constructPacket(&p, 9, READ_COIL_STATUS, 0, 32);
+    uint8_t r[16] = {0x09, 0x01, 0x04, 0x11, 0x22, 0x33, 0x84};
+    uint8_t n = add_crc(r, 7);
+    modbus_processReply(r, n, &p, regs);
+    CHECK_EQ(p.successful_requests, 1);
+    CHECK_EQ(regs[0], 0x2211);
+    CHECK_EQ(regs[1], 0x8433);
+    CHECK_EQ(regs[2], 0);
 }
 
 static void fc15_ten_coils_frame(void)
@@ -262,6 +298,7 @@ int main(void)
     RUN(fc03_reply_parsed);
     RUN(fc01_reply_parsed);
     RUN(fc01_nine_coils_two_bytes);
+    RUN(fc01_thirty_two_coils_packed_in_two_entries);
     RUN(fc01_eight_coils_unpacked_one_per_value);
     RUN(unpack_bits_across_words);
     RUN(fc15_ten_coils_frame);
@@ -275,5 +312,6 @@ int main(void)
     RUN(fc05_coil_on_encodes_ff00);
     RUN(fc06_echo_reply_accepted);
     RUN(fc16_frame);
+    RUN(fc04_sixty_registers_parsed);
     TEST_MAIN_END();
 }

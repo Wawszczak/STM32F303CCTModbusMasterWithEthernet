@@ -129,6 +129,7 @@ Each test returns: PASS/FAIL, UART log, pcap, duration. Report in `test-results/
 **E1: done.** `tools\build.ps1`: incremental build approx. 2–16 s, FLASH/RAM report, lint `-Wall -Wextra -Wshadow -Wformat=2` for `Core/` (0 warnings), `-Strict` switch.
 
 **E2: done.** `tools\test.ps1` runs `tests/host` in WSL (gcc + ASan/UBSan, each test in a separate process with a 5 s limit). 44 tests, approx. 4 s.
+  - One binary: `make one T=test_telemetry` in `tests/host`, or `./run.sh build/test_telemetry`. Always through `run.sh`: it turns ASLR off (`setarch -R`) and sets a time limit. With ASLR on, as WSL2 has it (`vm.mmap_rnd_bits` = 32), gcc-9 ASan hangs in its own start-up about one run in four, printing `AddressSanitizer:DEADLYSIGNAL` without end (measured 2026-12-16: 4 of 15 direct runs, 0 of 15 through `setarch -R`). The parent of each test case also kills a case that outlives its limit by 2 s.
 
 | Test file | Count | Scope |
 |---|---|---|
@@ -188,7 +189,7 @@ Open notes (not fixed):
 
 Calculated from the parameters in the code, not yet measured on hardware. The slave response time (t_s) depends on the device: assumed 3 ms (typical) and 10 ms (slow meters).
 
-**Configuration limits** (`device_config.h`, `config_parser.c`): up to 48 `slave=` lines (MODBUS_MAX_SLAVES; until 2026-12-11 it was 16), each reads up to 8 consecutive registers or coils (MODBUS_MAX_REGS). That is **max. 384 registers** in total. The same slave address can appear in several lines, with different ranges. The configuration file can be up to 2048 B (CONFIG_FILE_MAX; since 2026-12-14 8192 B, because the file is parsed while it is downloaded, see `docs/roadmap.md`, firmware backlog, item 7). A larger file, more than 48 `slave=` lines or a line longer than 127 characters is an error in the UART log. In the first two cases the device restarts, and a line that is too long is skipped. Previously a file above 1024 B was silently truncated. The table below still assumes 16 lines.
+**Configuration limits** (`device_config.h`, `config_parser.c`): up to 48 `slave=` lines (MODBUS_MAX_SLAVES; until 2026-12-11 it was 16), each reads up to 8 consecutive registers (MODBUS_MAX_REGS) or, since 2026-12-14, up to 32 coils or discrete inputs (MODBUS_MAX_BITS; before that also 8). That is **max. 384 registers** in total. Since 2026-12-16 (register pool, roadmap firmware backlog item 5) a line reads up to 60 registers (MODBUS_MAX_REGS), still at most 32 coils or inputs, and all lines together at most 384 registers, coils and inputs (MODBUS_POOL_SLOTS); a config over that is refused as a whole. The same slave address can appear in several lines, with different ranges. The configuration file can be up to 2048 B (CONFIG_FILE_MAX; since 2026-12-14 8192 B, because the file is parsed while it is downloaded, see `docs/roadmap.md`, firmware backlog, item 7). A larger file, more than 48 `slave=` lines or a line longer than 127 characters is an error in the UART log. In the first two cases the device restarts, and a line that is too long is skipped. Previously a file above 1024 B was silently truncated. The table below still assumes 16 lines.
 
 **RS-485 cycle time** (USART1 115200 8N1, 86.8 µs/character; `ModbusTask.c`): one poll is an 8 B request (0.7 ms), then max(2 ms delay, t_s), then a 5+2N B reply, then a fixed 10 ms gap (MODBUS_POLL_DELAY). Lines are polled one after another.
 
@@ -254,7 +255,7 @@ Bridge mqtt:broker:plant "Broker" [ host="192.168.77.1", port=1883 ] {
 - `MQTT_REQ_MAX_IN_FLIGHT` 4 → 8, i.e. twice as many unacknowledged QoS 1 publications at once.
 - **Deadband**: optional 5th field of the line `slave=<id>,<fc>,<start>,<n>,<threshold>` (FC3/FC4 only). A register is sent when it differs from the last sent value by at least the threshold. The difference is computed modulo 65536, so it works for signed and unsigned registers. Small fluctuations do not accumulate, but a slow drift will eventually be sent. After every (re)connection to the broker the full current state is sent anyway.
 
-Still open: the limit of 8 registers per line (`MODBUS_MAX_REGS`). Raising it to 29 needs approx. 0.7 KB more RAM, so the buffers have to be moved to CCMRAM first.
+The limit of 8 registers per line (`MODBUS_MAX_REGS`) was lifted on 2026-12-16 by the register pool: up to 60 per line, 384 in total (roadmap, firmware backlog, item 5).
 
 ## 5c. Hardware tests on the real network (`tools/hil`, 2026-12-11)
 
@@ -453,10 +454,12 @@ The MR-RO-4 counters (number of switch-ons, on-time) are 32-bit numbers stored i
 | `int16` | 1 | — | −32768…32767 |
 | `uint32` / `int32` | 2 | high word in the first register | 0…4294967295 / signed |
 | `uint32_swap` / `int32_swap` | 2 | low word in the first register | as above |
+| `float32` / `float32_swap` (since 2026-12-14) | 2 | high / low word in the first register | up to 3 decimal places without trailing zeros (`21.5`, `-0.125`); from 1e9 up and below 0.001 exponential notation (`1.235e12`); `nan`, `inf`, `-inf` |
 
 - Types work only for FC3/FC4. Coils and discrete inputs are bits.
 - For 32-bit types the number of registers must be even. Each value has one topic, named after the number of its first register.
 - The deadband for 32-bit types is computed on the whole 32-bit value. A change in either of the two words sends the value again.
+- For `float32` the deadband is in value units and may be a fraction, e.g. `slave=30,4,0,4,0.5,,float32`. The firmware keeps it to about 3 significant digits (bfloat16). A change to or from NaN is always published.
 - Registers read only as part of a 32-bit value cannot be written: the `/set` command is rejected with the message "register is part of a 32-bit value". A register that is also read by a 16-bit line can be written.
 
 Example for one MR-RO-4 relay (state in register 16, counters in 18–23):
@@ -613,7 +616,7 @@ log { source(s_modbus_gw); filter(f_modbus_gw); destination(d_modbus_gw); };
 
 **Build:**
 - The application fits only with `-Os`, so `.cproject` now has `-Os` also in the Debug configuration. `build.ps1` fixes older makefiles with `-O0`.
-- The build creates `.bin` and `.fw` files next to the ELF. The `.fw` file is made by `tools/mkfw.py`: a 64 B header (magic, length, image CRC32, version from `git describe`, header CRC) and the image.
+- The build creates `.bin` and `.fw` files next to the ELF. The `.fw` file is made by `tools/mkfw.py`: a 64 B header (magic, length, image CRC32, version, header CRC) and the image. The version is the build time, local, as `YY-MM-DD.HH-MM` (e.g. `26-12-16.11-26`): when the ELF was linked. A third argument to `mkfw.py` gives another one.
 - `mkfw.py` rejects an image linked at 0x08000000. So does the device.
 - The bootloader is built by `tools/build-boot.ps1` into `bootloader/build/boot.elf`.
 

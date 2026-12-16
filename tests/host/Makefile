@@ -1,6 +1,7 @@
 # Host-side tests (Linux/WSL gcc). Run from Windows: tools\test.ps1
-# Binaries run under "setarch -R" (no ASLR): gcc-9 ASan otherwise spins in an
-# endless "AddressSanitizer:DEADLYSIGNAL" loop on current WSL kernels.
+# Binaries run through run.sh: no ASLR (setarch -R) and a time limit. With ASLR
+# gcc-9 ASan hangs in its own start-up about one run in four on WSL2. To run a
+# single test: make one T=test_telemetry (or ./run.sh build/test_telemetry).
 SRC  := ../../ModbusMasterWithEthernet/Core/Src
 INC  := ../../ModbusMasterWithEthernet/Core/Inc
 LWIP := ../../ModbusMasterWithEthernet/Middlewares/Third_Party/LwIP/src
@@ -54,7 +55,7 @@ $(OUT)/netsim: netsim.c ksz_mock.c ksz_mock.h netsim/lwipopts.h $(SRC)/ksz8851.c
 
 run: $(addprefix $(OUT)/,$(TESTS))
 	@rc=0; for t in $^; do echo "### $$t"; \
-	  timeout 600 setarch $$(uname -m) -R $$t > $$t.log 2>&1; r=$$?; \
+	  sh run.sh $$t > $$t.log 2>&1; r=$$?; \
 	  [ $$r -eq 124 ] && echo "FAIL $$t: whole binary timed out (600 s)"; \
 	  grep -E '^(PASS|FAIL|==|    )' $$t.log; \
 	  [ $$r -ne 0 ] && rc=1; done; \
@@ -62,9 +63,13 @@ run: $(addprefix $(OUT)/,$(TESTS))
 
 # only the timing simulation
 netsim: $(OUT)/netsim
-	@setarch $$(uname -m) -R $(OUT)/netsim | grep -E '^(PASS|FAIL|==|    )'
+	@sh run.sh $(OUT)/netsim | grep -E '^(PASS|FAIL|==|    )'
+
+# one test, e.g. make one T=test_telemetry
+one: $(OUT)/$(T)
+	@sh run.sh $(OUT)/$(T)
 
 clean:
 	rm -rf $(OUT)
 
-.PHONY: all run netsim clean
+.PHONY: all run netsim one clean
