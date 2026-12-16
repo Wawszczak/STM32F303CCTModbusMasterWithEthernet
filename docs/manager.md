@@ -111,7 +111,8 @@ F2 29.4%) checked by hand outside the repo: the model gives exactly these number
   The server sends the write only with a `confirm` field exactly equal to the request.
 - **Line assignment:** a "Line" card on the gateway page (move or copy of another
   gateway's line, `<old MAC>.cfg.moved`, `.bak`, collision warning). On a plan the
-  "Assign to gateway" button writes the bus as `<MAC>.cfg` of the chosen gateway.
+  "Assign to gateway" button writes the bus as `<MAC>.cfg` of the chosen gateway. The gateway takes
+  the bus name.
 - Links to CSS and JS carry a file version, so the browser does not keep an old script.
 - **Bus status on the dashboard** is based on reality, not on the model
   (`busload.health()`, from the last `[MB] Stats` line):

@@ -266,8 +266,13 @@ def test_plan_assign_bus(client):
     assert "Assign to gateway" in client.get(url).text
     r = client.post(url + "/bus/t2/apply", data={"csrf": token, "mac": MAC_B, "overwrite": "1"})
     assert "written" in str(r.url)
+    # the gateway takes the bus name
+    assert client.core.registry.get(MAC_B).name == client.core.plans.load(url.rsplit("/", 1)[1]).bus("t2").name
     assert "slave=5,3,16,4,,100ms" in client.core.cfg_path(MAC_B).read_text()
     assert client.core.opt.tftp_dir.joinpath(f"{MAC_B}.cfg.bak").read_bytes() == CFG_B.encode()
+    client.core.registry.rename(MAC_B, "")
+    client.post(url + "/bus/t2/apply", data={"csrf": token, "mac": MAC_B, "overwrite": "1"})
+    assert client.core.registry.get(MAC_B).name
 
 
 def test_plan_edit_devices(client):

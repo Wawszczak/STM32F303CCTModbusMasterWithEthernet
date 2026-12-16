@@ -869,7 +869,9 @@ def create_app(opt: Options) -> FastAPI:
         ns = {k: v for k, v in core.settings.value.device_names.items() if not mine(k)}
         ns.update({f"{prefix}:{sl}": n for sl, n in names.items() if sl in slaves})
         core.settings.save(device_types=ts, device_names=ns)
-        plan.log.append(f"bus {b.name} written to {g.name or g.mac}")
+        old = g.name
+        core.registry.rename(g.mac, b.name)  # the gateway now runs this bus
+        plan.log.append(f"bus {b.name} written to {old or g.mac}")
         core.plans.save(plan)
         core.refresh_prefixes()
         return back(pid, msg=f"{b.name} written as {g.mac}.cfg; restart the gateway to load it")
