@@ -38,7 +38,13 @@ def test_good_file():
     ("slave=10,3,65535,2", "past 65535"),
     ("slave=10,3,16,4,70000", "deadband"),
     ("slave=10,3,16,4,,5ms", "interval"),
-    ("slave=10,3,16,4,,,float32", "type"),
+    ("slave=10,3,16,4,,,float64", "type"),
+    ("slave=10,3,16,3,,,float32", "even count"),
+    ("slave=10,1,16,2,,,float32_swap", "FC3 or FC4"),
+    ("slave=10,3,16,4,0.5", "a decimal only on float32"),
+    ("slave=10,3,16,4,0.5,,int32", "a decimal only on float32"),
+    ("slave=10,3,16,4,1e3,,float32", "not slave="),
+    ("slave=10,3,16,4,-1,,float32", "not slave="),
     ("slave=10,1,16,4,,,int32", "FC3 or FC4"),
     ("slave=10,3,16,3,,,int32_swap", "even count"),
     ("slave=10,3,16", "not slave="),
@@ -119,3 +125,19 @@ def test_register_pool():
     # a refused line takes no slot
     assert parse(head + "slave=1,3,0,61\nslave=2,3,0,8\n").pool_used() == 8
     assert parse(head + "slave=1,3,0,8\n").warnings() == []
+
+
+def test_float32_lines():
+    c = parse("mqtt_broker=192.0.2.10\nslave=201,4,0,60,,1s,float32\nslave=201,3,0,4,0.5,,float32_swap\n"
+              "slave=201,3,8,2,.25,,FLOAT32\nslave=201,3,10,2,70000,,float32\n")
+    assert c.errors() == []
+    assert c.slaves[1].deadband == "0.5" and c.slaves[3].deadband == 70000
+    assert "slave=201,3,0,4,0.5,,float32_swap" in c.render()
+
+
+def test_big_line_warning_follows_the_gateway_version():
+    c = parse("mqtt_broker=192.0.2.10\nslave=1,3,0,20\n")
+    assert any("firmware without the register pool" in w for w in c.warnings())
+    assert any("firmware without the register pool" in w for w in c.warnings(""))
+    assert any("this gateway's firmware (1.4.2)" in w for w in c.warnings("1.4.2"))
+    assert not any("more than 8" in w for w in c.warnings("26-12-16.11-54"))

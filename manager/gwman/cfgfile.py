@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 
 MAC_RE = re.compile(r"^([0-9A-F]{2})-([0-9A-F]{2})-([0-9A-F]{2})-([0-9A-F]{2})-([0-9A-F]{2})-([0-9A-F]{2})$")
 BAUDS = (1200, 2400, 4800, 9600, 14400, 19200, 38400, 57600, 115200, 230400)
-TYPES = ("uint16", "int16", "int32", "uint32", "int32_swap", "uint32_swap")
+TYPES = ("uint16", "int16", "int32", "uint32", "int32_swap", "uint32_swap", "float32", "float32_swap")
 MAX_SLAVE_LINES = 64        # MODBUS_MAX_SLAVES in the firmware
 MAX_REGS = 60               # MODBUS_MAX_REGS: registers one FC3/FC4 slave= line reads
 MAX_BITS = 32               # MODBUS_MAX_BITS: coils or inputs one FC1/FC2 slave= line reads
@@ -23,7 +23,10 @@ INTERVAL_MIN_MS, INTERVAL_MAX_MS = 10, 3600000
 DEFAULT_INTERVAL_MS = 1000  # MODBUS_INTERVAL_DEFAULT_MS
 DEFAULT_POLL_DELAY_MS = 5   # MODBUS_POLL_DELAY_DEFAULT_MS
 DEFAULT_TIMEOUT_MS = 500    # MODBUS_TIMEOUT_DEFAULT_MS
-WIDE_TYPES = ("int32", "uint32", "int32_swap", "uint32_swap")
+WIDE_TYPES = ("int32", "uint32", "int32_swap", "uint32_swap", "float32", "float32_swap")
+FLOAT_TYPES = ("float32", "float32_swap")
+_DECIMAL_RE = re.compile(r"^(?=\.?\d)\d{0,9}(\.\d*)?$")   # parse_decimal(): "0.5", ".25", "100"
+_DATE_VERSION_RE = re.compile(r"^\d\d-\d\d-\d\d\.\d\d-\d\d$")
 _INTERVAL_RE = re.compile(r"^(\d+)(ms|s|min|hz)?$", re.I)
 
 
@@ -43,6 +46,11 @@ def parse_interval(text: str) -> int | None:
     else:
         ms = (1000 + v // 2) // v if v else 0
     return ms if INTERVAL_MIN_MS <= ms <= INTERVAL_MAX_MS else None
+
+
+def has_register_pool(version: str) -> bool:
+    """Firmware versioned by build time (YY-MM-DD.HH-MM) came with the register pool."""
+    return bool(_DATE_VERSION_RE.match(version or ""))
 
 
 def norm_mac(mac: str) -> str | None:
@@ -70,7 +78,7 @@ class SlaveLine:
     func: int
     start: int
     count: int
-    deadband: int | None = None
+    deadband: int | str | None = None   # str: a decimal, allowed on float32 lines only
     interval: str = ""
     type: str = ""
     comment: str = ""
@@ -87,11 +95,14 @@ class SlaveLine:
             p.append(f"count 1-{top}" + (" for coils and inputs" if self.func in (1, 2) else ""))
         if self.start < 0 or self.start + self.count - 1 > 65535:
             p.append("address past 65535")
-        if self.deadband is not None and not 0 <= self.deadband <= 65535:
+        t = self.type.lower()
+        if isinstance(self.deadband, str):
+            if t not in FLOAT_TYPES or not _DECIMAL_RE.match(self.deadband):
+                p.append("deadband: a whole number (a decimal only on float32 lines)")
+        elif self.deadband is not None and t not in FLOAT_TYPES and not 0 <= self.deadband <= 65535:
             p.append("deadband 0-65535")
         if self.interval and parse_interval(self.interval) is None:
             p.append("interval: e.g. 250ms, 5s, 2min, 20Hz (10 ms - 1 h)")
-        t = self.type.lower()
         if t and t not in TYPES:
             p.append("type: " + ", ".join(TYPES))
         elif t in WIDE_TYPES:
@@ -206,8 +217,9 @@ class GatewayConfig:
         """Slots of the firmware's register pool: one per register, coil or input of an accepted line."""
         return sum(s.count for s in self.slaves[:MAX_SLAVE_LINES] if not s.problems())
 
-    def warnings(self) -> list[str]:
-        """Accepted by the firmware, but probably not what was meant."""
+    def warnings(self, fw: str | None = None) -> list[str]:
+        """Accepted by the firmware, but probably not what was meant.
+        fw: the version the gateway reports ("" unknown); None: no gateway in view."""
         w = []
         if not self.slaves:
             w.append("no slave= lines: the current firmware refuses such a file and restarts")
@@ -220,9 +232,9 @@ class GatewayConfig:
             else:
                 w.append(f"unknown key, ignored by the gateway: {key}")
         big = [s for s in self.slaves if s.count > OLD_MAX_REGS and not s.problems()]
-        if big:
-            w.append(f"{len(big)} slave line(s) read more than {OLD_MAX_REGS}: firmware without "
-                     "the register pool skips them")
+        if big and not has_register_pool(fw or ""):
+            who = f"this gateway's firmware ({fw})" if fw else "firmware without the register pool"
+            w.append(f"{len(big)} slave line(s) read more than {OLD_MAX_REGS}: {who} skips them")
         for s in self.slaves:
             if s.deadband and s.func in (1, 2):
                 w.append(f"{s.render()}: deadband is ignored for coils and discrete inputs")
@@ -257,6 +269,15 @@ def _uint(text: str) -> int:
     return int(text)
 
 
+def _deadband(text: str) -> int | str:
+    """A whole number, or the decimal text as written (problems() decides if the type allows it)."""
+    if text.isdigit():
+        return int(text)
+    if _DECIMAL_RE.match(text):
+        return text
+    raise ValueError(text)
+
+
 def parse(text: str) -> GatewayConfig:
     cfg = GatewayConfig(crlf="\r\n" in text, source_size=len(text.encode()))
     header, in_header, pending = [], True, []
@@ -281,7 +302,7 @@ def parse(text: str) -> GatewayConfig:
                     raise ValueError
                 cfg.slaves.append(SlaveLine(
                     _uint(f[0]), _uint(f[1]), _uint(f[2]), _uint(f[3]),
-                    _uint(f[4]) if len(f) > 4 and f[4] else None,
+                    _deadband(f[4]) if len(f) > 4 and f[4] else None,
                     f[5] if len(f) > 5 else "", f[6] if len(f) > 6 else "",
                     "\n".join(pending)))
             except ValueError:

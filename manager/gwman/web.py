@@ -364,7 +364,7 @@ def create_app(opt: Options) -> FastAPI:
                     profiles_json=json.dumps({k: p.as_dict() for k, p in core.profiles.items()}).replace("</", "<\\/"),
                     write_functions=devtypes.WRITE_FUNCTIONS, read_max=devtypes.READ_MAX,
                     msg=request.query_params.get("msg", ""), err=request.query_params.get("err", ""),
-                    cfg_errors=cfg.errors() if cfg else [], cfg_warnings=cfg.warnings() if cfg else [],
+                    cfg_errors=cfg.errors() if cfg else [], cfg_warnings=cfg.warnings(g.version or "") if cfg else [],
                     load=core.bus_load(g.mac, cfg) if cfg else None,
                     measured=busload.parse_stats(g.bus_stats))
 
