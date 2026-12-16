@@ -18,18 +18,25 @@ A device moves with all its lines, only between buses of the same speed and fram
 {% for b, load, errors in rows %}
 {% set size_limit = plan.size_limit %}
 <section class="card" id="bus-{{ b.id }}">
-  <h2>{{ b.name }} <span class="muted small">{{ load.bus.label }}{% if b.mac %} · <span class="mono">{{ b.mac }}</span>{% else %} · new{% endif %}</span></h2>
+  <h2>{{ b.name }} <span class="muted small">{{ load.bus.label }}{% if b.mac %} · <a class="mono" href="{{ base }}/gw/{{ b.mac }}" title="Gateway page: restart, log, registers">{{ gw_names.get(b.mac, b.mac) }}</a>{% else %} · new{% endif %}</span></h2>
   {% include "_loadbar.html" %}
   {% set m = measured.get(b.id) %}
   {% if m %}<p class="small muted">Measured now: {{ m.polls_per_s }} polls/s, timeout {{ m.timeout }}, slots missed {{ m.slots_missed }} (current config on the gateway)</p>{% endif %}
   {% for e in errors %}<p class="lvl error small mono">{{ e }}</p>{% endfor %}
   {% if load.devices %}
   <table class="list compact bustable">
-    <thead><tr><th>Slave</th><th>Lines</th><th>Load</th><th>Reply ms</th><th>Move to</th><th></th></tr></thead>
+    <thead><tr><th>Slave</th><th>Type</th><th>Lines</th><th>Load</th><th>Reply ms</th><th>Move to</th><th></th></tr></thead>
     <tbody>
     {% for d in load.devices %}
     <tr>
-      <td class="mono">{{ d.slave }}</td><td>{{ d.lines }}</td><td class="nowrap">{{ '%.1f' % d.pct }} %</td>
+      <td class="mono"><a href="{{ base }}/plans/{{ plan.id }}/bus/{{ b.id }}/device/{{ d.slave }}" title="Edit its lines">{{ d.slave }}</a></td>
+      <td><form method="post" action="{{ base }}/plans/{{ plan.id }}/type" class="inline">
+        <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="bus" value="{{ b.id }}">
+        <input type="hidden" name="slave" value="{{ d.slave }}">
+        <select name="type" onchange="this.form.submit()"><option value="">unknown</option>
+          {% for id, p in profiles.items() if id != 'generic' %}<option value="{{ id }}" {{ 'selected' if types[b.id].get(d.slave) == id }}>{{ p.name }}</option>{% endfor %}
+        </select></form></td>
+      <td>{{ d.lines }}</td><td class="nowrap">{{ '%.1f' % d.pct }} %</td>
       <td><form method="post" action="{{ base }}/plans/{{ plan.id }}/response" class="inline">
         <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="bus" value="{{ b.id }}">
         <input type="hidden" name="slave" value="{{ d.slave }}">
@@ -43,6 +50,7 @@ A device moves with all its lines, only between buses of the same speed and fram
       <td><form method="post" action="{{ base }}/plans/{{ plan.id }}/bus/{{ b.id }}/remove" class="inline"
             onsubmit="return confirm('Remove slave {{ d.slave }} ({{ d.lines }} lines) from {{ b.name }} in this plan?')">
         <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="slave" value="{{ d.slave }}">
+        <a href="{{ base }}/plans/{{ plan.id }}/bus/{{ b.id }}/device/{{ d.slave }}" title="Edit its lines">✎</a>
         <button class="link" title="Remove from this bus">✕</button></form></td>
     </tr>
     {% endfor %}
@@ -78,6 +86,7 @@ A device moves with all its lines, only between buses of the same speed and fram
   </details>
   <div class="row">
     <a class="button" href="{{ base }}/plans/{{ plan.id }}/bus/{{ b.id }}/settings">Bus settings</a>
+    {% if b.mac %}<a class="button" href="{{ base }}/gw/{{ b.mac }}">Gateway page</a>{% endif %}
     <a class="button" href="{{ base }}/plans/{{ plan.id }}/bus/{{ b.id }}.cfg">Download config</a>
     {% if not errors and load.devices %}
     <form method="post" action="{{ base }}/plans/{{ plan.id }}/bus/{{ b.id }}/apply" class="inline"

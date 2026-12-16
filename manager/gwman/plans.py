@@ -41,6 +41,7 @@ class Plan:
     buses: list[Bus] = field(default_factory=list)
     response_ms: dict[str, float] = field(default_factory=dict)    # "<bus id>:<slave>" -> ms
     default_response_ms: float = busload.DEFAULT_RESPONSE_MS
+    device_types: dict[str, str] = field(default_factory=dict)    # "<bus id>:<slave>" -> profile id
     size_limit: int = cfgfile.CONFIG_FILE_MAX                       # 0: no limit
     log: list[str] = field(default_factory=list)                    # what was moved
 
@@ -58,6 +59,26 @@ class Plan:
             if b == bus_id:
                 out[int(s)] = v
         return out
+
+    def types(self, bus_id: str) -> dict[int, str]:
+        out = {}
+        for k, v in self.device_types.items():
+            b, _, s = k.rpartition(":")
+            if b == bus_id:
+                out[int(s)] = v
+        return out
+
+    def set_type(self, bus_id: str, slave: int, type_id: str) -> None:
+        self.bus(bus_id)
+        if type_id:
+            self.device_types[f"{bus_id}:{slave}"] = type_id
+        else:
+            self.device_types.pop(f"{bus_id}:{slave}", None)
+
+    def _rekey(self, old: str, new: str) -> None:
+        for d in (self.response_ms, self.device_types):
+            if old in d:
+                d[new] = d.pop(old)
 
     def evaluate(self) -> list[tuple[Bus, busload.BusLoad, list[str]]]:
         rows = []
@@ -122,9 +143,7 @@ class Plan:
                 s.interval = sc.modbus_poll_interval or "1s"
             dc.slaves.append(s)
         src.cfg, dst.cfg = sc.render(), dc.render()
-        key = f"{src_id}:{slave}"
-        if key in self.response_ms:
-            self.response_ms[f"{dst_id}:{slave}"] = self.response_ms.pop(key)
+        self._rekey(f"{src_id}:{slave}", f"{dst_id}:{slave}")
         msg = f"slave {slave} ({len(mine)} lines): {src.name} -> {dst.name}"
         self.log.append(msg)
         return msg
@@ -166,7 +185,39 @@ class Plan:
         c.slaves = keep
         b.cfg = c.render()
         self.response_ms.pop(f"{bus_id}:{slave}", None)
+        self.device_types.pop(f"{bus_id}:{slave}", None)
         msg = f"slave {slave} ({len(mine)} lines): removed from {b.name}"
+        self.log.append(msg)
+        return msg
+
+    def set_device(self, bus_id: str, slave: int, lines: list[cfgfile.SlaveLine]) -> str:
+        """Replace the slave= lines of one device (its address may change: lines carry it).
+        The new lines take the place of the first old one; checked like the firmware does."""
+        b = self.bus(bus_id)
+        if not lines:
+            raise PlanError("a device needs at least one line: remove it from the bus instead")
+        new = lines[0].slave
+        c = b.config()
+        if not any(s.slave == slave for s in c.slaves):
+            raise PlanError(f"{b.name} has no slave {slave}")
+        if new != slave and any(s.slave == new for s in c.slaves):
+            raise PlanError(f"address {new} is already used on {b.name}")
+        for ln in lines:
+            bad = ln.problems()
+            if bad:
+                raise PlanError(f"{ln.render()}: " + "; ".join(bad))
+        out, done = [], False
+        for s in c.slaves:
+            if s.slave != slave:
+                out.append(s)
+            elif not done:
+                out += lines
+                done = True
+        c.slaves = out
+        b.cfg = c.render()
+        if new != slave:
+            self._rekey(f"{bus_id}:{slave}", f"{bus_id}:{new}")
+        msg = f"slave {slave}{' -> ' + str(new) if new != slave else ''}: {len(lines)} lines on {b.name}"
         self.log.append(msg)
         return msg
 

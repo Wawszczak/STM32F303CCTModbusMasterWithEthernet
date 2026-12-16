@@ -472,3 +472,48 @@ def test_bus_settings_page(client):
     text = client.get(url + "/bus/t1.cfg").text
     assert "syslog_server=off" in text and "modbus_baud=9600" in text and "slave=4," in text
     assert "modbus_poll_delay_ms" not in text          # "default" was posted for it (not sent: default)
+
+
+def test_plan_device_types_and_edit(client):
+    configured(client, MAC, CFG_A, "T1")
+    configured(client, MAC_B, CFG_B, "T2")
+    client.post(f"/gw/{MAC}/type", data={"csrf": csrf(client), "slave": "1", "type": "mr-di-4"})
+    token = csrf(client, "/plans")
+    url = client.post("/plans", data={"csrf": token, "name": "P"}, follow_redirects=False).headers["location"]
+    page = client.get(url).text
+    # the bus leads to its gateway (restart after assigning), the device row shows its type
+    assert f'href="/gw/{MAC}"' in page and "Gateway page" in page
+    assert '<option value="mr-di-4" selected>' in page
+    assert f'href="{url}/bus/t1/device/2"' in page
+    client.post(url + "/type", data={"csrf": token, "bus": "t1", "slave": "2", "type": "mr-ro-4"})
+    plan = client.core.plans.load("p")
+    assert plan.types("t1") == {1: "mr-di-4", 2: "mr-ro-4"}
+    # moving a device takes its type along
+    client.post(url + "/move", data={"csrf": token, "slave": "2", "src": "t1", "dst": "t2"})
+    assert client.core.plans.load("p").types("t2") == {2: "mr-ro-4"}
+
+    page = client.get(url + "/bus/t1/device/3").text
+    assert 'name="start_0" type="number" min="0" max="65535" value="16"' in page and 'name="rows" value="2"' in page
+    base = {"csrf": token, "rows": "3", "addr": "3", "devtype": "mr-di-4"}
+    one = {"fc_0": "3", "start_0": "16", "count_0": "4", "deadband_0": "", "interval_0": "100ms", "type_0": "",
+           "comment_0": "inputs"}
+    # one more line, a float32 one with a decimal deadband
+    form = dict(base, **one, fc_1="4", start_1="0", count_1="60", deadband_1="0.5", interval_1="1s",
+                type_1="float32", comment_1="", fc_2="3", start_2="", count_2="")
+    r = client.post(url + "/bus/t1/device/3", data=form, follow_redirects=False)
+    assert r.status_code == 303
+    text = client.get(url + "/bus/t1.cfg").text
+    assert "# inputs\nslave=3,3,16,4,,100ms\nslave=3,4,0,60,0.5,1s,float32\nslave=4," in text
+    # a bad line shows the page again; nothing changes
+    r = client.post(url + "/bus/t1/device/3", data=dict(form, count_1="61"))
+    assert r.status_code == 400 and "count 1-60" in r.text and 'value="61"' in r.text
+    # new address (taken, then free), a line removed
+    r = client.post(url + "/bus/t1/device/3", data=dict(form, addr="4"))
+    assert "address 4 is already used" in r.text
+    r = client.post(url + "/bus/t1/device/3", data=dict(form, addr="30", del_1="1"), follow_redirects=False)
+    text = client.get(url + "/bus/t1.cfg").text
+    assert "slave=3," not in text and "slave=30,3,16,4,,100ms\nslave=4," in text and "float32" not in text
+    assert client.core.plans.load("p").types("t1") == {1: "mr-di-4", 30: "mr-di-4"}
+    # assigning the bus hands its device types to the gateway
+    client.post(url + "/bus/t1/apply", data={"csrf": token, "mac": MAC, "overwrite": "1"})
+    assert client.core.device_types("modbus/T1") == {1: "mr-di-4", 30: "mr-di-4"}

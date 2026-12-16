@@ -131,6 +131,11 @@ F2 29.4%) checked by hand outside the repo: the model gives exactly these number
   Each key is either "default: <firmware value>" (not written to the file) or "set" with a value;
   the value field is greyed out unless "set" is chosen. `syslog_server` has "from DHCP (option 7)" instead.
   A new bus starts with the manager's broker and syslog address and a topic prefix made from its name.
+- **Devices in a plan** (2026-12-16): each device row shows its type (a plan copies the gateways' types;
+  "Add a device" with a type sets it; a move takes it along; assigning the bus hands the types to the
+  gateway). The slave address (or ✎) opens the device's page: its address, type and every `slave=` line
+  (function, address, count, deadband, period, data type, comment), with an empty row to add one.
+  A bus that came from a gateway links to the gateway's page, where it is restarted after assigning.
 - **Not verified:** read and write with a real gateway.
 - **Verified in the container (2026-12-14, commit 7fe36f1):**
   - image `gwman:test` built on an Ubuntu 24.04 virtual machine (Docker 29.1.3);

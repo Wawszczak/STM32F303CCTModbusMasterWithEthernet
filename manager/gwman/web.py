@@ -550,6 +550,8 @@ def create_app(opt: Options) -> FastAPI:
             b = plan.add_bus(g.name or cfg.mqtt_topic_prefix or g.mac, cfg, g.mac)
             for sl, ms in core.responses(cfg.mqtt_topic_prefix or core.prefix(g.mac)).items():
                 plan.response_ms[f"{b.id}:{sl}"] = ms
+            for sl, t in core.device_types(cfg.mqtt_topic_prefix or core.prefix(g.mac)).items():
+                plan.device_types[f"{b.id}:{sl}"] = t
         core.plans.save(plan)
         return back(plan.id)
 
@@ -563,9 +565,33 @@ def create_app(opt: Options) -> FastAPI:
                 measured[b.id] = busload.parse_stats(g.bus_stats)
         gws = [(g, st) for g, st in core.registry.all()]
         return page(request, "plan.html", plan=plan, rows=plan.evaluate(), measured=measured, gws=gws,
+                    types={b.id: plan_types(plan, b) for b in plan.buses},
+                    gw_names={g.mac: g.name or g.mac for g, _ in gws},
                     profiles=core.profiles, functions=devtypes.FUNCTIONS, data_types=cfgfile.TYPES,
                     msg=msg, err=err, bauds=cfgfile.BAUDS, warn_pct=busload.WARN_PCT,
                     error_pct=busload.ERROR_PCT, max_lines=cfgfile.MAX_SLAVE_LINES)
+
+    def plan_types(plan, b) -> dict[int, str]:
+        """Device types on a bus of the plan; a plan made before they were kept takes the gateway's."""
+        if any(k.startswith(b.id + ":") for k in plan.device_types) or not b.mac:
+            t = plan.types(b.id)
+        else:
+            c = b.config()
+            t = core.device_types(c.mqtt_topic_prefix or core.prefix(b.mac))
+        return {sl: v for sl, v in t.items() if v in core.profiles}
+
+    @web.post("/plans/{pid}/type")
+    async def plan_type(pid: str, bus: str = Form(...), slave: int = Form(...), type: str = Form("")):
+        plan = plan_or_404(pid)
+        try:
+            b = plan.bus(bus)
+            for sl, t in plan_types(plan, b).items():         # keep the gateway's types once one is set here
+                plan.device_types.setdefault(f"{b.id}:{sl}", t)
+            plan.set_type(bus, slave, type if type in core.profiles else "")
+        except PlanError as ex:
+            return back(pid, err=str(ex))
+        core.plans.save(plan)
+        return RedirectResponse(f"{B}/plans/{pid}#bus-{bus}", status_code=303)
 
     @web.post("/plans/{pid}/move")
     async def plan_move(pid: str, slave: int = Form(...), src: str = Form(...), dst: str = Form(...)):
@@ -684,10 +710,78 @@ def create_app(opt: Options) -> FastAPI:
         lns[0].comment = comment or (f"{prof.name}" if prof and prof.id != "generic" else "")
         try:
             msg = plan.add_device(bid, lns, prof.name if prof else "")
+            if prof and prof.id != "generic":
+                plan.set_type(bid, slave, prof.id)
             if prof and prof.response_ms != plan.default_response_ms:
                 plan.set_response(bid, slave, prof.response_ms)
         except PlanError as ex:
             return back(pid, err=str(ex))
+        core.plans.save(plan)
+        return back(pid, msg=msg)
+
+    def device_page(request: Request, plan, b, slave: int, rows: list[dict], addr: str, type_id: str, err: str = ""):
+        r = page(request, "device.html", plan=plan, bus=b, slave=slave, rows=rows, addr=addr, type_id=type_id,
+                 err=err, profiles=core.profiles, functions=devtypes.FUNCTIONS, data_types=cfgfile.TYPES,
+                 max_regs=cfgfile.MAX_REGS, max_bits=cfgfile.MAX_BITS)
+        r.status_code = 400 if err else 200
+        return r
+
+    def line_row(s: cfgfile.SlaveLine | None) -> dict:
+        if s is None:
+            return dict(fc="3", start="", count="", deadband="", interval="", type="", comment="")
+        return dict(fc=str(s.func), start=str(s.start), count=str(s.count),
+                    deadband="" if s.deadband is None else str(s.deadband), interval=s.interval,
+                    type=s.type, comment=s.comment.replace("\n", " "))
+
+    @web.get("/plans/{pid}/bus/{bid}/device/{slave}", response_class=HTMLResponse)
+    async def plan_device(request: Request, pid: str, bid: str, slave: int):
+        plan = plan_or_404(pid)
+        try:
+            b = plan.bus(bid)
+        except PlanError:
+            raise HTTPException(404, "no such bus")
+        mine = [s for s in b.config().slaves if s.slave == slave]
+        if not mine:
+            raise HTTPException(404, "no such device")
+        rows = [line_row(s) for s in mine] + [line_row(None)]
+        return device_page(request, plan, b, slave, rows, str(slave), plan_types(plan, b).get(slave, ""))
+
+    @web.post("/plans/{pid}/bus/{bid}/device/{slave}")
+    async def plan_device_save(request: Request, pid: str, bid: str, slave: int):
+        plan = plan_or_404(pid)
+        try:
+            b = plan.bus(bid)
+        except PlanError:
+            raise HTTPException(404, "no such bus")
+        f = await request.form()
+        n = int(f.get("rows") or 0)
+        rows = [{k: str(f.get(f"{k}_{i}", "")).strip()
+                 for k in ("fc", "start", "count", "deadband", "interval", "type", "comment", "del")}
+                for i in range(n)]
+        addr, type_id = str(f.get("addr", "")).strip(), str(f.get("devtype", ""))
+        lns, err = [], ""
+        try:
+            new = int(addr)
+            for i, rw in enumerate(rows, 1):
+                if rw["del"] or (not rw["start"] and not rw["count"]):
+                    continue
+                try:
+                    lns.append(cfgfile.SlaveLine(
+                        new, int(rw["fc"]), int(rw["start"]), int(rw["count"]),
+                        cfgfile.parse_deadband(rw["deadband"]) if rw["deadband"] else None,
+                        rw["interval"], rw["type"], rw["comment"]))
+                except ValueError:
+                    raise ValueError(f"line {i}: address and count are whole numbers, deadband a number")
+            for sl, t in plan_types(plan, b).items():
+                plan.device_types.setdefault(f"{b.id}:{sl}", t)
+            msg = plan.set_device(bid, slave, lns)
+            plan.set_type(bid, new, type_id if type_id in core.profiles else "")
+        except PlanError as ex:                  # a ValueError too: first
+            err = str(ex)
+        except ValueError as ex:
+            err = str(ex) if str(ex).startswith("line") else "slave address: a number 1-247"
+        if err:
+            return device_page(request, plan, b, slave, rows, addr, type_id, err)
         core.plans.save(plan)
         return back(pid, msg=msg)
 
@@ -748,6 +842,14 @@ def create_app(opt: Options) -> FastAPI:
         except lines.LineError as ex:
             return back(pid, err=str(ex))
         b.mac = g.mac
+        c = b.config()
+        prefix = c.mqtt_topic_prefix or core.prefix(g.mac)
+        types = {sl: t for sl, t in plan.types(b.id).items() if t in core.profiles}
+        if types:
+            ts = {k: v for k, v in core.settings.value.device_types.items()
+                  if not (k.rpartition(":")[0] == prefix and int(k.rpartition(":")[2] or 0) in types)}
+            ts.update({f"{prefix}:{sl}": t for sl, t in types.items()})
+            core.settings.save(device_types=ts)
         plan.log.append(f"bus {b.name} written to {g.name or g.mac}")
         core.plans.save(plan)
         core.refresh_prefixes()

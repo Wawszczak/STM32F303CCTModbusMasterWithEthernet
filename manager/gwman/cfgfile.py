@@ -269,7 +269,7 @@ def _uint(text: str) -> int:
     return int(text)
 
 
-def _deadband(text: str) -> int | str:
+def parse_deadband(text: str) -> int | str:
     """A whole number, or the decimal text as written (problems() decides if the type allows it)."""
     if text.isdigit():
         return int(text)
@@ -302,7 +302,7 @@ def parse(text: str) -> GatewayConfig:
                     raise ValueError
                 cfg.slaves.append(SlaveLine(
                     _uint(f[0]), _uint(f[1]), _uint(f[2]), _uint(f[3]),
-                    _deadband(f[4]) if len(f) > 4 and f[4] else None,
+                    parse_deadband(f[4]) if len(f) > 4 and f[4] else None,
                     f[5] if len(f) > 5 else "", f[6] if len(f) > 6 else "",
                     "\n".join(pending)))
             except ValueError:

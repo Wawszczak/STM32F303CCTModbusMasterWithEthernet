@@ -1,0 +1,52 @@
+{% extends "base.html" %}
+{% block title %}Slave {{ slave }} · {{ bus.name }} · {{ plan.name }}{% endblock %}
+{% block body %}
+<div class="titlebar">
+  <h1>Slave {{ slave }} on {{ bus.name }}</h1>
+  <span class="muted">in plan <a href="{{ base }}/plans/{{ plan.id }}#bus-{{ bus.id }}">{{ plan.name }}</a></span>
+</div>
+{% if err %}<p class="err">{{ err }}</p>{% endif %}
+<p class="muted">Each line is one <span class="mono">slave=</span> line of the config: what the gateway reads and how often.
+FC3/FC4 read 1–{{ max_regs }} registers, FC1/FC2 1–{{ max_bits }} coils or inputs; 32-bit types need an even count.
+Fill in the empty row to add a line; tick "remove" to drop one.</p>
+<form method="post" action="{{ base }}/plans/{{ plan.id }}/bus/{{ bus.id }}/device/{{ slave }}" class="wizard devform">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="rows" value="{{ rows|length }}">
+  <fieldset>
+    <legend>Device</legend>
+    <div class="setrow">
+      <span class="setlabel">Slave address</span>
+      <div class="setctl"><input name="addr" type="number" min="1" max="247" value="{{ addr }}" required class="num"></div>
+    </div>
+    <div class="setrow">
+      <span class="setlabel">Device type</span>
+      <div class="setctl"><select name="devtype"><option value="">unknown</option>
+        {% for id, p in profiles.items() if id != 'generic' %}<option value="{{ id }}" {{ 'selected' if id == type_id }}>{{ p.name }}</option>{% endfor %}</select></div>
+      {% if type_id and profiles[type_id].note %}<p class="muted small sethelp">{{ profiles[type_id].note }}</p>{% endif %}
+    </div>
+  </fieldset>
+  <fieldset>
+    <legend>Lines read</legend>
+    <table class="list compact lines">
+      <thead><tr><th>Function</th><th>Address</th><th>Count</th><th>Deadband</th><th>Period</th><th>Data type</th><th>Comment</th><th></th></tr></thead>
+      <tbody>
+      {% for r in rows %}{% set i = loop.index0 %}{% set blank = loop.last and not r.start %}
+      <tr{{ ' class=newline' if blank }}>
+        <td><select name="fc_{{ i }}">{% for fc, n in functions.items() %}<option value="{{ fc }}" {{ 'selected' if fc|string == r.fc }}>{{ n }}</option>{% endfor %}</select></td>
+        <td><input name="start_{{ i }}" type="number" min="0" max="65535" value="{{ r.start }}" class="num" {{ 'placeholder=new' if blank }}></td>
+        <td><input name="count_{{ i }}" type="number" min="1" max="{{ max_regs }}" value="{{ r.count }}" class="num"></td>
+        <td><input name="deadband_{{ i }}" value="{{ r.deadband }}" class="num" placeholder="0"></td>
+        <td><input name="interval_{{ i }}" value="{{ r.interval }}" placeholder="bus default"></td>
+        <td><select name="type_{{ i }}"><option value="">uint16</option>{% for t in data_types if t != 'uint16' %}<option {{ 'selected' if t == r.type|lower }}>{{ t }}</option>{% endfor %}</select></td>
+        <td><input name="comment_{{ i }}" value="{{ r.comment }}" maxlength="80"></td>
+        <td>{% if not blank %}<label class="check small"><input type="checkbox" name="del_{{ i }}" value="1" {{ 'checked' if r.del }}> remove</label>{% endif %}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    <p class="muted small">Deadband: publish only when a value moved at least this far (FC3/FC4; a decimal on float32 lines). Period: e.g. 100ms, 2s, 20Hz.</p>
+  </fieldset>
+  <div class="row"><button class="primary">Save</button>
+    <a class="button" href="{{ base }}/plans/{{ plan.id }}#bus-{{ bus.id }}">Cancel</a></div>
+</form>
+{% endblock %}
