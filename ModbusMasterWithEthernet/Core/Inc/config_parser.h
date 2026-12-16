@@ -52,8 +52,9 @@
  *       be even for 32-bit types; each value is published under its first
  *       register, e.g. slave=101,3,18,6,,30s,int32_swap -> .../holding/18, 20, 22.
  *       Lines with a 32-bit type cannot be written to.
- *   At most MODBUS_MAX_SLAVES slave lines; extra lines are an error (the
- *   config is refused), as is a file over CONFIG_FILE_MAX bytes.
+ *   At most MODBUS_MAX_SLAVES slave lines, and at most MODBUS_POOL_SLOTS
+ *   registers, coils and inputs read by all of them together; more is an
+ *   error (the config is refused), as is a file over CONFIG_FILE_MAX bytes.
  *
  * Lines beginning with '#' are ignored. Lines end in LF, CRLF or CR; a line
  * longer than CONFIG_LINE_MAX - 1 characters is skipped (and logged).

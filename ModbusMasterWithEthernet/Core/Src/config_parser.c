@@ -360,6 +360,14 @@ int config_stream_end(ConfigStream *s) {
         printf("[CFG] Error: no slaves configured\n");
         return -1;
     }
+    uint32_t slots = 0;
+    for (uint8_t i = 0; i < cfg->slave_count; i++)
+        slots += mb_line_slots(cfg->slaves[i].function, cfg->slaves[i].reg_count);
+    if (slots > MODBUS_POOL_SLOTS) {
+        printf("[CFG] Error: the slave lines read %lu registers/coils, at most %u are supported\n",
+               (unsigned long)slots, (unsigned)MODBUS_POOL_SLOTS);
+        return -1;
+    }
 
     /* lines without their own interval follow modbus_poll_interval, wherever
      * in the file that key appears */

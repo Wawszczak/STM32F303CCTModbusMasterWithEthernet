@@ -188,7 +188,7 @@ Open notes (not fixed):
 
 Calculated from the parameters in the code, not yet measured on hardware. The slave response time (t_s) depends on the device: assumed 3 ms (typical) and 10 ms (slow meters).
 
-**Configuration limits** (`device_config.h`, `config_parser.c`): up to 48 `slave=` lines (MODBUS_MAX_SLAVES; until 2026-12-11 it was 16), each reads up to 8 consecutive registers (MODBUS_MAX_REGS) or, since 2026-12-14, up to 32 coils or discrete inputs (MODBUS_MAX_BITS; before that also 8). That is **max. 384 registers** in total. The same slave address can appear in several lines, with different ranges. The configuration file can be up to 2048 B (CONFIG_FILE_MAX; since 2026-12-14 8192 B, because the file is parsed while it is downloaded, see `docs/roadmap.md`, firmware backlog, item 7). A larger file, more than 48 `slave=` lines or a line longer than 127 characters is an error in the UART log. In the first two cases the device restarts, and a line that is too long is skipped. Previously a file above 1024 B was silently truncated. The table below still assumes 16 lines.
+**Configuration limits** (`device_config.h`, `config_parser.c`): up to 48 `slave=` lines (MODBUS_MAX_SLAVES; until 2026-12-11 it was 16), each reads up to 8 consecutive registers (MODBUS_MAX_REGS) or, since 2026-12-14, up to 32 coils or discrete inputs (MODBUS_MAX_BITS; before that also 8). That is **max. 384 registers** in total. Since 2026-12-16 (register pool, roadmap firmware backlog item 5) a line reads up to 60 registers (MODBUS_MAX_REGS), still at most 32 coils or inputs, and all lines together at most 384 registers, coils and inputs (MODBUS_POOL_SLOTS); a config over that is refused as a whole. The same slave address can appear in several lines, with different ranges. The configuration file can be up to 2048 B (CONFIG_FILE_MAX; since 2026-12-14 8192 B, because the file is parsed while it is downloaded, see `docs/roadmap.md`, firmware backlog, item 7). A larger file, more than 48 `slave=` lines or a line longer than 127 characters is an error in the UART log. In the first two cases the device restarts, and a line that is too long is skipped. Previously a file above 1024 B was silently truncated. The table below still assumes 16 lines.
 
 **RS-485 cycle time** (USART1 115200 8N1, 86.8 µs/character; `ModbusTask.c`): one poll is an 8 B request (0.7 ms), then max(2 ms delay, t_s), then a 5+2N B reply, then a fixed 10 ms gap (MODBUS_POLL_DELAY). Lines are polled one after another.
 
@@ -254,7 +254,7 @@ Bridge mqtt:broker:plant "Broker" [ host="192.168.77.1", port=1883 ] {
 - `MQTT_REQ_MAX_IN_FLIGHT` 4 → 8, i.e. twice as many unacknowledged QoS 1 publications at once.
 - **Deadband**: optional 5th field of the line `slave=<id>,<fc>,<start>,<n>,<threshold>` (FC3/FC4 only). A register is sent when it differs from the last sent value by at least the threshold. The difference is computed modulo 65536, so it works for signed and unsigned registers. Small fluctuations do not accumulate, but a slow drift will eventually be sent. After every (re)connection to the broker the full current state is sent anyway.
 
-Still open: the limit of 8 registers per line (`MODBUS_MAX_REGS`). Raising it to 29 needs approx. 0.7 KB more RAM, so the buffers have to be moved to CCMRAM first.
+The limit of 8 registers per line (`MODBUS_MAX_REGS`) was lifted on 2026-12-16 by the register pool: up to 60 per line, 384 in total (roadmap, firmware backlog, item 5).
 
 ## 5c. Hardware tests on the real network (`tools/hil`, 2026-12-11)
 

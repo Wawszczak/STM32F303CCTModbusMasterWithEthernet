@@ -58,6 +58,27 @@ static void fc03_reply_parsed(void)
     CHECK_EQ(regs[1], 0x0102);
 }
 
+/* An inverter block: 60 registers, a 125 B reply (byte count 120) */
+static void fc04_sixty_registers_parsed(void)
+{
+    Packet p = {0};
+    uint16_t regs[61];
+    for (int i = 0; i < 61; i++) regs[i] = 0xEEEE;
+    modbus_constructPacket(&p, 7, READ_INPUT_REGISTERS, 1000, 60);
+    uint8_t r[128] = {0x07, 0x04, 120};
+    for (int i = 0; i < 60; i++) { r[3 + 2 * i] = (uint8_t)(0xA0 + i); r[4 + 2 * i] = (uint8_t)i; }
+    uint8_t n = add_crc(r, 123);
+    CHECK_EQ(n, 125);
+    modbus_processReply(r, n, &p, regs);
+    CHECK_EQ(p.successful_requests, 1);
+    CHECK_EQ(regs[0], 0xA000);
+    CHECK_EQ(regs[59], 0xDB3B);
+    CHECK_EQ(regs[60], 0xEEEE);                /* nothing written past the 60 */
+    uint8_t f[8];
+    CHECK_EQ(modbus_constructRawFrame(f, &p, NULL), 8);
+    CHECK_EQ(f[5], 60);
+}
+
 static void fc01_reply_parsed(void)
 {
     Packet p = {0};
@@ -291,5 +312,6 @@ int main(void)
     RUN(fc05_coil_on_encodes_ff00);
     RUN(fc06_echo_reply_accepted);
     RUN(fc16_frame);
+    RUN(fc04_sixty_registers_parsed);
     TEST_MAIN_END();
 }

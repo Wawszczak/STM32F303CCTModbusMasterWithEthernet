@@ -107,13 +107,147 @@ static void longest_topic_fits(void)
 }
 
 /* The old per-register queue (32 entries) dropped most of the first read of
- * 16 x 8 values before MQTT was up, and never resent them. */
-static void first_read_of_all_128_values_is_published(void)
+ * 16 x 8 values before MQTT was up, and never resent them. Now: a full pool,
+ * 64 lines x 6 = 384 values, all of them, each with its own line's value. */
+static void first_read_of_a_full_pool_is_published(void)
 {
-    setup(MODBUS_MAX_SLAVES, MODBUS_MAX_REGS);
+    _Static_assert(MODBUS_MAX_SLAVES * 6 == MODBUS_POOL_SLOTS, "64 lines of 6 fill the pool");
+    setup(MODBUS_MAX_SLAVES, 6);
     for (int i = 0; i < MODBUS_MAX_SLAVES; i++) read_line(i, (uint16_t)(i * 10));
-    CHECK_EQ(telem_publish_pending(fake_publish, NULL), MODBUS_MAX_SLAVES * MODBUS_MAX_REGS);
+    CHECK_EQ(telem_publish_pending(fake_publish, NULL), MODBUS_POOL_SLOTS);
     CHECK(!telem_has_pending());
+    for (int k = 0; k < MODBUS_POOL_SLOTS; k++) {
+        char want[TELEM_PAYLOAD_MAX];
+        snprintf(want, sizeof want, "%d", log_[k].line * 10 + log_[k].reg);
+        CHECK_STR(log_[k].payload, want);
+    }
+    /* the lines do not share slots: a change in one is one message */
+    uint16_t v[6] = {630, 631, 632, 7777, 634, 635};
+    telem_update(63, v, 6);
+    CHECK_EQ(telem_publish_pending(fake_publish, NULL), 1);
+    CHECK_STR(log_[MODBUS_POOL_SLOTS].topic, "plant/dev1/64/holding/6303");
+    CHECK_STR(log_[MODBUS_POOL_SLOTS].payload, "7777");
+}
+
+/* An inverter block: one line of MODBUS_MAX_REGS registers */
+static void line_of_60_registers(void)
+{
+    setup(2, MODBUS_MAX_REGS);
+    cfg.slaves[1].value_type = MB_TYPE_INT32_SWAP;
+    read_line(0, 1000);
+    uint16_t v[MODBUS_MAX_REGS];
+    for (int i = 0; i < MODBUS_MAX_REGS; i += 2) { v[i] = (uint16_t)i; v[i + 1] = 0xFFFF; }  /* low word first */
+    telem_update(1, v, MODBUS_MAX_REGS);
+    CHECK_EQ(telem_publish_pending(fake_publish, NULL), MODBUS_MAX_REGS + MODBUS_MAX_REGS / 2);
+    CHECK_STR(log_[0].topic, "plant/dev1/1/holding/0");
+    CHECK_STR(log_[59].topic, "plant/dev1/1/holding/59");
+    CHECK_STR(log_[59].payload, "1059");
+    CHECK_STR(log_[60].topic, "plant/dev1/2/holding/100");
+    CHECK_STR(log_[60].payload, "-65536");                      /* 0xFFFF0000 */
+    CHECK_STR(log_[89].topic, "plant/dev1/2/holding/158");
+    CHECK_STR(log_[89].payload, "-65478");                      /* 0xFFFF003A */
+    v[58] = 1;                                                  /* last value only */
+    telem_update(1, v, MODBUS_MAX_REGS);
+    CHECK_EQ(telem_publish_pending(fake_publish, NULL), 1);
+    CHECK_STR(log_[90].topic, "plant/dev1/2/holding/158");
+    CHECK_STR(log_[90].payload, "-65535");
+}
+
+/* The parser refuses such a config; if one got here anyway, the lines that
+ * do not fit in the pool publish nothing and the others work. */
+static void lines_beyond_the_pool_publish_nothing(void)
+{
+    setup(8, MODBUS_MAX_REGS);
+    cfg.slaves[7].reg_count = 24;                 /* 6 x 60 + 24 = 384: fits after line 6 */
+    telem_init(&cfg);                             /* line 6 would reach 420 */
+    for (int i = 0; i < 8; i++) read_line(i, (uint16_t)(i * 100));
+    CHECK_EQ(telem_publish_pending(fake_publish, NULL), 6 * MODBUS_MAX_REGS + 24);
+    for (int k = 0; k < published; k++) CHECK(log_[k].line != 6);
+    telem_mark_dirty(6, 0);
+    telem_confirm_after_read(6, 0);
+    read_line(6, 1);
+    CHECK(!telem_has_pending());
+    read_line(7, 1);                              /* line 7 has its own slots */
+    CHECK_EQ(telem_publish_pending(fake_publish, NULL), 24);
+}
+
+/* After a write: the next good read publishes the value even if it did not
+ * change (openHAB sees the write confirmed), once */
+static void confirm_after_read_publishes_once(void)
+{
+    setup(2, 4);
+    read_line(0, 10); read_line(1, 20);
+    telem_publish_pending(fake_publish, NULL);
+    telem_confirm_after_read(1, 2);
+    CHECK(!telem_has_pending());                  /* not before the read-back */
+    read_line(1, 20);                             /* unchanged */
+    CHECK_EQ(telem_publish_pending(fake_publish, NULL), 1);
+    CHECK_EQ(log_[8].line, 1);
+    CHECK_EQ(log_[8].reg, 2);
+    CHECK_STR(log_[8].payload, "22");
+    read_line(1, 20);                             /* and only once */
+    CHECK(!telem_has_pending());
+    telem_confirm_after_read(1, 4);               /* past the line: ignored */
+    telem_confirm_after_read(2, 0);               /* no such line */
+    read_line(0, 10); read_line(1, 20);
+    CHECK(!telem_has_pending());
+    /* coil line: the bit written, not its neighbours */
+    setup(1, 12);
+    cfg.slaves[0].function = 1;
+    uint16_t packed = 0x0001;
+    telem_update(0, &packed, 1);
+    telem_publish_pending(fake_publish, NULL);
+    telem_confirm_after_read(0, 9);
+    telem_update(0, &packed, 1);
+    CHECK_EQ(telem_publish_pending(fake_publish, NULL), 1);
+    CHECK_EQ(log_[12].reg, 9);
+    CHECK_STR(log_[12].payload, "0");
+}
+
+/* Lines of every kind side by side in the pool keep to their own slots */
+static void mixed_lines_do_not_overlap(void)
+{
+    setup(4, 4);
+    cfg.slaves[0].function = 1; cfg.slaves[0].reg_count = 20;        /* 20 coils */
+    cfg.slaves[1].value_type = MB_TYPE_INT32_SWAP;                    /* 2 values */
+    cfg.slaves[2].value_type = MB_TYPE_FLOAT32; cfg.slaves[2].reg_count = 2;
+    cfg.slaves[3].function = 4; cfg.slaves[3].reg_count = 3;
+    telem_init(&cfg);
+    uint16_t coils[2] = {0xAAAA, 0x000A};
+    uint16_t i32[4] = {1, 0, 0xFFFE, 0xFFFF};                         /* 1, -2 */
+    uint16_t f[2] = {0x41AC, 0x0000};                                 /* 21.5 */
+    uint16_t in[3] = {7, 8, 9};
+    telem_update(0, coils, 2); telem_update(1, i32, 4);
+    telem_update(2, f, 2); telem_update(3, in, 3);
+    CHECK_EQ(telem_publish_pending(fake_publish, NULL), 20 + 2 + 1 + 3);
+    i32[2] = 0xFFFD;                                                  /* -3 */
+    telem_update(1, i32, 4);
+    telem_update(0, coils, 2); telem_update(2, f, 2); telem_update(3, in, 3);
+    CHECK_EQ(telem_publish_pending(fake_publish, NULL), 1);
+    CHECK_STR(log_[26].payload, "-3");
+    telem_mark_all_dirty();
+    CHECK_EQ(telem_publish_pending(fake_publish, NULL), 26);
+    const char *want[26] = { "0","1","0","1","0","1","0","1","0","1","0","1","0","1","0","1",
+                             "0","1","0","1", "1","-3", "21.5", "7","8","9" };
+    for (int k = 0; k < 26; k++) CHECK_STR(log_[27 + k].payload, want[k]);
+    CHECK_STR(log_[27 + 22].topic, "plant/dev1/3/holding/200");
+    CHECK_STR(log_[27 + 25].topic, "plant/dev1/4/input/302");
+}
+
+/* A reply with fewer registers than the line (cannot happen with a checked
+ * frame, but telem_update must not read or keep more than it was given) */
+static void short_update_changes_only_what_it_got(void)
+{
+    setup(1, 6);
+    read_line(0, 10);
+    telem_publish_pending(fake_publish, NULL);
+    uint16_t v[3] = {10, 99, 12};
+    telem_update(0, v, 3);
+    CHECK_EQ(telem_publish_pending(fake_publish, NULL), 1);
+    CHECK_STR(log_[6].payload, "99");
+    telem_mark_all_dirty();
+    CHECK_EQ(telem_publish_pending(fake_publish, NULL), 6);
+    CHECK_STR(log_[12].payload, "15");                /* untouched */
 }
 
 static void only_changed_registers_are_republished(void)
@@ -518,7 +652,7 @@ int main(void)
     RUN(one_topic_per_register_with_plain_number);
     RUN(table_names_match_openhab_modbus_binding);
     RUN(longest_topic_fits);
-    RUN(first_read_of_all_128_values_is_published);
+    RUN(first_read_of_a_full_pool_is_published);
     RUN(only_changed_registers_are_republished);
     RUN(refused_messages_are_retried_later);
     RUN(round_robin_does_not_starve_late_values);
@@ -541,5 +675,10 @@ int main(void)
     RUN(float32_word_order);
     RUN(float32_deadband_in_value_units);
     RUN(float32_deadband_zero_publishes_every_change);
+    RUN(line_of_60_registers);
+    RUN(lines_beyond_the_pool_publish_nothing);
+    RUN(confirm_after_read_publishes_once);
+    RUN(mixed_lines_do_not_overlap);
+    RUN(short_update_changes_only_what_it_got);
     TEST_MAIN_END();
 }

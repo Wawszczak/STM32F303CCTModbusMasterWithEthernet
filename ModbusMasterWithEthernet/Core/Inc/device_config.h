@@ -5,10 +5,13 @@
 #include <stdint.h>
 
 #define MODBUS_MAX_SLAVES   64   /* slave= lines, not devices: one device often needs several */
-#define MODBUS_MAX_REGS      8   /* FC3/FC4 registers per slave= line */
-#define MODBUS_MAX_BITS     32   /* FC1/FC2 coils / inputs per slave= line: kept packed,
-                                 * 16 per register slot, so they fit in MODBUS_MAX_REGS */
-_Static_assert((MODBUS_MAX_BITS + 15) / 16 <= MODBUS_MAX_REGS, "packed bits fit the register slots");
+#define MODBUS_MAX_REGS     60   /* FC3/FC4 registers per slave= line (125 B reply) */
+#define MODBUS_MAX_BITS     32   /* FC1/FC2 coils / inputs per slave= line */
+/* The values of all lines share one pool (telemetry.c): each register, coil
+ * or input of a slave= line takes one slot. A config needing more is refused. */
+#define MODBUS_POOL_SLOTS  384
+_Static_assert(MODBUS_MAX_BITS <= MODBUS_MAX_REGS, "a reply buffer for registers holds the bits too");
+_Static_assert(MODBUS_POOL_SLOTS <= 0xFFFF, "pool offsets are uint16_t");
 #define CONFIG_FILE_MAX   8192   /* bytes; a larger config file is refused, not cut short.
                                  * Parsed as it arrives (config_stream_*): costs no RAM */
 
@@ -84,6 +87,13 @@ static inline int mb_is_bits(uint8_t function)
 static inline uint8_t mb_max_count(uint8_t function)
 {
     return mb_is_bits(function) ? MODBUS_MAX_BITS : MODBUS_MAX_REGS;
+}
+
+/* Pool slots a slave= line takes: one per register, coil or input */
+static inline uint16_t mb_line_slots(uint8_t function, uint8_t reg_count)
+{
+    uint8_t max = mb_max_count(function);
+    return reg_count > max ? max : reg_count;
 }
 
 typedef struct {
