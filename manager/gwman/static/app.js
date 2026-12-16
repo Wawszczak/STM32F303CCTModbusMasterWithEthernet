@@ -173,7 +173,8 @@
       const q = f.value.toLowerCase();
       for (const d of hist.children) {
         const t = d.textContent.toLowerCase();
-        d.hidden = (q && !t.includes(q)) || (w.checked && !/ (warning|err|crit|alert|emerg) /.test(t));
+        const level = t.split(' ', 2)[1] || '';      // "<ISODATE> <LEVEL> <MSG>" (syslog-ng t_file)
+        d.hidden = (q && !t.includes(q)) || (w.checked && !/^(warning|warn|err|error|crit|alert|emerg)$/.test(level));
       }
     };
     f.addEventListener('input', apply); w.addEventListener('change', apply);
@@ -207,4 +208,28 @@ for (const f of document.querySelectorAll('form.adddev')) {
   const sync = () => { c.hidden = !!t.value; };
   t.addEventListener('change', sync);
   sync();
+}
+
+// Bus settings: the value of a row is greyed out unless "set" is chosen;
+// the topic prefix follows the name until it is edited by hand.
+for (const sform of document.querySelectorAll('form.settings')) {
+  for (const row of sform.querySelectorAll('.setrow[data-key]')) {
+    const val = row.querySelector('.val'), modes = row.querySelectorAll('.mode');
+    if (!val || !modes.length) continue;
+    const sync = () => {
+      const m = [...modes].find(x => x.checked);
+      val.disabled = modes[0].type === 'checkbox' ? modes[0].checked : !(m && m.value === 'set');
+    };
+    modes.forEach(x => x.addEventListener('change', sync));
+    sync();
+  }
+  const name = sform.querySelector('.busname'), prefix = sform.querySelector('.prefix[data-auto]');
+  if (name && prefix) {
+    prefix.addEventListener('input', () => { delete prefix.dataset.auto; });
+    name.addEventListener('input', () => {
+      if (prefix.dataset.auto === undefined) return;
+      const n = name.value.trim().replace(/[^A-Za-z0-9_-]+/g, '-');
+      prefix.value = n ? ((sform.dataset.root || 'modbus') + '/' + n).slice(0, 63) : '';
+    });
+  }
 }

@@ -145,12 +145,13 @@ def test_plan_flow(client):
     # the gateways' own files are untouched
     assert "slave=5," in client.core.cfg_path(MAC).read_text()
     # a 9600 bus cannot take a 115200 device
-    client.post(url + "/bus", data={"csrf": token, "name": "Attic", "baud": "9600", "parity": "N", "stop_bits": "1"})
+    client.post(url + "/bus", data={"csrf": token, "name": "Attic", "modbus_baud__mode": "set", "modbus_baud": "9600",
+                                       "mqtt_topic_prefix__mode": "set"})
     r = client.post(url + "/move", data={"csrf": token, "slave": "4", "src": "t1", "dst": "attic"})
     assert "9600" in r.text and "err=" in str(r.url)
     assert client.get(url + "/bus/attic.cfg").text.count("mqtt_topic_prefix=modbus/Attic") == 1
     client.post(url + "/bus/attic/delete", data={"csrf": token})
-    assert "Attic" not in client.get(url).text
+    assert 'id="bus-attic"' not in client.get(url).text
     client.post(url + "/delete", data={"csrf": token})
     assert client.get(url).status_code == 404
 
@@ -433,3 +434,41 @@ def test_dashboard_warnings_of_the_current_run_only(client):
     add(now - dt.timedelta(minutes=5), "[290.0] [MB] UART err 0x8")
     page = client.get("/").text
     assert "UART err 0x8" in page and "bytes of log lost" not in page
+
+
+def test_bus_settings_page(client):
+    s = client.core.settings.value
+    s.mqtt_broker, s.advertised_ip = "192.0.2.10", "192.0.2.20"
+    configured(client, MAC, CFG_A, "T1")
+    token = csrf(client, "/plans")
+    url = client.post("/plans", data={"csrf": token, "name": "P"}, follow_redirects=False).headers["location"]
+    assert f'href="{url}/bus/new"' in client.get(url).text
+    page = client.get(url + "/bus/new").text
+    # the manager's own addresses are filled in, firmware defaults are named
+    assert 'name="mqtt_broker" value="192.0.2.10"' in page and 'name="syslog_server" value="192.0.2.20"' in page
+    assert "default: 115200" in page and "from DHCP (option 7)" in page and "default: 500" in page
+    form = {"csrf": token, "name": "DI-B", "mqtt_broker": "192.0.2.10",
+            "mqtt_topic_prefix__mode": "set", "mqtt_topic_prefix": "modbus/DI-B",
+            "syslog_server__mode": "dhcp", "syslog_server": "192.0.2.20",
+            "modbus_baud__mode": "set", "modbus_baud": "19200", "modbus_parity__mode": "set", "modbus_parity": "E",
+            "modbus_timeout_ms__mode": "default", "modbus_timeout_ms": "50",
+            "modbus_poll_delay_ms__mode": "set", "modbus_poll_delay_ms": "10"}
+    r = client.post(url + "/bus", data=form, follow_redirects=False)
+    assert r.status_code == 303
+    text = client.get(url + "/bus/di-b.cfg").text
+    assert text == ("mqtt_broker=192.0.2.10\nmqtt_topic_prefix=modbus/DI-B\nmodbus_baud=19200\n"
+                    "modbus_parity=E\nmodbus_poll_delay_ms=10\n")
+    # a bad value shows the form again with what was typed
+    r = client.post(url + "/bus", data=dict(form, name="X", modbus_timeout_ms__mode="set", modbus_timeout_ms="5"))
+    assert r.status_code == 400 and "modbus_timeout_ms: 10-5000" in r.text and 'value="X"' in r.text
+    # editing keeps the devices; the page shows what is set and what is left to the firmware
+    page = client.get(url + "/bus/t1/settings").text
+    assert 'value="set" class="mode" checked' in page
+    r = client.post(url + "/bus/t1/settings", data={
+        "csrf": token, "name": "T1", "mqtt_broker": "192.0.2.10", "mqtt_topic_prefix__mode": "set",
+        "mqtt_topic_prefix": "modbus/T1", "syslog_server__mode": "set", "syslog_server": "off",
+        "modbus_baud__mode": "set", "modbus_baud": "9600"}, follow_redirects=False)
+    assert "must+be+set+to+9600" in r.headers["location"]
+    text = client.get(url + "/bus/t1.cfg").text
+    assert "syslog_server=off" in text and "modbus_baud=9600" in text and "slave=4," in text
+    assert "modbus_poll_delay_ms" not in text          # "default" was posted for it (not sent: default)

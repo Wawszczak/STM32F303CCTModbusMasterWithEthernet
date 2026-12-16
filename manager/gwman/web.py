@@ -17,7 +17,7 @@ from fastapi.responses import (HTMLResponse, JSONResponse, RedirectResponse, Res
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
-from . import busload, cfgfile, devtypes, firmware, lines, logs
+from . import busform, busload, cfgfile, devtypes, firmware, lines, logs
 from .auth import COOKIE, OH_REFRESH_KEY, OH_SESSION_COOKIE, Auth, AuthError, Session
 from .mqttc import Mqtt
 from .plans import PlanError, PlanStore
@@ -587,31 +587,78 @@ def create_app(opt: Options) -> FastAPI:
         core.plans.save(plan)
         return back(pid)
 
+    def bus_page(request: Request, plan, bus, st: dict, name: str, err: str = ""):
+        s = core.settings.value
+        hints = {}
+        if s.mqtt_broker:
+            hints["mqtt_broker"] = f"The manager's broker: {s.mqtt_broker}."
+        if s.advertised_ip:
+            hints["syslog_server"] = f"The manager's syslog: {s.advertised_ip}."
+        action = f"{B}/plans/{plan.id}/bus" + (f"/{bus.id}/settings" if bus else "")
+        r = page(request, "bus.html", plan=plan, bus=bus, st=st, bus_name=name, err=err, action=action,
+                 fields=busform.FIELDS, groups=busform.GROUPS, hints=hints, topic_root=s.topic_root)
+        r.status_code = 400 if err else 200
+        return r
+
+    def bus_save(cfg: cfgfile.GatewayConfig, st: dict) -> str:
+        """Apply the form to cfg; the problems the gateway would have with it, "" if none.
+        A missing broker is allowed in a draft."""
+        bad = busform.apply(st, cfg)
+        bad += [e for e in cfg.errors() if e != "mqtt_broker: required"
+                and not e.startswith(("slave=", "line longer", "the slave lines", "file is"))]
+        return "; ".join(bad)
+
+    @web.get("/plans/{pid}/bus/new", response_class=HTMLResponse)
+    async def plan_new_bus(request: Request, pid: str):
+        plan = plan_or_404(pid)
+        return bus_page(request, plan, None, busform.initial(core.settings.value), "")
+
     @web.post("/plans/{pid}/bus")
     async def plan_add_bus(request: Request, pid: str):
         plan = plan_or_404(pid)
         f = await request.form()
-        s = core.settings.value
-        try:
-            cfg = cfgfile.GatewayConfig(
-                mqtt_broker=s.mqtt_broker, mqtt_port=s.mqtt_port,
-                modbus_baud=int(f.get("baud") or 115200), modbus_parity=str(f.get("parity") or "N"),
-                modbus_stop_bits=int(f.get("stop_bits") or 1),
-                modbus_poll_delay_ms=int(f.get("poll_delay_ms") or 10),
-                modbus_timeout_ms=int(f.get("timeout_ms") or 50),
-                modbus_poll_interval=str(f.get("poll_interval") or "").strip(),
-                syslog_server=s.advertised_ip)
-        except ValueError:
-            return back(pid, err="numbers only")
-        name = str(f.get("name", "")).strip()
-        if name:
-            cfg.mqtt_topic_prefix = f"{s.topic_root}/{re.sub(r'[^A-Za-z0-9_-]+', '-', name)}"[:63]
-        bad = [e for e in cfg.errors() if not e.startswith("mqtt_broker")]
-        if bad:
-            return back(pid, err="; ".join(bad))
+        st, name = busform.read(f), str(f.get("name", "")).strip()
+        pfx = st["mqtt_topic_prefix"]
+        if pfx["mode"] == busform.SET and not pfx["value"]:          # the page fills it in from the name
+            pfx["value"] = busform.prefix_for(core.settings.value, name)
+        cfg = cfgfile.GatewayConfig()
+        err = bus_save(cfg, st)
+        if err:
+            return bus_page(request, plan, None, st, name, err)
         b = plan.add_bus(name, cfg)
+        plan.log.append(f"{b.name}: new bus ({busload.BusParams.of(cfg).label})")
         core.plans.save(plan)
         return back(pid, msg=f"added bus {b.name}")
+
+    @web.get("/plans/{pid}/bus/{bid}/settings", response_class=HTMLResponse)
+    async def plan_bus_settings(request: Request, pid: str, bid: str):
+        plan = plan_or_404(pid)
+        try:
+            b = plan.bus(bid)
+        except PlanError:
+            raise HTTPException(404, "no such bus")
+        return bus_page(request, plan, b, busform.state(b.config()), b.name)
+
+    @web.post("/plans/{pid}/bus/{bid}/settings")
+    async def plan_bus_settings_save(request: Request, pid: str, bid: str):
+        plan = plan_or_404(pid)
+        try:
+            b = plan.bus(bid)
+        except PlanError:
+            raise HTTPException(404, "no such bus")
+        f = await request.form()
+        st, name = busform.read(f), str(f.get("name", "")).strip()
+        cfg = b.config()
+        before = busload.BusParams.of(cfg).label
+        err = bus_save(cfg, st)
+        after = busload.BusParams.of(cfg).label
+        if err:
+            return bus_page(request, plan, b, st, name or b.name, err)
+        b.cfg, b.name = cfg.render(), (name[:40] or b.name)
+        plan.log.append(f"{b.name}: bus settings changed" + (f", {before} -> {after}" if after != before else ""))
+        core.plans.save(plan)
+        note = f"; the devices on it must be set to {after} too" if cfg.slaves and after != before else ""
+        return back(pid, msg=f"saved the settings of {b.name}{note}")
 
     @web.post("/plans/{pid}/bus/{bid}/device")
     async def plan_add_device(request: Request, pid: str, bid: str):

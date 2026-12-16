@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+{% block title %}{{ 'New bus' if not bus else bus.name }} · {{ plan.name }}{% endblock %}
+{% block body %}
+<div class="titlebar">
+  <h1>{{ 'New bus' if not bus else 'Bus settings: ' ~ bus.name }}</h1>
+  <span class="muted">in plan <a href="{{ base }}/plans/{{ plan.id }}">{{ plan.name }}</a></span>
+</div>
+{% if err %}<p class="err">{{ err }}</p>{% endif %}
+<p class="muted">Each setting is either left to the firmware (its default, or what DHCP gives the gateway: the key is
+not written to the config) or set here. The draft changes no gateway until you assign the bus to one.</p>
+<form method="post" action="{{ action }}" class="wizard settings" data-root="{{ topic_root }}">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <fieldset>
+    <legend>Bus</legend>
+    <div class="setrow">
+      <span class="setlabel">Name</span>
+      <div class="setctl"><input name="name" required maxlength="40" value="{{ bus_name }}" placeholder="e.g. DI-B" class="busname"></div>
+      <p class="muted small sethelp">Shown in the plan{% if not bus %}; the topic prefix is made from it{% endif %}.</p>
+    </div>
+  </fieldset>
+  {% for grp in groups %}
+  <fieldset>
+    <legend>{{ grp }}</legend>
+    {% for f in fields if f.group == grp %}
+    {% set s = st[f.key] %}
+    <div class="setrow" data-key="{{ f.key }}">
+      <span class="setlabel">{{ f.label }}</span>
+      <div class="setctl">
+        {% if f.required %}
+        <input type="hidden" name="{{ f.key }}__mode" value="set">
+        {% elif f.dhcp %}
+        <input type="hidden" name="{{ f.key }}__mode" value="set">
+        <label class="check"><input type="checkbox" name="{{ f.key }}__mode" value="dhcp" class="mode" {{ 'checked' if s.mode == 'dhcp' }}> from DHCP ({{ f.default_text }})</label>
+        {% else %}
+        <label class="check"><input type="radio" name="{{ f.key }}__mode" value="default" class="mode" {{ 'checked' if s.mode == 'default' }}> default: {{ f.default_text }}</label>
+        <label class="check"><input type="radio" name="{{ f.key }}__mode" value="set" class="mode" {{ 'checked' if s.mode == 'set' }}> set:</label>
+        {% endif %}
+        {% if f.choices %}
+        <select name="{{ f.key }}" class="val">{% for c in f.choices %}<option {{ 'selected' if c|string == s.value }}>{{ c }}</option>{% endfor %}</select>
+        {% elif f.number %}
+        <input name="{{ f.key }}" type="number" min="{{ f.number[0] }}" max="{{ f.number[1] }}" value="{{ s.value }}" class="val num">
+        {% else %}
+        <input name="{{ f.key }}" value="{{ s.value }}" placeholder="{{ f.placeholder }}" class="val{{ ' prefix' if f.key == 'mqtt_topic_prefix' }}" {{ 'data-auto=1' if f.key == 'mqtt_topic_prefix' and not bus }}>
+        {% endif %}
+      </div>
+      {% if f.help or f.key in hints %}<p class="muted small sethelp">{{ f.help }}{% if f.key in hints %} {{ hints[f.key] }}{% endif %}</p>{% endif %}
+    </div>
+    {% endfor %}
+  </fieldset>
+  {% endfor %}
+  <div class="row"><button class="primary">{{ 'Add the bus' if not bus else 'Save' }}</button>
+    <a class="button secondary" href="{{ base }}/plans/{{ plan.id }}">Cancel</a></div>
+</form>
+{% endblock %}

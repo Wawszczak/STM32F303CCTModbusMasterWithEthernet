@@ -126,6 +126,11 @@ F2 29.4%) checked by hand outside the repo: the model gives exactly these number
   gives the `slave=` lines (MR-DI-4 inputs every 100 ms, MR-RO-4 states every 2 s, SDM-16RO outputs every 2 s),
   or one line typed by hand. Plus a ✕ button that removes a device and "Edit config"
   with the full text of the bus config (checked as if by the gateway). Everything goes into the plan's journal.
+- **Bus settings page** (2026-12-16): "Add a bus" at the top of the plan and "Bus settings" at each bus
+  open one page with every global key of the config, grouped MQTT / Log / Modbus (`gwman/busform.py`).
+  Each key is either "default: <firmware value>" (not written to the file) or "set" with a value;
+  the value field is greyed out unless "set" is chosen. `syslog_server` has "from DHCP (option 7)" instead.
+  A new bus starts with the manager's broker and syslog address and a topic prefix made from its name.
 - **Not verified:** read and write with a real gateway.
 - **Verified in the container (2026-12-14, commit 7fe36f1):**
   - image `gwman:test` built on an Ubuntu 24.04 virtual machine (Docker 29.1.3);

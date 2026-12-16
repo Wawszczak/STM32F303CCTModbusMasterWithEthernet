@@ -73,4 +73,10 @@ button:disabled{opacity:.5;cursor:default}
 .buses .card h2{flex-wrap:wrap}.buses .card h2 .small{overflow-wrap:anywhere}
 .bustable{table-layout:fixed}.bustable th:nth-child(1){width:3.5rem}.bustable th:nth-child(2){width:3.4rem}.bustable th:nth-child(3){width:4.6rem}.bustable th:nth-child(4){width:5.4rem}.bustable th:nth-child(6){width:2rem}
 .bustable input.num,.bustable select{width:100%;min-width:0;box-sizing:border-box}
-.busform label{grid-template-columns:minmax(0,1fr) minmax(0,1fr);max-width:none}.busform input,.busform select{width:100%;min-width:0;box-sizing:border-box}
+.settings{max-width:56rem}.settings legend{font-weight:600;padding:0 .3rem}
+.setrow{display:grid;grid-template-columns:14rem 1fr;gap:.2rem .8rem;align-items:center;padding:.4rem 0;border-top:1px solid var(--line)}
+.setrow:first-of-type{border-top:0}
+.setctl{display:flex;flex-wrap:wrap;gap:.4rem .9rem;align-items:center}.setctl label.check{margin:0}
+.setctl .val{min-width:14rem}.setctl select.val{min-width:8rem;width:auto}.setctl .val.num{min-width:8rem;width:8rem}.setctl .val:disabled{opacity:.45}
+.sethelp{grid-column:2;margin:0}
+@media (max-width:700px){.setrow{grid-template-columns:1fr}.sethelp{grid-column:1}}
