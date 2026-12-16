@@ -183,7 +183,14 @@ Starting point: build 16d861e, flash 111.5 KB of the 124 KB slot (about 12 KB fr
        - Host tests: 9 new (60-register reply, 60-register lines incl. `int32_swap`, a full pool of 64 × 6, lines that do not fit, mixed line types side by side, confirm after write, a short reply, the 384 limit in the parser). 7 deliberate faults in the pool were all caught except one that changes nothing (coil lines are always 16-bit).
        - Hardware, board 1 (46 F1 lines, `int32_swap` counters, coils): all retained values match a direct `cmd/read`, except counters read every 30 s that moved in between.
        - Hardware, board 2: a full pool of 64 lines × 6 registers, and 28 lines with 16-register blocks and all four 32-bit types (384 slots): every one of 384 and 352 values matched a direct read; 0 errors, 0 missed slots, the whole boot log arrived.
-       - **The MR-DI-4 modules answer at most 16 registers per request**; 20–60 get exception 02, which the firmware logs and survives. A 60-register block on real hardware is still to be tested on the attic inverters (or a Modbus slave simulator).
+       - **The MR-DI-4 modules answer at most 16 registers per request**; 20–60 get exception 02, which the firmware logs and survives.
+       - Hardware, board 2 with a Modbus slave simulator on a USB-RS485 adapter on the same bus (address 201, 115200, next to the touch panels; 2026-12-16):
+         - Five 60-register lines (uint16, uint32, int32_swap, uint32_swap, int16 on FC4, then float32 on FC4), 32 coils and 32 discrete inputs, 384 slots: all 274 values matched the simulator, and 244 again with the float32 lines.
+         - Changes at the edges of the blocks (registers 59/60, the low word of the last uint32, the last of 32 bits) were published within 1 s, and nothing else was.
+         - float32: a decimal deadband (2.5) holds back a change of 1.25, passes 2.75, and counts from the last published value; NaN, ±inf, `1.5e12`, `1e-4` and -0 (published as `0`) are formatted right.
+         - Writes over MQTT (FC6, FC5) reached the simulator and were confirmed by the read after them; a write to one register of a 32-bit value is refused ("part of a 32-bit value").
+         - With the bus overloaded (105 % by the manager's model) the "Bus overloaded" warning appears and the panels keep working.
+         - Touch panels 111, 131, 147, 148 on the same bus: every press and every tap, the shortest about 90 ms, was published; 0 errors during the test.
 6. **`modbus_timeout_ms` for slow inverters: checked, no code changes.**
    - The range is 10–5000 ms (default 500), so 300 ms is allowed.
    - The firmware itself adds the request and response transfer time at the given speed to the limit: 125 B at 9600 baud is about 130 ms.
