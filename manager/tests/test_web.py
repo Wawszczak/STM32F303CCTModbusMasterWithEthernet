@@ -275,8 +275,9 @@ def test_plan_edit_devices(client):
     token = csrf(client, "/plans")
     url = client.post("/plans", data={"csrf": token, "name": "e"}, follow_redirects=False).headers["location"]
     bus = url + "/bus/t1"
-    r = client.post(bus + "/device", data={"csrf": token, "slave": "40", "type": "mr-ro-4", "comment": "new relays"})
+    r = client.post(bus + "/device", data={"csrf": token, "slave": "40", "type": "mr-ro-4", "name": "new  relays"})
     assert "added" in str(r.url)
+    assert client.core.plans.load("e").names("t1") == {40: "new relays"} and "<b>new relays</b>" in client.get(url).text
     cfg = client.get(bus + ".cfg").text
     assert "# new relays\nslave=40,3,16,1,,2s" in cfg and "slave=40,3,64,1,,2s" in cfg
     r = client.post(bus + "/device", data={"csrf": token, "slave": "40", "type": ""})
@@ -482,19 +483,24 @@ def test_plan_device_types_and_edit(client):
     url = client.post("/plans", data={"csrf": token, "name": "P"}, follow_redirects=False).headers["location"]
     page = client.get(url).text
     # the bus leads to its gateway (restart after assigning), the device row shows its type
-    assert f'href="/gw/{MAC}"' in page and "Gateway page" in page
-    assert '<option value="mr-di-4" selected>' in page
-    assert f'href="{url}/bus/t1/device/2"' in page
-    client.post(url + "/type", data={"csrf": token, "bus": "t1", "slave": "2", "type": "mr-ro-4"})
+    assert f'href="/gw/{MAC}"' in page and ">Gateway page<" not in page
+    # the bus page only shows: type as text, edit/move/remove as icons, move in a popup
+    assert "F&amp;F MR-DI-4" in page and 'name="type" onchange' not in page and 'name="ms"' not in page
+    assert f'href="{url}/bus/t1/device/2"' in page and 'popovertarget="mv-t1-2"' in page
+    r = client.post(url + "/bus/t1/device/2", data={
+        "csrf": token, "rows": "1", "addr": "2", "devtype": "mr-ro-4", "reply_ms": "12.5",
+        "fc_0": "3", "start_0": "16", "count_0": "4", "interval_0": "100ms"}, follow_redirects=False)
+    assert r.status_code == 303
     plan = client.core.plans.load("p")
-    assert plan.types("t1") == {1: "mr-di-4", 2: "mr-ro-4"}
+    assert plan.types("t1") == {1: "mr-di-4", 2: "mr-ro-4"} and plan.response_ms["t1:2"] == 12.5
+    assert 'name="reply_ms" type="number" step="0.5" min="0" max="5000" value="12.5"' in client.get(url + "/bus/t1/device/2").text
     # moving a device takes its type along
     client.post(url + "/move", data={"csrf": token, "slave": "2", "src": "t1", "dst": "t2"})
     assert client.core.plans.load("p").types("t2") == {2: "mr-ro-4"}
 
     page = client.get(url + "/bus/t1/device/3").text
     assert 'name="start_0" type="number" min="0" max="65535" value="16"' in page and 'name="rows" value="2"' in page
-    base = {"csrf": token, "rows": "3", "addr": "3", "devtype": "mr-di-4"}
+    base = {"csrf": token, "rows": "3", "addr": "3", "devtype": "mr-di-4", "name": "hall switches"}
     one = {"fc_0": "3", "start_0": "16", "count_0": "4", "deadband_0": "", "interval_0": "100ms", "type_0": "",
            "comment_0": "inputs"}
     # one more line, a float32 one with a decimal deadband
@@ -514,6 +520,12 @@ def test_plan_device_types_and_edit(client):
     text = client.get(url + "/bus/t1.cfg").text
     assert "slave=3," not in text and "slave=30,3,16,4,,100ms\nslave=4," in text and "float32" not in text
     assert client.core.plans.load("p").types("t1") == {1: "mr-di-4", 30: "mr-di-4"}
+    assert client.core.plans.load("p").names("t1") == {30: "hall switches"}
     # assigning the bus hands its device types to the gateway
     client.post(url + "/bus/t1/apply", data={"csrf": token, "mac": MAC, "overwrite": "1"})
     assert client.core.device_types("modbus/T1") == {1: "mr-di-4", 30: "mr-di-4"}
+    assert client.core.device_names("modbus/T1") == {30: "hall switches"}
+    assert 'name="name" value="hall switches"' in client.get(f"/gw/{MAC}").text
+    # named on the gateway page too
+    client.post(f"/gw/{MAC}/type", data={"csrf": token, "slave": "1", "type": "mr-di-4", "name": "stairs"})
+    assert client.core.device_names("modbus/T1") == {1: "stairs", 30: "hall switches"}

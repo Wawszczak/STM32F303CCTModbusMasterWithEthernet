@@ -25,33 +25,35 @@ A device moves with all its lines, only between buses of the same speed and fram
   {% for e in errors %}<p class="lvl error small mono">{{ e }}</p>{% endfor %}
   {% if load.devices %}
   <table class="list compact bustable">
-    <thead><tr><th>Slave</th><th>Type</th><th>Lines</th><th>Load</th><th>Reply ms</th><th>Move to</th><th></th></tr></thead>
+    <thead><tr><th>Slave</th><th>Device</th><th>Lines</th><th>Load</th><th>Reply ms</th><th></th></tr></thead>
     <tbody>
-    {% for d in load.devices %}
+    {% for d in load.devices %}{% set t = types[b.id].get(d.slave) %}{% set nm = names[b.id].get(d.slave) %}{% set dev = base ~ '/plans/' ~ plan.id ~ '/bus/' ~ b.id ~ '/device/' ~ d.slave %}
     <tr>
-      <td class="mono"><a href="{{ base }}/plans/{{ plan.id }}/bus/{{ b.id }}/device/{{ d.slave }}" title="Edit its lines">{{ d.slave }}</a></td>
-      <td><form method="post" action="{{ base }}/plans/{{ plan.id }}/type" class="inline">
-        <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="bus" value="{{ b.id }}">
-        <input type="hidden" name="slave" value="{{ d.slave }}">
-        <select name="type" onchange="this.form.submit()"><option value="">unknown</option>
-          {% for id, p in profiles.items() if id != 'generic' %}<option value="{{ id }}" {{ 'selected' if types[b.id].get(d.slave) == id }}>{{ p.name }}</option>{% endfor %}
-        </select></form></td>
-      <td>{{ d.lines }}</td><td class="nowrap">{{ '%.1f' % d.pct }} %</td>
-      <td><form method="post" action="{{ base }}/plans/{{ plan.id }}/response" class="inline">
-        <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="bus" value="{{ b.id }}">
-        <input type="hidden" name="slave" value="{{ d.slave }}">
-        <input name="ms" type="number" step="0.5" min="0" max="5000" value="{{ d.response_ms }}" class="num" onchange="this.form.submit()"></form></td>
-      <td><form method="post" action="{{ base }}/plans/{{ plan.id }}/move" class="inline">
-        <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="src" value="{{ b.id }}">
-        <input type="hidden" name="slave" value="{{ d.slave }}">
-        <select name="dst" onchange="if(this.value)this.form.submit()"><option value="">…</option>
-          {% for o, ol, _ in rows if o.id != b.id %}<option value="{{ o.id }}" {{ 'disabled' if ol.bus.label != load.bus.label }}>{{ o.name }}{{ ' (' ~ ol.bus.label ~ ')' if ol.bus.label != load.bus.label }}</option>{% endfor %}
-        </select></form></td>
-      <td><form method="post" action="{{ base }}/plans/{{ plan.id }}/bus/{{ b.id }}/remove" class="inline"
+      <td class="mono"><a href="{{ dev }}" title="Edit">{{ d.slave }}</a></td>
+      <td class="ellipsis" title="{{ nm or '' }}{{ ' · ' if nm and t }}{{ profiles[t].name if t }}">{% if nm %}<b>{{ nm }}</b>{% else %}<span class="muted">no name</span>{% endif %}
+        <br><span class="muted small">{{ profiles[t].name if t else 'type unknown' }}</span></td>
+      <td>{{ d.lines }}</td><td class="nowrap">{{ '%.1f' % d.pct }} %</td><td>{{ d.response_ms }}</td>
+      <td class="acts">
+        <a href="{{ dev }}" class="icon" title="Edit slave {{ d.slave }}">✎</a>
+        {% set pid_ = 'mv-' ~ b.id ~ '-' ~ d.slave %}
+        <button type="button" class="link icon" popovertarget="{{ pid_ }}" title="Move to another bus">⇄</button>
+        <div id="{{ pid_ }}" popover class="popup">
+          <form method="post" action="{{ base }}/plans/{{ plan.id }}/move">
+            <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="src" value="{{ b.id }}">
+            <input type="hidden" name="slave" value="{{ d.slave }}">
+            <p><b>Move slave {{ d.slave }}{{ ' · ' ~ nm if nm }}</b> <span class="muted small">({{ d.lines }} lines) from {{ b.name }} to</span></p>
+            <select name="dst" required><option value="">choose a bus…</option>
+              {% for o, ol, _ in rows if o.id != b.id %}<option value="{{ o.id }}" {{ 'disabled' if ol.bus.label != load.bus.label }}>{{ o.name }}{{ ' (' ~ ol.bus.label ~ ': other speed)' if ol.bus.label != load.bus.label }}</option>{% endfor %}
+            </select>
+            <div class="row"><button class="primary">Move</button>
+              <button type="button" class="link" popovertarget="{{ pid_ }}" popovertargetaction="hide">Cancel</button></div>
+          </form>
+        </div>
+        <form method="post" action="{{ base }}/plans/{{ plan.id }}/bus/{{ b.id }}/remove" class="inline"
             onsubmit="return confirm('Remove slave {{ d.slave }} ({{ d.lines }} lines) from {{ b.name }} in this plan?')">
-        <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="slave" value="{{ d.slave }}">
-        <a href="{{ base }}/plans/{{ plan.id }}/bus/{{ b.id }}/device/{{ d.slave }}" title="Edit its lines">✎</a>
-        <button class="link" title="Remove from this bus">✕</button></form></td>
+          <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="slave" value="{{ d.slave }}">
+          <button class="link icon" title="Remove from this bus">✕</button></form>
+      </td>
     </tr>
     {% endfor %}
     </tbody>
@@ -71,7 +73,7 @@ A device moves with all its lines, only between buses of the same speed and fram
         <label>Data type <select name="dtype"><option value="">uint16 (default)</option>{% for t in data_types if t != 'uint16' %}<option>{{ t }}</option>{% endfor %}</select></label>
         <label>Period <input name="interval" placeholder="empty = bus default, e.g. 100ms, 2s"></label>
       </div>
-      <label>Comment <input name="comment" maxlength="80" placeholder="e.g. hall panel"></label>
+      <label>Name <input name="name" maxlength="60" placeholder="what it does, e.g. hall light switches"></label>
       <div><button class="primary">Add</button></div>
     </form>
   </details>
@@ -86,7 +88,6 @@ A device moves with all its lines, only between buses of the same speed and fram
   </details>
   <div class="row">
     <a class="button" href="{{ base }}/plans/{{ plan.id }}/bus/{{ b.id }}/settings">Bus settings</a>
-    {% if b.mac %}<a class="button" href="{{ base }}/gw/{{ b.mac }}">Gateway page</a>{% endif %}
     <a class="button" href="{{ base }}/plans/{{ plan.id }}/bus/{{ b.id }}.cfg">Download config</a>
     {% if not errors and load.devices %}
     <form method="post" action="{{ base }}/plans/{{ plan.id }}/bus/{{ b.id }}/apply" class="inline"

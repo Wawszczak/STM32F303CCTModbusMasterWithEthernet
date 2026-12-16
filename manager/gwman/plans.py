@@ -42,6 +42,7 @@ class Plan:
     response_ms: dict[str, float] = field(default_factory=dict)    # "<bus id>:<slave>" -> ms
     default_response_ms: float = busload.DEFAULT_RESPONSE_MS
     device_types: dict[str, str] = field(default_factory=dict)    # "<bus id>:<slave>" -> profile id
+    device_names: dict[str, str] = field(default_factory=dict)    # "<bus id>:<slave>" -> name
     size_limit: int = cfgfile.CONFIG_FILE_MAX                       # 0: no limit
     log: list[str] = field(default_factory=list)                    # what was moved
 
@@ -60,9 +61,24 @@ class Plan:
                 out[int(s)] = v
         return out
 
+    def names(self, bus_id: str) -> dict[int, str]:
+        return self._per_slave(self.device_names, bus_id)
+
+    def set_name(self, bus_id: str, slave: int, name: str) -> None:
+        self.bus(bus_id)
+        name = " ".join(name.split())[:60]
+        if name:
+            self.device_names[f"{bus_id}:{slave}"] = name
+        else:
+            self.device_names.pop(f"{bus_id}:{slave}", None)
+
     def types(self, bus_id: str) -> dict[int, str]:
+        return self._per_slave(self.device_types, bus_id)
+
+    @staticmethod
+    def _per_slave(d: dict, bus_id: str) -> dict:
         out = {}
-        for k, v in self.device_types.items():
+        for k, v in d.items():
             b, _, s = k.rpartition(":")
             if b == bus_id:
                 out[int(s)] = v
@@ -76,7 +92,7 @@ class Plan:
             self.device_types.pop(f"{bus_id}:{slave}", None)
 
     def _rekey(self, old: str, new: str) -> None:
-        for d in (self.response_ms, self.device_types):
+        for d in (self.response_ms, self.device_types, self.device_names):
             if old in d:
                 d[new] = d.pop(old)
 
@@ -186,6 +202,7 @@ class Plan:
         b.cfg = c.render()
         self.response_ms.pop(f"{bus_id}:{slave}", None)
         self.device_types.pop(f"{bus_id}:{slave}", None)
+        self.device_names.pop(f"{bus_id}:{slave}", None)
         msg = f"slave {slave} ({len(mine)} lines): removed from {b.name}"
         self.log.append(msg)
         return msg

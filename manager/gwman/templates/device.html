@@ -2,7 +2,7 @@
 {% block title %}Slave {{ slave }} · {{ bus.name }} · {{ plan.name }}{% endblock %}
 {% block body %}
 <div class="titlebar">
-  <h1>Slave {{ slave }} on {{ bus.name }}</h1>
+  <h1>Slave {{ slave }}{{ ' · ' ~ dev_name if dev_name }} <span class="muted">on {{ bus.name }}</span></h1>
   <span class="muted">in plan <a href="{{ base }}/plans/{{ plan.id }}#bus-{{ bus.id }}">{{ plan.name }}</a></span>
 </div>
 {% if err %}<p class="err">{{ err }}</p>{% endif %}
@@ -19,10 +19,19 @@ Fill in the empty row to add a line; tick "remove" to drop one.</p>
       <div class="setctl"><input name="addr" type="number" min="1" max="247" value="{{ addr }}" required class="num"></div>
     </div>
     <div class="setrow">
+      <span class="setlabel">Name</span>
+      <div class="setctl"><input name="name" maxlength="60" value="{{ dev_name }}" placeholder="what it does, e.g. hall light switches" class="wide"></div>
+    </div>
+    <div class="setrow">
       <span class="setlabel">Device type</span>
       <div class="setctl"><select name="devtype"><option value="">unknown</option>
         {% for id, p in profiles.items() if id != 'generic' %}<option value="{{ id }}" {{ 'selected' if id == type_id }}>{{ p.name }}</option>{% endfor %}</select></div>
       {% if type_id and profiles[type_id].note %}<p class="muted small sethelp">{{ profiles[type_id].note }}</p>{% endif %}
+    </div>
+    <div class="setrow">
+      <span class="setlabel">Reply time (ms)</span>
+      <div class="setctl"><input name="reply_ms" type="number" step="0.5" min="0" max="5000" value="{{ reply }}" class="num" placeholder="{{ reply_model|round(1) }}"></div>
+      <p class="muted small sethelp">For the bus load model. Empty: {{ reply_model|round(1) }} ms ({{ 'its type' if type_id else 'the plan default' }}).</p>
     </div>
   </fieldset>
   <fieldset>

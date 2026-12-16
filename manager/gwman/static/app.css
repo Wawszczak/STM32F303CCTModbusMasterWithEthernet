@@ -71,7 +71,7 @@ button:disabled{opacity:.5;cursor:default}
 .nowrap{white-space:nowrap}
 .buses{grid-template-columns:repeat(auto-fill,minmax(400px,1fr))}.buses .card{min-width:0}
 .buses .card h2{flex-wrap:wrap}.buses .card h2 .small{overflow-wrap:anywhere}
-.bustable{table-layout:fixed}.bustable th:nth-child(1){width:3.2rem}.bustable th:nth-child(3){width:3rem}.bustable th:nth-child(4){width:4.4rem}.bustable th:nth-child(5){width:5rem}.bustable th:nth-child(7){width:3rem}
+.bustable{table-layout:fixed}.bustable th:nth-child(1){width:3.2rem}.bustable th:nth-child(3){width:3rem}.bustable th:nth-child(4){width:4.4rem}.bustable th:nth-child(5){width:5rem}.bustable th:nth-child(6){width:5.6rem}
 .bustable input.num,.bustable select{width:100%;min-width:0;box-sizing:border-box}
 .settings{max-width:56rem}.settings legend{font-weight:600;padding:0 .3rem}
 .setrow{display:grid;grid-template-columns:14rem 1fr;gap:.2rem .8rem;align-items:center;padding:.4rem 0;border-top:1px solid var(--line)}
@@ -82,3 +82,8 @@ button:disabled{opacity:.5;cursor:default}
 @media (max-width:700px){.setrow{grid-template-columns:1fr}.sethelp{grid-column:1}}
 .devform{max-width:none}.devform table.lines input,.devform table.lines select{width:100%;min-width:0;box-sizing:border-box}.devform table.lines input.num{width:6rem}
 .devform tr.newline td{background:var(--bg)}
+.ellipsis{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.acts{white-space:nowrap;text-align:right}.acts form.inline{display:inline}.icon{display:inline-block;padding:0 .3rem;text-decoration:none;font-size:1.05rem}
+.popup{border:1px solid var(--line);border-radius:8px;padding:.8rem 1rem;background:var(--card);color:var(--fg);box-shadow:0 6px 24px rgba(0,0,0,.18);min-width:18rem}
+.popup p{margin:0 0 .5rem}.popup select{width:100%;margin-bottom:.6rem}.popup::backdrop{background:rgba(0,0,0,.15)}
+.setctl input.wide{min-width:24rem}

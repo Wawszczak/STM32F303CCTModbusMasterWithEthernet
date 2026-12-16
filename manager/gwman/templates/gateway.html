@@ -150,12 +150,13 @@
     </tr></tbody>
   </table>
   <table class="list compact">
-    <thead><tr><th>Slave</th><th>Device type</th><th>Lines</th><th>Polls/s</th><th>Load</th><th>Reply time (ms)</th></tr></thead>
+    <thead><tr><th>Slave</th><th>Name and device type</th><th>Lines</th><th>Polls/s</th><th>Load</th><th>Reply time (ms)</th></tr></thead>
     <tbody>
     {% for d in load.devices %}
     <tr><td class="mono">{{ d.slave }}</td>
       <td><form method="post" action="{{ base }}/gw/{{ g.mac }}/type" class="inline">
         <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="slave" value="{{ d.slave }}">
+        <input name="name" value="{{ names.get(d.slave, '') }}" maxlength="60" placeholder="name" onchange="this.form.submit()">
         <select name="type" onchange="this.form.submit()"><option value="">–</option>
         {% for id, p in profiles.items() %}<option value="{{ id }}" {{ 'selected' if types.get(d.slave) == id }}>{{ p.name }}</option>{% endfor %}</select></form></td>
       <td>{{ d.lines }}</td><td>{{ '%.1f' % d.polls_per_s }}</td><td>{{ '%.1f' % d.pct }} %</td>
