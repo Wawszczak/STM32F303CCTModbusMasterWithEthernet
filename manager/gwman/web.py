@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import datetime as dt
 import json
 import logging
 import re
@@ -26,6 +27,14 @@ from .settings import Options, SettingsStore
 log = logging.getLogger("gwman.web")
 HERE = Path(__file__).parent
 PUBLIC = ("/auth/", "/static/", "/health")
+RECENT_HOURS = 12                       # dashboard: warnings older than this are history
+
+
+def _ts(iso: str) -> dt.datetime | None:
+    try:
+        return dt.datetime.fromisoformat(iso)
+    except (TypeError, ValueError):
+        return None
 
 
 class App:
@@ -304,8 +313,12 @@ def create_app(opt: Options) -> FastAPI:
                 attention.append(("warn", g, f"{who}: model " + "; ".join(l.notes)))
         attention.sort(key=lambda a: a[0] != "error")
         names = {g.host: g.name or g.mac for g, _ in rows}
+        # what still matters: the last 12 h, and for a gateway only its current run
+        cutoff = dt.datetime.now().astimezone() - dt.timedelta(hours=RECENT_HOURS)
+        since = {g.host: max(_ts(g.booted_at) or cutoff, cutoff) for g, _ in rows}
         events = sorted((e for q in core.logs.recent.values() for e in q
-                         if e.level in ("warning", "warn", "err", "crit", "alert", "emerg")),
+                         if e.level in ("warning", "warn", "err", "crit", "alert", "emerg")
+                         and e.received >= since.get(e.host, cutoff)),
                         key=lambda e: e.received)[-10:][::-1]
         hs = list(healths.values())
         known = [h for h in hs if h.level != "unknown"]

@@ -418,3 +418,18 @@ def test_sso_refused_for_non_admin_and_without_session(oh):
     r = oh.post("/gwman/auth/sso", data={"refresh_token": ""}, headers={"X-Gwman-Sso": "1"})
     assert r.status_code == 401
     assert oh.get("/gwman/plans", follow_redirects=False).status_code == 303   # still logged out
+
+
+def test_dashboard_warnings_of_the_current_run_only(client):
+    import datetime as dt
+    configured(client, MAC, CFG_A, "T1")
+    host = "stm32-" + MAC.replace("-", "")
+    now = dt.datetime.now().astimezone()
+    add = lambda t, msg: client.core.logs.add(logs.Entry(t, "10.0.0.5", host, "modbus-gw", "warning", msg))
+    add(now - dt.timedelta(hours=14), "[3.1] [LOG] 120 bytes of log lost")       # old: history
+    add(now - dt.timedelta(minutes=30), "[5.0] [LOG] 7 bytes of log lost")        # before the boot below
+    client.core.registry.on_log(logs.Entry(now - dt.timedelta(minutes=10), "10.0.0.5", host, "modbus-gw",
+                                           "info", "[0.006] [BOOT] RST: SFT"))
+    add(now - dt.timedelta(minutes=5), "[290.0] [MB] UART err 0x8")
+    page = client.get("/").text
+    assert "UART err 0x8" in page and "bytes of log lost" not in page
