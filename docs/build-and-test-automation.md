@@ -129,6 +129,7 @@ Each test returns: PASS/FAIL, UART log, pcap, duration. Report in `test-results/
 **E1: done.** `tools\build.ps1`: incremental build approx. 2–16 s, FLASH/RAM report, lint `-Wall -Wextra -Wshadow -Wformat=2` for `Core/` (0 warnings), `-Strict` switch.
 
 **E2: done.** `tools\test.ps1` runs `tests/host` in WSL (gcc + ASan/UBSan, each test in a separate process with a 5 s limit). 44 tests, approx. 4 s.
+  - One binary: `make one T=test_telemetry` in `tests/host`, or `./run.sh build/test_telemetry`. Always through `run.sh`: it turns ASLR off (`setarch -R`) and sets a time limit. With ASLR on, as WSL2 has it (`vm.mmap_rnd_bits` = 32), gcc-9 ASan hangs in its own start-up about one run in four, printing `AddressSanitizer:DEADLYSIGNAL` without end (measured 2026-12-16: 4 of 15 direct runs, 0 of 15 through `setarch -R`). The parent of each test case also kills a case that outlives its limit by 2 s.
 
 | Test file | Count | Scope |
 |---|---|---|

@@ -47,10 +47,15 @@ static int t_case_failed = 0;
 /* Every case runs in a forked child: driver static state starts clean, and a
  * crash (ASan/UBSan abort) or a hang (>T_TIMEOUT_S) fails only that case. */
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #ifndef T_TIMEOUT_S
 #define T_TIMEOUT_S 5
 #endif
+
+/* Start test binaries through run.sh (the Makefile does): with ASLR on, as
+ * WSL2 has it (32 random mmap bits), gcc-9 ASan hangs in its own start-up
+ * about one run in four, printing "AddressSanitizer:DEADLYSIGNAL" forever. */
 static void t_run(void (*fn)(void), const char *name)
 {
     fflush(stdout);
@@ -62,13 +67,27 @@ static void t_run(void (*fn)(void), const char *name)
         fflush(stdout);
         _exit(t_case_failed ? 1 : 0);
     }
-    int st = 0;
-    waitpid(pid, &st, 0);
+    /* The parent keeps the time too: a child stuck in a signal handler never
+     * gets its SIGALRM (the sanitizer loop above), so it is killed from here. */
+    int st = 0, killed = 0;
+    struct timespec t0, now, nap = { 0, 10 * 1000 * 1000 };
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    while (waitpid(pid, &st, WNOHANG) == 0) {
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (now.tv_sec - t0.tv_sec > T_TIMEOUT_S + 2) {
+            kill(pid, SIGKILL);
+            waitpid(pid, &st, 0);
+            killed = 1;
+            break;
+        }
+        nanosleep(&nap, NULL);
+    }
     int failed = !(WIFEXITED(st) && WEXITSTATUS(st) == 0);
     t_cases++;
     if (failed) t_failed_cases++;
     const char *why = "";
-    if (WIFSIGNALED(st)) why = WTERMSIG(st) == SIGALRM ? " (timeout: endless loop?)" : " (crashed)";
+    if (killed) why = " (timeout: killed, endless loop or stuck crash handler?)";
+    else if (WIFSIGNALED(st)) why = WTERMSIG(st) == SIGALRM ? " (timeout: endless loop?)" : " (crashed)";
     else if (WIFEXITED(st) && WEXITSTATUS(st) > 1) why = " (sanitizer error)";
     printf("%s %s%s\n", failed ? "FAIL" : "PASS", name, why);
     fflush(stdout);
