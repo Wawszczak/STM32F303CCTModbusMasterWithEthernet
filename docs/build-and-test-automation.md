@@ -615,7 +615,7 @@ log { source(s_modbus_gw); filter(f_modbus_gw); destination(d_modbus_gw); };
 
 **Build:**
 - The application fits only with `-Os`, so `.cproject` now has `-Os` also in the Debug configuration. `build.ps1` fixes older makefiles with `-O0`.
-- The build creates `.bin` and `.fw` files next to the ELF. The `.fw` file is made by `tools/mkfw.py`: a 64 B header (magic, length, image CRC32, version from `git describe`, header CRC) and the image.
+- The build creates `.bin` and `.fw` files next to the ELF. The `.fw` file is made by `tools/mkfw.py`: a 64 B header (magic, length, image CRC32, version, header CRC) and the image. The version is the build time, local, as `YY-MM-DD.HH-MM` (e.g. `26-12-16.11-26`): when the ELF was linked. A third argument to `mkfw.py` gives another one.
 - `mkfw.py` rejects an image linked at 0x08000000. So does the device.
 - The bootloader is built by `tools/build-boot.ps1` into `bootloader/build/boot.elf`.
 

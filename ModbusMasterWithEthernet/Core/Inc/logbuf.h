@@ -15,7 +15,10 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define LOGBUF_SIZE   1024u   /* RAM: the boot log alone is ~2-3 KB, its start is kept */
+/* In CCM (logbuf.c). The lines printed at boot wait here until DHCP has named
+ * the syslog server and ARP has found it, ~6 s after reset; right then the
+ * config and the slave list come in a burst. 1 KB lost 200-400 B of it. */
+#define LOGBUF_SIZE   2048u
 #define LOGBUF_MSG_MAX 256u   /* longest MQTT message (whole lines up to this) */
 
 void     logbuf_write(const char *s, uint16_t len);
