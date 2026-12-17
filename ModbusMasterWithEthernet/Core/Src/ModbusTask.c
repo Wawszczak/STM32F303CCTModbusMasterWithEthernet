@@ -50,6 +50,8 @@
 #define MODBUS_TASK_STACK   384u    /* words */
 #define MODBUS_TASK_PRIO    (tskIDLE_PRIORITY + 2u)
 
+static mb_stats_fn s_stats_fn;                   /* ModbusTask_OnStats() */
+
 /* RS-485 transceiver DE (Driver Enable) on PA12 = USART1_DE (AF7).
  * Assertion/deassertion times are in 1/16 bit (oversampling 16): 1 bit each. */
 #define MODBUS_DE_GPIO_Port GPIOA
@@ -378,6 +380,8 @@ static void modbus_task(void *arg) {
     const uint32_t report_s = cfg->stats_interval_s ? cfg->stats_interval_s : STATS_INTERVAL_DEFAULT_S;
     TickType_t report_at = xTaskGetTickCount() + pdMS_TO_TICKS(report_s * 1000u);
     uint32_t skipped_reported = 0, polls_reported = 0;
+    /* uptime in s, counted by report so it does not wrap with the tick count (49 days) */
+    uint32_t uptime_s = xTaskGetTickCount() / configTICK_RATE_HZ;
     /* diagnostics: what preceded a failure, and 10-second totals */
     TickType_t prev_end = xTaskGetTickCount();
     uint8_t prev_id = 0;
@@ -542,12 +546,15 @@ static void modbus_task(void *arg) {
 
         if ((int32_t)(xTaskGetTickCount() - report_at) >= 0) {
             report_at += pdMS_TO_TICKS(report_s * 1000u);
+            uptime_s += report_s;
             uint32_t polls = 0;
             unsigned silent = 0;
             for (uint8_t i = 0; i < sched.count; i++) {
                 polls += sched.polls[i];
                 if (sched_silent(&sched, i)) silent++;
             }
+            /* lowest free stack since boot: room left for longer frames */
+            const uint32_t stack_free = uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t);
             printf("[MB] Stats %lu s: %lu polls/s (ok %lu, timeout %lu, uart err %lu, bad %lu), slots missed %lu, "
                    "writes ok %lu failed %lu, silent lines %u, stack free %lu B\n",
                    (unsigned long)report_s,
@@ -555,8 +562,20 @@ static void modbus_task(void *arg) {
                    (unsigned long)n_timeout, (unsigned long)n_uart, (unsigned long)n_bad,
                    (unsigned long)(sched.skipped - skipped_reported),
                    (unsigned long)n_wr_ok, (unsigned long)n_wr_fail, silent,
-                   /* lowest free stack since boot: room left for longer frames */
-                   (unsigned long)(uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t)));
+                   (unsigned long)stack_free);
+            if (s_stats_fn) {
+                const DiagStats st = {
+                    .interval = report_s,
+                    .uptime = uptime_s,
+                    .polls = polls - polls_reported, .ok = n_ok, .timeout = n_timeout,
+                    .uart_err = n_uart, .bad = n_bad, .missed = sched.skipped - skipped_reported,
+                    .writes_ok = n_wr_ok, .writes_failed = n_wr_fail,
+                    .stack_free = stack_free, .heap_free = xPortGetFreeHeapSize(),
+                    .heap_min = xPortGetMinimumEverFreeHeapSize(),
+                    .lines = sched.count, .silent = (uint16_t)silent,
+                };
+                s_stats_fn(&st);
+            }
             n_ok = n_timeout = n_uart = n_bad = n_wr_ok = n_wr_fail = 0;
             if (sched.skipped != skipped_reported) {
                 printf("[MB] Bus overloaded: %lu polls/s done, %lu slots missed in %lu s -- lower the "
@@ -569,6 +588,8 @@ static void modbus_task(void *arg) {
         }
     }
 }
+
+void ModbusTask_OnStats(mb_stats_fn fn) { s_stats_fn = fn; }
 
 static StackType_t s_stack[MODBUS_TASK_STACK] CCM_BSS;
 static StaticTask_t s_tcb CCM_BSS;
