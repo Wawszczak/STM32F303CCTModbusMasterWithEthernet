@@ -244,3 +244,20 @@ int diag_format_info(char *out, size_t size, const uint8_t mac[6], const char *f
     put(&o, "}");
     return (int)o.pos;
 }
+
+int diag_format_stats(char *out, size_t size, const DiagStats *s)
+{
+    Out o = { out, size, 0 };
+    out[0] = '\0';
+    put(&o, "{\"interval\":%lu,\"uptime\":%lu,\"polls\":%lu,\"ok\":%lu,\"timeout\":%lu,"
+            "\"uart_err\":%lu,\"bad\":%lu,\"missed\":%lu,",
+        (unsigned long)s->interval, (unsigned long)s->uptime, (unsigned long)s->polls,
+        (unsigned long)s->ok, (unsigned long)s->timeout, (unsigned long)s->uart_err,
+        (unsigned long)s->bad, (unsigned long)s->missed);
+    put(&o, "\"writes_ok\":%lu,\"writes_failed\":%lu,\"lines\":%u,\"silent\":%u,"
+            "\"stack_free\":%lu,\"heap_free\":%lu,\"heap_min\":%lu}",
+        (unsigned long)s->writes_ok, (unsigned long)s->writes_failed, (unsigned)s->lines,
+        (unsigned)s->silent, (unsigned long)s->stack_free, (unsigned long)s->heap_free,
+        (unsigned long)s->heap_min);
+    return (int)o.pos;
+}

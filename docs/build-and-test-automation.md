@@ -515,6 +515,7 @@ Build: FLASH 162 116 B (61.8%), RAM 37 232 B (90.9%), CCMRAM 7 912 B.
 | `<prefix>/cmd/write` | `slave,fc,addr,value`, fc 5 (coil 0/1) or 6 (register 0–65535 or −32768..−1) | write of any register, also outside the config (e.g. setting the address and speed of a new module); one attempt without retries; reply on `reply/write` (`ok`, `exception` with code, `timeout`, `bad request`) |
 | `<prefix>/reply/read` | JSON | `{"req":"103,3,16,4","result":"ok","values":[0,0,0,0],"ms":7}`; other results: `timeout` (with the byte count), `exception` (with the code), `bad request` (with a description) |
 | `<prefix>/cmd/reboot` | exactly `reboot` | publishes `offline`, restarts, downloads the config from TFTP again |
+| `<prefix>/stats` | JSON, retained, QoS 1 (added 2026-12-17) | the bus report of the `[MB] Stats` log line, every `stats_interval_s`: `{"interval":60,"uptime":3600,"polls":3000,"ok":2998,"timeout":2,"uart_err":0,"bad":0,"missed":0,"writes_ok":1,"writes_failed":0,"lines":5,"silent":0,"stack_free":608,"heap_free":1120,"heap_min":912}`; counts are for the interval, `uptime` in s, `stack_free` the lowest free stack of the Modbus task since boot, `heap_*` the FreeRTOS heap now and its lowest (B). A report that comes while the previous one is not yet out is dropped. |
 | `<prefix>/log` | log lines | copy of the UART output with time since startup `[s.ms]`, QoS 0; **only with `mqtt_log=1`** (off by default since 12.12, see below) |
 
 - **Commands without retain:** a command replayed by the broker with retain is ignored.
@@ -632,7 +633,7 @@ STM32_Programmer_CLI -c port=SWD mode=UR -e all -w bootloader\build\boot.elf -v 
 2. Send `mosquitto_pub -t <prefix>/cmd/update -m <name>.fw`. Name: letters, digits, `.`, `_`, `-`, ending `.fw`, at most 47 characters.
 3. The reply arrives on `<prefix>/reply/update`, e.g. `{"file":"…","result":"ok","version":"…","bytes":…,"ms":…}` or `"result":"error"` with a reason. Possible reasons are a missing file on the TFTP server, a CRC error and an image linked at the wrong address.
 4. After `ok` the device reports the status `offline` and restarts. The bootloader installs the image in approx. 6 s, with the green LED blinking.
-5. After startup the log has the line `[BOOT] Firmware: <version>`. The version `not from an update (ST-LINK)` means an image flashed by some other means than an update.
+5. After startup the log has the line `[BOOT] Firmware: <version>` (since 2026-12-17 without the compile date, which was the time one file was compiled, not the build). The version `not from an update (ST-LINK)` means an image flashed by some other means than an update.
 
 **Operational safety:**
 - **Download:** the header is checked before anything is erased. The vectors are checked after the first 8 bytes of the image, the CRC after writing, by reading back from flash.

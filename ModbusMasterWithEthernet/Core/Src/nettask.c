@@ -192,6 +192,19 @@ static volatile bool gOnlinePending;            /* publish "online" (retained) *
 static volatile bool gInfoPending;              /* publish <prefix>/info (retained) */
 static volatile bool gGoingDown;                /* our own "offline" before a reboot is sent */
 static const char   *gCfgName;                  /* config file name for <prefix>/info */
+/* <prefix>/stats: filled by the Modbus task while !gStatsPending, published
+ * (retained) by the tcpip thread, which then clears the flag. A report that
+ * comes while the previous one is still waiting is dropped. */
+static DiagStats     gStats;
+static volatile bool gStatsPending;
+
+/* Modbus task: a bus report (every stats_interval_s). */
+static void stats_ready(const DiagStats *s) {
+    if (gStatsPending) return;
+    gStats = *s;
+    __DMB();                                     /* the copy is complete before the flag */
+    gStatsPending = true;
+}
 
 /* Modbus task: the diagnostic read is done. */
 static void read_done(const DiagRead *r, const char *result, uint16_t detail,
@@ -526,6 +539,16 @@ static __attribute__((noinline)) bool publish_info(void) {
                         (void *)UINTPTR_MAX) == ERR_OK;
 }
 
+/* <prefix>/stats, retained (diag.h). noinline: like publish_info. */
+static __attribute__((noinline)) bool publish_stats(void) {
+    char topic[MQTT_TOPIC_MAXLEN + 8];
+    char payload[DIAG_STATS_MAX];                /* tcpip thread stack; mqtt_publish copies it */
+    snprintf(topic, sizeof topic, "%s/stats", gConfig.mqtt_topic_prefix);
+    int n = diag_format_stats(payload, sizeof payload, &gStats);
+    return mqtt_publish(gMqtt, topic, payload, (u16_t)n, 1, 1, mqtt_pub_cb,
+                        (void *)UINTPTR_MAX) == ERR_OK;
+}
+
 /* Status and info first (once per connect), then the answer to a read (rare,
  * someone waits for it), then telemetry, then log. */
 static void publish_pending(void) {
@@ -535,6 +558,7 @@ static void publish_pending(void) {
                          (void *)UINTPTR_MAX) == ERR_OK)
             gOnlinePending = false;
         if (gInfoPending && publish_info()) gInfoPending = false;
+        if (gStatsPending && publish_stats()) gStatsPending = false;
         if (gReplyReady) {
             char topic[MQTT_TOPIC_MAXLEN + 16];
             diag_reply_topic(gConfig.mqtt_topic_prefix, gReplyName, topic, sizeof topic);
@@ -728,7 +752,7 @@ static void NetTask(void *arg) {
     ip_addr_t tftp_server;
     char tftp_server_str[16];
     fwu_log_bootloader();
-    printf("[BOOT] Firmware: %s (built " __DATE__ " " __TIME__ ")\r\n", fwu_version());
+    printf("[BOOT] Firmware: %s\r\n", fwu_version());
     const char *opt66 = dhcp_get_tftp_server();
     const char *src = (opt66 && ipaddr_aton(opt66, &tftp_server)) ? opt66 : NULL;
     if (src) {
@@ -849,6 +873,7 @@ static void NetTask(void *arg) {
         printf("[NET] tcpip_callbackmsg_new failed, resetting\r\n");
         NVIC_SystemReset();
     }
+    ModbusTask_OnStats(stats_ready);
     ModbusTask_Start(&gConfig);
 
     /* ---- Set up MQTT connect info from config ---- */

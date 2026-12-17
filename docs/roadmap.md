@@ -51,7 +51,9 @@ For bus commissioning, troubleshooting (e.g. module 108, which does not respond)
 
 openHAB is for the household. The administrator needs a separate tool.
 
-**Status 2026-12-12: done: syslog (default; server from the config or from DHCP option 7), `<prefix>/log` (optional, `mqtt_log=1`) and `<prefix>/cmd/reboot`** (section 5h). Statistics remain.
+**Status 2026-12-12: done: syslog (default; server from the config or from DHCP option 7), `<prefix>/log` (optional, `mqtt_log=1`) and `<prefix>/cmd/reboot`** (section 5h).
+
+**Status 2026-12-17: statistics done** as `<prefix>/stats` (JSON, retained, every `stats_interval_s`; section 5h): the numbers of the `[MB] Stats` log line plus uptime and the FreeRTOS heap. Totals for the bus, not per slave: per-slave failures stay in the log. Flash +592 B, RAM +64 B. Config reload without a restart remains.
 
 **On the device side:**
 - **Logs over the network:** syslog over UDP (RFC 5424, does not depend on the broker), optionally also `<prefix>/log`. A level filter and a small ring buffer are needed. Today logs are only on UART.
@@ -81,8 +83,7 @@ openHAB is for the household. The administrator needs a separate tool.
   - ~~remove home default values, e.g. `DEFAULT_TFTP_SERVER_IP`~~: done, the TFTP server comes only from DHCP option 66;
   - no vendor documentation in the repository.
 - **Security:**
-  - MQTT user and password in the config (today the broker has no authentication);
-  - note: the TFTP file stores them in plain text;
+  - ~~MQTT user and password in the config~~: dropped (decision of 2026-12-18). Without TLS the password travels in plain text twice, in the TFTP file and in the MQTT CONNECT, so it protects nothing; the gateways sit in their own VLAN instead. Worth revisiting only together with TLS, which does not fit in this MCU's RAM;
   - signed firmware;
   - diagnostic writes off by default.
 - **Versioning and distribution:**
@@ -133,7 +134,6 @@ Starting point: build 16d861e, flash 111.5 KB of the 124 KB slot (about 12 KB fr
      - `confirm[]` has 32 bits per line and lives in CCM (freed by item 7A), so the limit is the full 32 bits, no 24-bit variant.
      - The deadband does not apply to bit lines in telemetry either (the parser zeroes it as before).
      - Budget: flash +204 B, RAM −64 B, CCM +256 B.
-     - The manager (`docs/manager.md`, config validation) still assumes 1–8 for FC1/FC2 too; to change in the manager thread.
 4. **Types `float32` and `float32_swap`** in `slave=` lines (`config_parser.c`, `MbValueType` in `device_config.h`, formatting in `telemetry.c`). The Sinexel does not work, so this item is not urgent.
    - No `printf("%f")`: newlib-nano with `_printf_float` is 8–12 KB, and flash has about 12 KB free. Own formatting: 3 decimal places, no trailing zeros, `nan`, `inf`/`-inf`. For |x| ≥ 1e9, exponential notation (`1.235e12`). `TELEM_PAYLOAD_MAX` grows from 12 to 16 B.
    - Deadband for float: in value units, with decimal notation allowed in the config (`0.5`, `100`). Stored in the existing `uint16_t` field as bfloat16, i.e. the upper 16 bits of float32 (about 3 significant digits, same range as float). The field and the structure do not grow. Comparison `|cur − pub| ≥ deadband`. A change from or to NaN is always published.
@@ -222,6 +222,6 @@ Rationale for the order: 1 and 2 are cheap and needed before switching to prefix
 
 ## Open issues from F1 commissioning
 
-- MR-RO-4 module 108 does not respond (0 B). The firmware polls it every 10 s and will return to normal operation on its own after repair.
+- ~~MR-RO-4 module 108 does not respond (0 B).~~ Repaired (2026-12-18).
 - Retained topics from test configs (slaves 110–114, 129, 130) remain on the broker. They need to be cleared.
 - To do: a HIL scenario for the watchdog.

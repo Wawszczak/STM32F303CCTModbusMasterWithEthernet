@@ -48,6 +48,15 @@
  *                           {"mac":"02-2B-00-24-00-03","fw":"v1.3","ip":"10.0.0.7","cfg":"02-2B-00-24-00-03.cfg"}
  *                         fw: version from the .fw header, or "not from an
  *                         update (ST-LINK)".
+ *   <prefix>/stats        the bus report of the last stats_interval_s seconds
+ *                         (the "[MB] Stats" log line), every stats_interval_s, e.g.
+ *                           {"interval":60,"uptime":3600,"polls":3000,"ok":2998,
+ *                            "timeout":2,"uart_err":0,"bad":0,"missed":0,
+ *                            "writes_ok":1,"writes_failed":0,"lines":5,"silent":0,
+ *                            "stack_free":608,"heap_free":1120,"heap_min":912}
+ *                         counts are for the interval; uptime in s; stack_free:
+ *                         lowest free stack of the Modbus task since boot (B);
+ *                         heap: FreeRTOS heap free now / lowest since boot (B).
  *
  * The log (printf) goes to syslog and optionally <prefix>/log, see netlog.h.
  */
@@ -61,6 +70,7 @@
 #define DIAG_PAYLOAD_MAX  48u    /* longest accepted request payload (+1) */
 #define DIAG_REPLY_MAX   256u    /* longest answer: 64 coils as "0," plus the rest */
 #define DIAG_INFO_MAX    192u    /* <prefix>/info: 43 B version + 63 B file name + the rest */
+#define DIAG_STATS_MAX   308u    /* <prefix>/stats: every number at its largest is 306 B */
 
 typedef enum {
     DIAG_NONE = 0,     /* not <prefix>/cmd/... */
@@ -79,6 +89,13 @@ typedef struct {
     uint16_t address;
     uint16_t value;     /* writes: register value, or 0xFF00 / 0 for a coil */
 } DiagRead;
+
+/* One bus report (<prefix>/stats). Counts are for the last `interval` s. */
+typedef struct {
+    uint32_t interval, uptime, polls, ok, timeout, uart_err, bad, missed;
+    uint32_t writes_ok, writes_failed, stack_free, heap_free, heap_min;
+    uint16_t lines, silent;
+} DiagStats;
 
 /* Which command `topic` is. */
 DiagCmd     diag_topic(const char *prefix, const char *topic);
@@ -109,3 +126,5 @@ int diag_format_error(char *out, size_t size, const char *payload, uint16_t len,
  * ip or cfg is shown as '?'. Returns the length (always < size). */
 int diag_format_info(char *out, size_t size, const uint8_t mac[6], const char *fw,
                      const char *ip, const char *cfg);
+/* <prefix>/stats payload. Returns the length (always < size). */
+int diag_format_stats(char *out, size_t size, const DiagStats *s);
