@@ -119,3 +119,35 @@ def test_mqtt_info_topic_reaches_the_registry():
     m._on_message(None, None, msg("modbus/T1/info", "not json"))
     m._on_message(None, None, msg("other/info", '{"fw":"x"}'))
     assert got == [("02-00-00-00-00-01", {"fw": "6a22bcb"})]
+
+
+def test_registry_boot_line_without_build_date_and_stats_json(tmp_path):
+    tftp = tmp_path / "tftp"
+    tftp.mkdir()
+    r = Registry(tmp_path, tftp)
+    mac, host = "02-2B-00-24-00-03", "stm32-022B00240003"
+    now = dt.datetime.now().astimezone()
+    line = lambda msg: r.on_log(logs.Entry(now, "10.0.0.5", host, "modbus-gw", "info", msg))
+    r.on_tftp("10.0.0.5", f"{mac}.cfg", True)
+    line("[0.300] [BOOT] Firmware: a7338d6 (built Dec 15 2026 12:00:00)")
+    assert (r.get(mac).version, r.get(mac).built) == ("a7338d6", "Dec 15 2026 12:00:00")
+    line("[0.300] [BOOT] Firmware: 26-12-17.20-35")                    # newer firmware: no build date
+    assert (r.get(mac).version, r.get(mac).built) == ("26-12-17.20-35", "")
+    r.on_stats(mac, {"interval": 60, "uptime": 3600, "polls": 3000, "ok": 2998, "timeout": 2,
+                     "heap_free": 1120, "odd": "text", "flag": True})
+    assert r.get(mac).stats == {"interval": 60, "uptime": 3600, "polls": 3000, "ok": 2998, "timeout": 2,
+                                "heap_free": 1120}
+    r.on_stats(mac, {"uptime": 5})                                     # no interval: ignored
+    assert r.get(mac).stats["uptime"] == 3600
+    line("[0.006] [BOOT] RST: SFT")
+    assert r.get(mac).stats == {}
+
+
+def test_mqtt_stats_topic_reaches_the_registry():
+    from types import SimpleNamespace
+    from gwman.mqttc import Mqtt
+    got = []
+    m = Mqtt(lambda *a: None, lambda *a: None, lambda mac, d: got.append((mac, d)))
+    m.prefixes = {"modbus/T1": "02-00-00-00-00-01"}
+    m._on_message(None, None, SimpleNamespace(topic="modbus/T1/stats", payload=b'{"interval":60}'))
+    assert got == [("02-00-00-00-00-01", {"interval": 60})]

@@ -149,3 +149,14 @@ def test_stats_tail_and_health():
     assert busload.health(cfg, load, None).level == "unknown"
     one = cfgfile.parse("mqtt_broker=1.2.3.4\nslave=1,3,16,4\n")
     assert busload.health(one, busload.compute(one), clean).level == "ok"
+
+
+def test_stats_json_report():
+    d = {"interval": 60, "uptime": 3600, "polls": 3000, "ok": 2998, "timeout": 2, "uart_err": 0, "bad": 0,
+         "missed": 1, "writes_ok": 1, "writes_failed": 0, "lines": 5, "silent": 0}
+    m = busload.measured(d, "")
+    assert (m.period_s, m.polls_per_s, m.ok, m.failed, m.slots_missed, m.writes_ok, m.silent_lines) == \
+        (60, 50, 2998, 2, 1, 1, 0)
+    line = "60 s: 40 polls/s (ok 2400, timeout 0, uart err 0, bad 0), slots missed 0"
+    assert busload.measured({}, line).polls_per_s == 40           # older firmware: the log line
+    assert busload.measured(None, "") is None

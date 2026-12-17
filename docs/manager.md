@@ -76,6 +76,8 @@ which provides the parser and the limits.
 2. **Comparison with measurement:** from the log line `[MB] Stats <n> s: <x> polls/s (ok …, timeout …, …),
    slots missed …` the panel shows requests/s, timeouts and missed slots next to the model result.
    The model also computes the expected requests/s, so you can see whether the bus keeps up.
+   Newer firmware also publishes the report as retained JSON on `<prefix>/stats` (with uptime, free heap
+   and the Modbus task stack); the panel prefers it to the log line and shows uptime and memory on the gateway page.
 3. **Planning mode:** a draft on a copy of the configs, with no write to TFTP. A device (slave id with
    all its lines) is moved between buses, and the result for each bus
    is recomputed at once: %, number of lines, file size. A device has its own speed

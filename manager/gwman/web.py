@@ -46,7 +46,7 @@ class App:
         self.registry = Registry(opt.data, opt.tftp_dir)
         self.logs = logs.LogStore(opt.log_dir)
         self.auth = Auth(opt)
-        self.mqtt = Mqtt(self.registry.on_mqtt_status, self.registry.on_info)
+        self.mqtt = Mqtt(self.registry.on_mqtt_status, self.registry.on_info, self.registry.on_stats)
         self.plans = PlanStore(opt.data)
         self.updater = firmware.Updater(self.mqtt, self.registry)
         self.profiles = devtypes.load_profiles()
@@ -291,7 +291,7 @@ def create_app(opt: Options) -> FastAPI:
         rows = core.registry.all()
         cfgs = {g.mac: core.read_cfg(g.mac) for g, st in rows if st != "bare"}
         loads = {m: core.bus_load(m, c) if c else None for m, c in cfgs.items()}
-        measured = {g.mac: busload.parse_stats(g.bus_stats) for g, _ in rows}
+        measured = {g.mac: busload.measured(g.stats, g.bus_stats) for g, _ in rows}
         healths = {m: busload.health(c, loads.get(m), measured.get(m),
                                      len(core.registry.get(m).silent)) for m, c in cfgs.items()}
         prefixes = {m: core.prefix(m) for m in cfgs}
@@ -370,7 +370,7 @@ def create_app(opt: Options) -> FastAPI:
                     msg=request.query_params.get("msg", ""), err=request.query_params.get("err", ""),
                     cfg_errors=cfg.errors() if cfg else [], cfg_warnings=cfg.warnings(g.version or "") if cfg else [],
                     load=core.bus_load(g.mac, cfg) if cfg else None,
-                    measured=busload.parse_stats(g.bus_stats))
+                    measured=busload.measured(g.stats, g.bus_stats))
 
     @web.post("/gw/{mac}/response")
     async def gw_response(mac: str, slave: int = Form(...), ms: str = Form("")):
@@ -574,7 +574,7 @@ def create_app(opt: Options) -> FastAPI:
         for b in plan.buses:
             g = core.registry.get(b.mac) if b.mac else None
             if g:
-                measured[b.id] = busload.parse_stats(g.bus_stats)
+                measured[b.id] = busload.measured(g.stats, g.bus_stats)
         gws = [(g, st) for g, st in core.registry.all()]
         return page(request, "plan.html", plan=plan, rows=plan.evaluate(), measured=measured, gws=gws,
                     types={b.id: plan_meta(plan, b)[0] for b in plan.buses},

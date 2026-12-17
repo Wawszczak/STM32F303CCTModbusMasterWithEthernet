@@ -28,6 +28,9 @@
     <dt>Last reset</dt><dd>{{ g.reset_cause }}</dd>
     <dt>MQTT</dt><dd>{{ g.mqtt_status or '?' }}</dd>
     <dt>Bus</dt><dd>{{ g.bus_stats }}</dd>
+    {% if g.stats %}{% set st = g.stats %}{% set up = st.uptime or 0 %}
+    <dt>Uptime</dt><dd>{{ up // 86400 }} d {{ '%02d:%02d' % (up % 86400 // 3600, up % 3600 // 60) }} <span class="muted small">(report <span data-time="{{ g.stats_at }}">{{ g.stats_at }}</span>)</span></dd>
+    <dt>Memory</dt><dd>heap {{ st.heap_free }} B free, lowest {{ st.heap_min }} B; Modbus stack {{ st.stack_free }} B free at worst</dd>{% endif %}
     <dt>Last heard</dt><dd data-time="{{ g.last_seen }}">{{ g.last_seen }}</dd>
   </dl>
   <form method="post" action="{{ base }}/gw/{{ g.mac }}/name" class="row">
@@ -146,7 +149,7 @@
         ok {{ measured.ok }}, <span class="{{ 'lvl error' if measured.timeout else '' }}">timeout {{ measured.timeout }}</span>,
         uart err {{ measured.uart_err }}, bad {{ measured.bad }},
         <span class="{{ 'lvl error' if measured.slots_missed else '' }}">slots missed {{ measured.slots_missed }}</span>
-        {% else %}<span class="muted">no “[MB] Stats” line in the log yet</span>{% endif %}</td>
+        {% else %}<span class="muted">no bus report yet (<code>/stats</code> or “[MB] Stats” in the log)</span>{% endif %}</td>
     </tr></tbody>
   </table>
   <table class="list compact">

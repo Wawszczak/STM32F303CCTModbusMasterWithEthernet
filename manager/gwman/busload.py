@@ -165,6 +165,21 @@ def parse_stats(text: str) -> Measured | None:
     return r
 
 
+def from_json(d: dict | None) -> Measured | None:
+    """<prefix>/stats: {"interval", "polls", "ok", "timeout", "uart_err", "bad", "missed",
+    "writes_ok", "writes_failed", "silent", ...}; counts are for the last interval."""
+    if not d or not d.get("interval"):
+        return None
+    n = lambda k: int(d.get(k) or 0)
+    return Measured(n("interval"), n("polls") // n("interval"), n("ok"), n("timeout"), n("uart_err"),
+                    n("bad"), n("missed"), n("writes_ok"), n("writes_failed"), n("silent"))
+
+
+def measured(stats: dict | None, line: str) -> Measured | None:
+    """The JSON report when the gateway sends one, else the [MB] Stats log line."""
+    return from_json(stats) or parse_stats(line)
+
+
 @dataclass
 class Health:
     """The bus as it really runs, from the last Stats line; the model load beside it."""

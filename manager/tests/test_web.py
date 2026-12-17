@@ -122,6 +122,10 @@ def test_gateway_page_load_and_check(client):
     assert "48 polls/s" in page and "slots missed 7" in page
     assert "count 1-60" in page and "unknown key, ignored by the gateway: modbus_timout_ms" in page
     assert "89 %" in client.get("/").text
+    # newer firmware: the JSON report wins over the log line
+    client.core.registry.on_stats(MAC, {"interval": 60, "uptime": 90061, "polls": 1800, "ok": 1800, "heap_free": 1120, "heap_min": 912, "stack_free": 608})
+    page = client.get(f"/gw/{MAC}").text
+    assert "30 polls/s" in page and "1 d 01:01" in page and "lowest 912 B" in page and "stack 608 B" in page
     # a slower device: reply time set on the gateway page counts in the model
     client.post(f"/gw/{MAC}/response", data={"csrf": csrf(client), "slave": "1", "ms": "26"})
     assert client.core.settings.value.response_ms == {"modbus/T1:1": 26.0}

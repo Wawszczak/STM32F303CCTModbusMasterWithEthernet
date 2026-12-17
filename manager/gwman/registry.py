@@ -28,7 +28,8 @@ IP_RE = re.compile(r"\[IP\] (\d+\.\d+\.\d+\.\d+)$")
 # the gateway's own word. A weaker source never replaces a stronger one.
 IP_RANK = {"": 0, "tftp": 1, "syslog": 2, "boot": 3}
 LINE_FACTS = [
-    (re.compile(r"\[BOOT\] Firmware: (.+?) \(built (.+)\)$"), ("version", "built")),
+    # firmware from 2026-12-17 on says just "Firmware: <version>"
+    (re.compile(r"\[BOOT\] Firmware: (.+?)(?: \(built (.+)\))?$"), ("version", "built")),
     (re.compile(r"\[BOOT\] RST: (.+)$"), ("reset_cause",)),
     (re.compile(r"\[MASK\] (\S+)$"), ("netmask",)),
     (re.compile(r"\[GW\] (\S+)$"), ("gateway",)),
@@ -60,6 +61,8 @@ class Gateway:
     gateway: str = ""
     tftp_server: str = ""
     bus_stats: str = ""
+    stats: dict = field(default_factory=dict)    # last <prefix>/stats (newer firmware)
+    stats_at: str = ""
     info_at: str = ""                  # last <prefix>/info: sent on every MQTT connect
     config_summary: str = ""
     mqtt_status: str = ""               # online / offline, from <prefix>/status
@@ -176,14 +179,14 @@ class Registry:
             elif am:
                 self._set(g, silent=[k for k in g.silent if k.split()[0] != am.group(1)])
             if up and body.startswith("[BOOT] RST"):
-                self._set(g, silent=[], bus_stats="")          # Stats of the run before do not count
+                self._set(g, silent=[], bus_stats="", stats={})  # Stats of the run before do not count
                 ms = int(up.group(1)) * 1000 + int(up.group(2))
                 self._set(g, booted_at=(e.received - dt.timedelta(milliseconds=ms))
                           .isoformat(timespec="seconds"))
             for rx, names in LINE_FACTS:
                 mm = rx.search(body)
                 if mm:
-                    self._set(g, **dict(zip(names, mm.groups())))
+                    self._set(g, **{k: v or "" for k, v in zip(names, mm.groups())})
 
     def on_info(self, mac: str, info: dict) -> None:
         """<prefix>/info (retained): {"mac", "fw", "ip", "cfg"} from the gateway itself."""
@@ -196,6 +199,17 @@ class Registry:
                 self._set(g, version=info["fw"][:64])
             if isinstance(info.get("ip"), str) and IP_RE.fullmatch("[IP] " + info["ip"]):
                 self._ip(g, info["ip"], "boot")
+
+    def on_stats(self, mac: str, d: dict) -> None:
+        """<prefix>/stats (retained): the bus report as JSON; whole numbers only are kept."""
+        with self._lock:
+            g = self.gw.get(mac)
+            if not g:
+                return
+            keep = {k[:32]: v for k, v in d.items()
+                    if isinstance(v, int) and not isinstance(v, bool) and 0 <= v < 2**32}
+            if keep.get("interval"):
+                self._set(g, stats=keep, stats_at=now().isoformat(timespec="seconds"))
 
     def on_mqtt_status(self, mac: str, status: str) -> None:
         with self._lock:
