@@ -6,10 +6,10 @@ The device goes back into the automation cabinet. From now on, every access over
 
 ## Constraints that shape every goal
 
-- **Flash 256 KB, firmware 169 KB at -O0, 104 KB at -Os.** At -Os two copies of the application fit (see Goal 1). A flash page is 2 KB.
-- **RAM 40 KB, 95.4% used (after adding the log and diagnostics). CCM 8 KB, 96.6% used (no DMA).** Every new feature needs a RAM budget before implementation. TLS (mbedTLS: several tens of KB of RAM) is practically unrealistic on this processor.
+- **Flash 256 KB, firmware 169 KB at -O0, 104 KB at -Os.** At -Os two copies of the application fit (see Goal 1). A flash page is 2 KB. **2026-12-17:** the application slot is 124 KB; the image is 97.9 KB (77%) after crash codes replaced the assert texts (build-and-test-automation.md, section 5j).
+- **RAM 40 KB, 94.4% used (2026-12-17). CCM 8 KB, 96.6% used (no DMA).** Every new feature needs a RAM budget before implementation. Next step for RAM: measure the stacks of the tcpip and `net` tasks (4 KB each, sized without measuring) and the peak use of the lwIP pools, then trim them. TLS (mbedTLS: several tens of KB of RAM) is practically unrealistic on this processor.
 - **SP706 watchdog: PB5 must be toggled at intervals under 1.5 s**, also in the bootloader and during flash erase and write.
-- **The MQTT broker and TFTP have no authentication today.** Anyone on the IoT network can send a command. That is acceptable at home, but not in a product. With remote firmware update it is a real risk.
+- **The MQTT broker and TFTP have no authentication today.** Anyone on the IoT network can send a command. The gateways sit in their own VLAN; a password without TLS would travel in plain text anyway (Goal 4, decision of 2026-12-18).
 - **Configuration comes only from the TFTP file; nothing is hardcoded in the firmware.**
 
 ## Goal 1: remote firmware update

@@ -659,6 +659,33 @@ STM32_Programmer_CLI -c port=SWD mode=UR -e all -w bootloader\build\boot.elf -v 
 - No rollback to the previous version.
 - `system_stm32f3xx.c` and the linker script have changes outside the USER CODE blocks. Regenerating the project in CubeMX may overwrite them, and then the application will stop starting behind the bootloader. After every regeneration, check `VECT_TAB_OFFSET` and `ORIGIN` in the linker script.
 
+## 5j. Crash codes instead of texts (2026-12-17)
+
+Before, a fault, a FreeRTOS assert, a stack overflow or `Error_Handler()` wrote a text **only to the UART** and reset the board; on the network only `[BOOT] RST: SFT` was left. lwIP asserts went to syslog, but every one of them carried its message and the path of its source file in flash.
+
+**Now** (`crash.h`, `crash.c`, test `test_crash.c`):
+- The firmware writes a code and the address into RTC backup registers 1–4 (kept across a reset; the bootloader uses only register 0), prints one line on the UART and resets.
+- At the next start that line goes to syslog too:
+  `[BOOT] Crash E1 pc 0x0800A1C4 lr 0x08009F31 cfsr 0x00008200` (syslog severity warning).
+- lwIP asserts do not stop lwIP (as before) and print only `[LWIP] Assert at 0x08012345`.
+- The frame counters `[ETH] t=…ms RX#/TX#` are compiled in only with `-DETH_TRACE=1`; a failed send is still logged (`[ETH] TX#n … FAIL`).
+- Flash 115,120 → 97,868 B (−17.2 KB: rodata −11.5 KB of texts and file names, code −5.7 KB because the asserts no longer pass a text, line and file). RAM unchanged.
+
+| Code | What | Fields |
+|---|---|---|
+| E1 | HardFault | `pc` the instruction that faulted, `lr` its caller (roughly), `cfsr` = SCB->CFSR |
+| E2 | MemManage | as E1 |
+| E3 | BusFault | as E1 |
+| E4 | UsageFault | as E1 |
+| E5 | NMI | as E1 |
+| E6 | FreeRTOS `configASSERT` | `pc` the failing check |
+| E7 | Stack overflow (FreeRTOS) | `task` first 4 letters of the task's name (`net`, `tcpi`, `modb`, `EthR`, `IDLE`, `Tmr `, …) |
+| E8 | `Error_Handler()` (HAL init failed) | `pc` the call |
+
+CFSR bits worth knowing: 0 IACCVIOL, 1 DACCVIOL, 7 MMARVALID; 8 IBUSERR, 9 PRECISERR, 10 IMPRECISERR, 15 BFARVALID; 16 UNDEFINSTR, 17 INVSTATE, 18 INVPC, 19 NOCP, 24 UNALIGNED, 25 DIVBYZERO.
+
+**Which line of source an address is:** `python tools/where.py <ELF> 0x0800A1C4 0x08009F31`. The ELF must be the one of the version that printed the address, so keep the ELF of every image you install (`ModbusMasterWithEthernet/Debug/ModbusMasterWithEthernet.elf` after `tools/build.ps1`, next to the `.fw`).
+
 ## 6. Risks
 
 - **RAM**: 39 KB of 40 KB. Adding logs or buffers for tests may overflow memory, so test logs only in the `Debug` build.

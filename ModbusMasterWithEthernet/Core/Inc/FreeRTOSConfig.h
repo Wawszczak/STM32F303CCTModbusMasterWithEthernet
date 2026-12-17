@@ -136,8 +136,9 @@ See http://www.FreeRTOS.org/RTOS-Cortex-M3-M4.html. */
 /* Normal assert() semantics without relying on the provision of an assert.h
 header file. */
 /* USER CODE BEGIN 1 */
-void vAssertCalled(const char *pcFile, uint32_t ulLine);
-#define configASSERT( x ) if ((x) == 0) { vAssertCalled(__FILE__, (uint32_t)__LINE__); }
+/* crash.h E6: the address of the failing check, no file name (saves flash) */
+void vAssertCalled(void) __attribute__((noreturn));
+#define configASSERT( x ) if ((x) == 0) { vAssertCalled(); }
 /* USER CODE END 1 */
 
 #define configCHECK_FOR_STACK_OVERFLOW   2

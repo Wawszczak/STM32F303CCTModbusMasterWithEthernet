@@ -22,6 +22,7 @@
 #include "stm32f3xx_it.h"
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "crash.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -74,9 +75,7 @@ extern TIM_HandleTypeDef htim2;
 void NMI_Handler(void)
 {
   /* USER CODE BEGIN NonMaskableInt_IRQn 0 */
-  static const uint8_t msg[] = "\r\n[NMI] non-maskable interrupt (CSS?) — resetting\r\n";
-  HAL_UART_Transmit(&huart2, (uint8_t *)msg, sizeof(msg) - 1u, 2000);
-  NVIC_SystemReset();
+  CRASH_FAULT(CRASH_NMI);      /* record, "[CRASH] E<n> ..." on the UART, reset (crash.h) */
   /* USER CODE END NonMaskableInt_IRQn 0 */
   /* USER CODE BEGIN NonMaskableInt_IRQn 1 */
   while (1) {}
@@ -89,9 +88,7 @@ void NMI_Handler(void)
 void HardFault_Handler(void)
 {
   /* USER CODE BEGIN HardFault_IRQn 0 */
-  static const uint8_t msg[] = "\r\n[FAULT] HardFault — resetting\r\n";
-  HAL_UART_Transmit(&huart2, (uint8_t *)msg, sizeof(msg) - 1u, 2000);
-  NVIC_SystemReset();
+  CRASH_FAULT(CRASH_HARDFAULT);      /* record, "[CRASH] E<n> ..." on the UART, reset (crash.h) */
   /* USER CODE END HardFault_IRQn 0 */
   while (1) {}
 }
@@ -102,9 +99,7 @@ void HardFault_Handler(void)
 void MemManage_Handler(void)
 {
   /* USER CODE BEGIN MemoryManagement_IRQn 0 */
-  static const uint8_t msg[] = "\r\n[FAULT] MemManage — resetting\r\n";
-  HAL_UART_Transmit(&huart2, (uint8_t *)msg, sizeof(msg) - 1u, 2000);
-  NVIC_SystemReset();
+  CRASH_FAULT(CRASH_MEMMANAGE);      /* record, "[CRASH] E<n> ..." on the UART, reset (crash.h) */
   /* USER CODE END MemoryManagement_IRQn 0 */
   while (1) {}
 }
@@ -115,9 +110,7 @@ void MemManage_Handler(void)
 void BusFault_Handler(void)
 {
   /* USER CODE BEGIN BusFault_IRQn 0 */
-  static const uint8_t msg[] = "\r\n[FAULT] BusFault — resetting\r\n";
-  HAL_UART_Transmit(&huart2, (uint8_t *)msg, sizeof(msg) - 1u, 2000);
-  NVIC_SystemReset();
+  CRASH_FAULT(CRASH_BUSFAULT);      /* record, "[CRASH] E<n> ..." on the UART, reset (crash.h) */
   /* USER CODE END BusFault_IRQn 0 */
   while (1) {}
 }
@@ -128,9 +121,7 @@ void BusFault_Handler(void)
 void UsageFault_Handler(void)
 {
   /* USER CODE BEGIN UsageFault_IRQn 0 */
-  static const uint8_t msg[] = "\r\n[FAULT] UsageFault — resetting\r\n";
-  HAL_UART_Transmit(&huart2, (uint8_t *)msg, sizeof(msg) - 1u, 2000);
-  NVIC_SystemReset();
+  CRASH_FAULT(CRASH_USAGEFAULT);      /* record, "[CRASH] E<n> ..." on the UART, reset (crash.h) */
   /* USER CODE END UsageFault_IRQn 0 */
   while (1) {}
 }

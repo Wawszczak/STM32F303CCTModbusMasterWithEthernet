@@ -22,6 +22,7 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "crash.h"
 #include "logbuf.h"
 #include "nettask.h"
 #include "status_led.h"
@@ -170,6 +171,14 @@ int main(void)
         (csr & RCC_CSR_OBLRSTF)   ? " OBL"   : "");
     HAL_UART_Transmit(&huart2, (uint8_t *)rbuf, (uint16_t)rn, 1000);
     logbuf_write(rbuf + 2, (uint16_t)(rn - 2));   /* to syslog too, without the blank line */
+    /* what stopped the previous run, if it crashed (crash.h) */
+    rn = crash_take(rbuf, sizeof rbuf - 2u);
+    if (rn > 0) {
+      rbuf[rn++] = '\r';
+      rbuf[rn++] = '\n';
+      HAL_UART_Transmit(&huart2, (uint8_t *)rbuf, (uint16_t)rn, 1000);
+      logbuf_write(rbuf, (uint16_t)rn);
+    }
   }
   /* USER CODE END 2 */
 
@@ -545,25 +554,27 @@ static void MX_GPIO_Init(void)
 
 /* USER CODE BEGIN 4 */
 
-/* FreeRTOS assert hook — prints file+line via polling UART then resets.
- * HAL_UART_Transmit is safe here (polling, no RTOS dependency). */
-void vAssertCalled(const char *pcFile, uint32_t ulLine)
+/* FreeRTOS configASSERT (FreeRTOSConfig.h): E6 with the address of the failing
+ * check (crash.h). No file name or text: they cost flash in every assert. */
+__attribute__((noinline)) void vAssertCalled(void)
 {
-  char buf[80];
-  int n = snprintf(buf, sizeof(buf), "\r\n[ASSERT] %s:%lu\r\n", pcFile, (unsigned long)ulLine);
-  HAL_UART_Transmit(&huart2, (uint8_t *)buf, (uint16_t)n, 2000);
-  portDISABLE_INTERRUPTS();
-  for (;;) {}
+  crash_stop(CRASH_RTOS_ASSERT, ((uint32_t)__builtin_return_address(0) & ~1u) - 2u, 0u);
 }
 
-/* FreeRTOS stack overflow hook — called when configCHECK_FOR_STACK_OVERFLOW = 2 detects overflow. */
+/* lwIP asserts (cc.h): lwIP goes on, as before; only the address is printed,
+ * not the message and file name (they cost about 6 KB of flash). */
+__attribute__((noinline)) void lwip_assert_hit(void)
+{
+  printf("[LWIP] Assert at 0x%08lX\r\n", (unsigned long)(((uint32_t)__builtin_return_address(0) & ~1u) - 2u));
+}
+
+/* configCHECK_FOR_STACK_OVERFLOW = 2: E7 with the first 4 letters of the task's name. */
 void vApplicationStackOverflowHook(TaskHandle_t xTask, char *pcTaskName)
 {
   (void)xTask;
-  char buf[64];
-  int n = snprintf(buf, sizeof(buf), "\r\n[OVERFLOW] Task: %s\r\n", pcTaskName);
-  HAL_UART_Transmit(&huart2, (uint8_t *)buf, (uint16_t)n, 2000);
-  NVIC_SystemReset();
+  uint32_t name = 0;
+  for (unsigned i = 0; i < 4u && pcTaskName[i]; i++) name |= (uint32_t)(uint8_t)pcTaskName[i] << (8u * i);
+  crash_stop(CRASH_STACK_OVERFLOW, 0u, name);
 }
 
 void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
@@ -626,9 +637,8 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 void Error_Handler(void)
 {
   /* USER CODE BEGIN Error_Handler_Debug */
-  static const uint8_t err_msg[] = "\r\n[ERROR] Error_Handler called — resetting\r\n";
-  HAL_UART_Transmit(&huart2, (uint8_t *)err_msg, sizeof(err_msg) - 1u, 2000);
-  NVIC_SystemReset();
+  /* E8 with the address of the call (crash.h) */
+  crash_stop(CRASH_ERROR_HANDLER, ((uint32_t)__builtin_return_address(0) & ~1u) - 2u, 0u);
   while (1) {}
   /* USER CODE END Error_Handler_Debug */
 }
