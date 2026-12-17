@@ -79,8 +79,11 @@ typedef int sys_prot_t;
 
 #endif
 
-#define LWIP_PLATFORM_ASSERT(x) do {printf("Assertion \"%s\" failed at line %d in %s\n", \
-                                     x, __LINE__, __FILE__); } while(0)
+/* Only the address of the failed assert is printed (main.c, crash.h:
+ * tools/where.py turns it into file and line): the messages and file names
+ * of all lwIP asserts cost about 6 KB of flash. */
+void lwip_assert_hit(void);
+#define LWIP_PLATFORM_ASSERT(x) lwip_assert_hit()
 
 /* Define random number generator function */
 #define LWIP_RAND() ((u32_t)rand())

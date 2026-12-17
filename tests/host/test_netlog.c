@@ -26,7 +26,8 @@ static void severity(void)
 {
     const char *warn[] = { "TFTP fetch FAILED", "Config parse failed", "usart error",
                            "Slave 108 timeout (1 in a row)", "Bus overloaded", "3 bytes of log lost",
-                           "Command rejected", "Read dropped", "Halting." };
+                           "Command rejected", "Read dropped", "Halting.",
+                           "[BOOT] Crash E1 pc 0x08001234", "[LWIP] Assert at 0x08001234" };
     for (size_t i = 0; i < sizeof warn / sizeof warn[0]; i++)
         CHECK_EQ(netlog_severity(warn[i], (uint16_t)strlen(warn[i])), 4);
     const char *info[] = { "[MB] Stats 60 s: 30 polls/s (ok 300, timeout 4, uart err 0, bad 0), slots missed 0, writes ok 0 failed 0, silent lines 8", "Connected", "" };

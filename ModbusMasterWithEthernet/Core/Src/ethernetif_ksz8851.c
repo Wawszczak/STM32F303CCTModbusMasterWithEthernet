@@ -32,6 +32,12 @@ static void mac_from_uid(uint8_t mac[6])
 void ethernetif_get_mac(uint8_t mac[6]) { mac_from_uid(mac); }
 
 #define RX_TASK_STACK   1024
+
+/* 1: frame counters "[ETH] t=...ms RX#n / TX#n" on the UART (driver debugging;
+ * they never go to syslog, see netlog_skip). 0: only a failed send is logged. */
+#ifndef ETH_TRACE
+#define ETH_TRACE 0
+#endif
 #define RX_TASK_PRIO    osPriorityNormal
 
 static struct netif *s_netif;
@@ -70,10 +76,12 @@ static void rx_task(void *arg)
       // on the 115200 Bd UART; logging every frame capped RX at ~450 frames/s
       // and, above that, kept rx_task (prio 24) from ever blocking, starving
       // NetTask (3) and ModbusTask (2) -- see tests/host/netsim.c.
+#if ETH_TRACE
       static uint32_t rx_count = 0;
       if (rx_count < 5u || rx_count % 100u == 0u)
         printf("[ETH] t=%lums RX#%lu %d B\r\n", (unsigned long)osKernelGetTickCount(), (unsigned long)rx_count, len);
       rx_count++;
+#endif
 
       struct pbuf *p = pbuf_alloc(PBUF_RAW, (u16_t)len, PBUF_POOL);
       if (p == NULL) continue;
@@ -112,8 +120,12 @@ static err_t low_level_output(struct netif *netif, struct pbuf *p)
   bool ok = ksz_tx_frame((const uint8_t*)q->payload, (uint16_t)q->len);
   if (q != p) pbuf_free(q);
 
+#if ETH_TRACE
   if (tx_count < 5u || tx_count % 10u == 0u)
     printf("[ETH] t=%lums TX#%lu %u B %s\r\n", (unsigned long)osKernelGetTickCount(), (unsigned long)tx_count, (unsigned)p->tot_len, ok ? "ok" : "FAIL");
+#else
+  if (!ok) printf("[ETH] TX#%lu %u B FAIL\r\n", (unsigned long)tx_count, (unsigned)p->tot_len);
+#endif
   tx_count++;
 
   return ok ? ERR_OK : ERR_IF;

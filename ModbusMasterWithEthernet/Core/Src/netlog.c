@@ -27,7 +27,7 @@ uint8_t netlog_severity(const char *line, uint16_t len)
 {
     /* not "timeout" alone: lines that report a failing slave say "(<n> in a row)" */
     static const char *const bad[] = { "fail", "error", "in a row", "overloaded", "silent (",
-                                       "lost", "rejected", "dropped", "halting" };
+                                       "lost", "rejected", "dropped", "halting", "crash", "assert" };
     /* the statistics line counts failures ("failed 0") and a slave that
      * answers again reports its past failures: both are good news */
     if (has_word(line, len, "[mb] stats ") || has_word(line, len, "answering again")) return 6u;
