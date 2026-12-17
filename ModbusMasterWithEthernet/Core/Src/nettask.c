@@ -204,6 +204,7 @@ static void stats_ready(const DiagStats *s) {
     gStats = *s;
     __DMB();                                     /* the copy is complete before the flag */
     gStatsPending = true;
+    if (gPublishMsg) (void)tcpip_callbackmsg_trycallback(gPublishMsg);   /* else NetTask's loop posts it */
 }
 
 /* Modbus task: the diagnostic read is done. */
@@ -907,7 +908,7 @@ static void NetTask(void *arg) {
         bool log_ready = logbuf_has_line() &&
                          (gSyslogOn || (gConfig.mqtt_log && mqtt_connected));
         if ((mqtt_connected && (telem_has_pending() || gSubPending || gReplyReady ||
-                                gOnlinePending || gInfoPending)) || log_ready)
+                                gOnlinePending || gInfoPending || gStatsPending)) || log_ready)
             (void)tcpip_callbackmsg_trycallback(gPublishMsg);
 
         if (gUpdateRequested) {
