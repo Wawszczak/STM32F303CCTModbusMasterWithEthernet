@@ -60,7 +60,7 @@ extern IWDG_HandleTypeDef hiwdg;
 /* -------------------------------------------------------------------------- */
 /* Configuration                                                               */
 /* -------------------------------------------------------------------------- */
-#define NET_TASK_STACK          1024u
+#define NET_TASK_STACK          512u    /* words = 2 KB; peak use ~1050 B (2026-12-18) */
 #define NET_TASK_PRIO           (tskIDLE_PRIORITY + 3u)
 
 #define TFTP_FETCH_TIMEOUT_MS   5000u   /* per attempt */
@@ -490,7 +490,7 @@ static bool syslog_ready(void) {
 
 /* One datagram per line (RFC 5424). A line that finds no pbuf is lost. */
 static void syslog_send(const char *buf, uint16_t n) {
-    char frame[NETLOG_FRAME_MAX];                /* tcpip thread stack: 4 KB */
+    char frame[NETLOG_FRAME_MAX];                /* tcpip thread stack: 2.5 KB */
     uint16_t pos = 0, len;
     const char *line;
     while (pos < n) {

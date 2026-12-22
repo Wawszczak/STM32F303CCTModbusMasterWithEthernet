@@ -154,7 +154,7 @@ Bugs found by the tests and fixed (all **to be confirmed on hardware** in H3/H4)
 
 ### Network timing simulation (`tests/host/netsim.c`)
 
-Real code: the KSZ8851 driver (on a chip model), lwIP 2.1.2 from `Middlewares/` (with your changes in `dhcp.c`), the firmware's `dhcp_options.c` and `lwipopts.h` (PBUF_POOL_SIZE 6, TCPIP_MBOX_SIZE 8). Modelled: rx_task/low_level_output from `ethernetif_ksz8851.c`, the tcpip thread, FreeRTOS scheduling (rx_task, tcpip and defaultTask have priority 24, NetTask 3, ModbusTask 2).
+Real code: the KSZ8851 driver (on a chip model), lwIP 2.1.2 from `Middlewares/` (with your changes in `dhcp.c`), the firmware's `dhcp_options.c` and `lwipopts.h` (PBUF_POOL_SIZE 4, TCPIP_MBOX_SIZE 8). Modelled: rx_task/low_level_output from `ethernetif_ksz8851.c`, the tcpip thread, FreeRTOS scheduling (rx_task, tcpip and defaultTask have priority 24, NetTask 3, ModbusTask 2).
 
 Timing assumptions: SPI 4.5 MHz, 2 µs per CS window, RXQ 12 KB, IRQ latency 10 µs, rx_task poll every 10 ms, tcpip cost 30 µs + 20 ns/B per packet, one `printf` line 2.17 ms (115200 Bd).
 
@@ -686,8 +686,36 @@ CFSR bits worth knowing: 0 IACCVIOL, 1 DACCVIOL, 7 MMARVALID; 8 IBUSERR, 9 PRECI
 
 **Which line of source an address is:** `python tools/where.py <ELF> 0x0800A1C4 0x08009F31`. The ELF must be the one of the version that printed the address, so keep the ELF of every image you install (`ModbusMasterWithEthernet/Debug/ModbusMasterWithEthernet.elf` after `tools/build.ps1`, next to the `.fw`).
 
+## 5k. RAM sized from measurements, socket LEDs (2026-12-22)
+
+A diagnostic build (not in the repo) logged every 60 s the lowest free stack of every task and the peak use of the FreeRTOS heap, the lwIP heap and every lwIP pool. Measured on two gateways (46 and 5 lines): start, bursts of `cmd/read`, a firmware update, and the Ethernet cable pulled and plugged back.
+
+| What | Before | Now | Measured peak |
+|---|---|---|---|
+| `net` task stack | 4096 B | 2048 B | ~1050 B |
+| `tcpip_thread` stack | 4096 B | 2560 B | ~1300 B |
+| Timer task stack | 1024 B | 512 B | ~130 B |
+| `ksz_rx` stack | 1024 B | 1024 B | 516 B (link going up and down) |
+| FreeRTOS heap | 12 KB | 8.5 KB | lowest free 792 B (during an update), the same before and after |
+| PBUF_POOL | 6 | 4 | 2 |
+| lwIP heap (CCM) | 4 KB | 3 KB | 2376 B |
+| TCP_PCB / TCP_SEG / TCP_PCB_LISTEN | 5 / 16 / 8 | 3 / 8 / 1 | 2 / 2 / 0 |
+| IP fragmentation and reassembly | on | off | not used |
+
+The `net`, `tcpip_thread` and `ksz_rx` stacks are allocated from the FreeRTOS heap; the timer and idle task stacks are static. Change a stack and the heap together.
+
+**Socket LEDs:** the driver sets CGCR bit 9 (LEDSEL0) of the KSZ8851, so the LEDs work as with the device's original firmware: green = link, amber blinks on activity. The chip's default is green = link and activity, amber = 100 Mbit/s.
+
+## 5l. Receive one frame behind after some starts (fixed 2026-12-22)
+
+**Symptom:** after some starts a gateway answered pings 0.2-1 s late or not at all until the next reset, and `reply/read` came after 1-3 s or never. The mirror port capture showed the reply to ping N leaving 0.6 ms after ping N+1 arrived.
+
+**Cause:** the driver turned reception on before the 3 s auto-negotiation wait, and `ksz_init()` then cleared all interrupt flags. The KSZ8851 counts new frames into RXFCTR when RXIS is cleared, and the count covers only the frames since the previous clear. Frames that arrived during the wait (any broadcast) stayed in the queue uncounted, so the driver was that many frames behind from then on.
+
+**Fix:** reception (RXCR1 RXE) is turned on at the end of `ksz_init()`, after the clear. On the board, starts with packets sent during the wait: 3 of 3 bad before, 3 of 3 good after. The chip model in the host tests now counts the same way (`frames_during_link_wait_do_not_delay_later_ones`).
+
 ## 6. Risks
 
-- **RAM**: 39 KB of 40 KB. Adding logs or buffers for tests may overflow memory, so test logs only in the `Debug` build.
+- **RAM**: about 30 KB of 40 KB (39 KB before 2026-12-22, section 5k). Adding logs or buffers for tests may overflow memory, so test logs only in the `Debug` build.
 - **Shared USART2**: debug log and RS-485 on the same peripheral (reinit in `main.c`). Modbus is already on USART1, but it is worth confirming on the schematic.
 - **Windows permissions**: the DHCP server (port 67), Npcap and disabling the adapter need admin rights, so they have to be set up once.

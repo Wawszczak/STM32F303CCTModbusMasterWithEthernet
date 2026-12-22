@@ -331,6 +331,10 @@ bool ksz_hw_preinit(const uint8_t mac[6])
 
   configure_queues();
 
+  /* Socket LEDs: green = link, amber = activity (ksz8851.h) */
+  ksz_write_reg(KSZ_REG_CGCR, ksz_read_reg(KSZ_REG_CGCR) | KSZ_CGCR_LEDSEL0);
+  printf("[KSZ] CGCR=0x%04X\r\n", ksz_read_reg(KSZ_REG_CGCR));
+
   uint16_t p1cr_default = ksz_read_reg(KSZ_REG_P1CR);
   printf("[KSZ] P1CR default=0x%04X\r\n", p1cr_default);
   ksz_write_reg(KSZ_REG_P1CR, p1cr_default | KSZ_P1CR_AUTO_NEG_RESTART);
@@ -343,7 +347,7 @@ bool ksz_hw_preinit(const uint8_t mac[6])
   ksz_write_reg(KSZ_REG_ISR, KSZ_INT_ALL_CLEAR);
 
   ksz_write_reg(KSZ_REG_TXCR,  ksz_read_reg(KSZ_REG_TXCR)  | KSZ_TXCR_TXE);
-  ksz_write_reg(KSZ_REG_RXCR1, ksz_read_reg(KSZ_REG_RXCR1) | KSZ_RXCR1_RXE);
+  /* RX stays off until ksz_init(): see there */
 
   /* Wait 3 s for auto-neg.
    * Use vTaskDelay (FreeRTOS SysTick) instead of HAL_Delay (TIM2) — the
@@ -398,6 +402,14 @@ bool ksz_init(ksz_link_state_cb_t linkcb, const uint8_t mac[6])
   ksz_write_reg(KSZ_REG_IER,
       KSZ_INT_LINK_CHANGE | KSZ_INT_RX_DONE | KSZ_INT_TX_DONE |
       KSZ_INT_RX_STOPPED  | KSZ_INT_TX_STOPPED | KSZ_INT_SPI_ERR);
+
+  /* Receive only from here on, after the ISR clear above. Clearing RXIS is
+   * what makes the chip count the new frames into RXFCTR; frames received
+   * during the auto-neg wait and cleared without reading that count stayed in
+   * the queue, and every later frame was delivered only when the next one
+   * arrived: pings 260 ms late or lost until the next reset, depending on
+   * whether a broadcast happened to fall into those 3 s. */
+  ksz_write_reg(KSZ_REG_RXCR1, ksz_read_reg(KSZ_REG_RXCR1) | KSZ_RXCR1_RXE);
 
   HAL_NVIC_EnableIRQ(EXTI0_IRQn);
   return true;

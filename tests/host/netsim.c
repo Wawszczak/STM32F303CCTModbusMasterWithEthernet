@@ -6,7 +6,7 @@
  *   - Core/Src/ksz8851.c      (driver, against the KSZ8851 model in ksz_mock.c)
  *   - lwIP 2.1.2 from Middlewares/ incl. the project's dhcp.c changes
  *   - Core/Src/dhcp_options.c (option 66/67 hook)
- *   - the firmware's lwipopts.h (PBUF_POOL_SIZE 6, TCPIP_MBOX_SIZE 8, ...)
+ *   - the firmware's lwipopts.h (PBUF_POOL_SIZE 4, TCPIP_MBOX_SIZE 8, ...)
  * Emulated (kept as close as possible to the firmware, see comments):
  *   - rx_task + low_level_output from Core/Src/ethernetif_ksz8851.c
  *   - the tcpip thread (mbox of TCPIP_MBOX_SIZE, per-packet CPU cost)

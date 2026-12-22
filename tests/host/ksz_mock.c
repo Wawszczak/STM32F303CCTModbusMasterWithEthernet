@@ -17,6 +17,7 @@
 #define R_RXFHBCR 0x7E
 #define R_ISR    0x92
 #define R_RXFCTR 0x9C
+#define R_RXCR1  0x74
 #define R_CIDER  0xC0
 #define R_P1SR   0xF8
 
@@ -50,6 +51,7 @@ static uint16_t regs[128];                 /* index = reg / 2 */
 static MockRxFrame rxq[MOCK_MAX_FRAMES];
 static int      rxq_n;
 static uint8_t  rxfctr_latched;
+static uint32_t rx_new;                    /* frames since RXIS was last cleared */
 static uint32_t rx_bytes_read;             /* FIFO bytes read in this START window */
 static uint8_t  txbuf[MOCK_FRAME_MAX + 8];
 static uint32_t txbuf_n;
@@ -75,7 +77,7 @@ void mock_reset(void)
 {
     memset(regs, 0, sizeof regs);
     memset(&mock_stats, 0, sizeof mock_stats);
-    rxq_n = 0; rxfctr_latched = 0; rx_bytes_read = 0; rxq_bytes = 0;
+    rxq_n = 0; rxfctr_latched = 0; rx_new = 0; rx_bytes_read = 0; rxq_bytes = 0;
     txbuf_n = 0; mock_tx_count = 0; dma_fail_next = 0;
     cs_low = 0; xfer = X_NONE;
     reg_reads = 0;
@@ -95,6 +97,7 @@ void mock_dma_fail_next(void)              { dma_fail_next = 1; }
 
 int mock_inject_rx(const uint8_t *payload, uint16_t len, uint16_t status)
 {
+    if (!(regs[R_RXCR1 / 2] & 0x0001u)) return 0;   /* RXE off: the MAC takes nothing */
     uint32_t need = frame_space((uint16_t)(len + 4));
     if (rxq_n >= MOCK_MAX_FRAMES || rxq_bytes + need > mock_rxq_capacity) {
         mock_stats.rx_overflow++;
@@ -108,6 +111,7 @@ int mock_inject_rx(const uint8_t *payload, uint16_t len, uint16_t status)
     f->bytecount = (uint16_t)(len + 4);
     memcpy(f->data, payload, len);
     memset(f->data + len, 0xCC, 4);       /* CRC bytes */
+    rx_new++;
     regs[R_ISR / 2] |= ISR_RXIS;          /* threshold = 1 frame */
     return 1;
 }
@@ -153,8 +157,13 @@ static void reg_write(uint16_t reg, uint16_t v)
 
     switch (reg) {
     case R_ISR:                                   /* write-1-to-clear */
-        if ((v & ISR_RXIS) && (old & ISR_RXIS))
-            rxfctr_latched = (uint8_t)rxq_n;
+        /* Measured on the chip (2026-12-22): the count covers the frames since
+         * the last clear, not the whole queue. Clear RXIS without reading the
+         * frames and the driver stays that many frames behind for good. */
+        if ((v & ISR_RXIS) && (old & ISR_RXIS)) {
+            rxfctr_latched = (uint8_t)rx_new;
+            rx_new = 0;
+        }
         regs[reg / 2] = (uint16_t)(old & ~v);
         return;
     case R_RXQCR: {
