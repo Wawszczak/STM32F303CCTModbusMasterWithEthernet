@@ -58,6 +58,7 @@ extern SPI_HandleTypeDef hspi2;
 #define KSZ_REG_FCLWR                  0x00B0  // RX Flow Control Low Watermark
 #define KSZ_REG_FCHWR                  0x00B2  // RX Flow Control High Watermark
 #define KSZ_REG_CIDER                  0x00C0  // Chip ID
+#define KSZ_REG_CGCR                   0x00C6  // Chip Global Control (LED mode)
 #define KSZ_REG_GRR                    0x0026  // Global reset
 #define KSZ_REG_MARL                   0x0010
 #define KSZ_REG_MARM                   0x0012
@@ -125,6 +126,11 @@ extern SPI_HandleTypeDef hspi2;
 
 // ---- TXFDPR / RXFDPR ----
 #define KSZ_FDPR_AUTO_INC              0x4000  // Frame data pointer auto-increment
+
+// ---- CGCR bits (DS00002381C table 4-60) ----
+// LEDs of the Ethernet socket. 0 (chip default): LED0 link + activity, LED1 100 Mbit/s;
+// 1: LED0 (green) link, LED1 (amber) activity -- as the device's original firmware.
+#define KSZ_CGCR_LEDSEL0               0x0200
 
 // ---- P1CR bits (DS00002381C §3.5.2) ----
 #define KSZ_P1CR_AUTO_NEG_RESTART      0x2000  // Restart PHY auto-negotiation

@@ -60,6 +60,7 @@ static void check_protocol_clean(void)
 static void init_programs_registers_per_guide(void)
 {
     mock_reset();
+    mock_set_reg(KSZ_REG_CGCR, 0x0835);                    /* chip default */
     CHECK(ksz_hw_preinit(MAC));
     CHECK_EQ(mock_reg(KSZ_REG_MARH), 0x0219);
     CHECK_EQ(mock_reg(KSZ_REG_MARM), 0x002A);
@@ -67,6 +68,7 @@ static void init_programs_registers_per_guide(void)
     CHECK_EQ(mock_reg(KSZ_REG_IER), 0);                    /* armed later in ksz_init */
     CHECK(mock_reg(KSZ_REG_TXCR) & KSZ_TXCR_TXE);
     CHECK(mock_reg(KSZ_REG_RXCR1) & KSZ_RXCR1_RXE);
+    CHECK_EQ(mock_reg(KSZ_REG_CGCR), 0x0A35);              /* 0x0835 + LEDSEL0, rest untouched */
     uint16_t rxqcr = mock_reg(KSZ_REG_RXQCR);
     CHECK(rxqcr & KSZ_RXQCR_FRAME_INT);
     CHECK(rxqcr & KSZ_RXQCR_SDAUTO);     /* guide init 0x0230: RXQ auto-dequeue */

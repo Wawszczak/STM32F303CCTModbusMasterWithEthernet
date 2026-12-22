@@ -331,6 +331,10 @@ bool ksz_hw_preinit(const uint8_t mac[6])
 
   configure_queues();
 
+  /* Socket LEDs: green = link, amber = activity (ksz8851.h) */
+  ksz_write_reg(KSZ_REG_CGCR, ksz_read_reg(KSZ_REG_CGCR) | KSZ_CGCR_LEDSEL0);
+  printf("[KSZ] CGCR=0x%04X\r\n", ksz_read_reg(KSZ_REG_CGCR));
+
   uint16_t p1cr_default = ksz_read_reg(KSZ_REG_P1CR);
   printf("[KSZ] P1CR default=0x%04X\r\n", p1cr_default);
   ksz_write_reg(KSZ_REG_P1CR, p1cr_default | KSZ_P1CR_AUTO_NEG_RESTART);
