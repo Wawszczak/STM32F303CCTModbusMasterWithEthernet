@@ -706,6 +706,14 @@ The `net`, `tcpip_thread` and `ksz_rx` stacks are allocated from the FreeRTOS he
 
 **Socket LEDs:** the driver sets CGCR bit 9 (LEDSEL0) of the KSZ8851, so the LEDs work as with the device's original firmware: green = link, amber blinks on activity. The chip's default is green = link and activity, amber = 100 Mbit/s.
 
+## 5l. Receive one frame behind after some starts (fixed 2026-12-22)
+
+**Symptom:** after some starts a gateway answered pings 0.2-1 s late or not at all until the next reset, and `reply/read` came after 1-3 s or never. The mirror port capture showed the reply to ping N leaving 0.6 ms after ping N+1 arrived.
+
+**Cause:** the driver turned reception on before the 3 s auto-negotiation wait, and `ksz_init()` then cleared all interrupt flags. The KSZ8851 counts new frames into RXFCTR when RXIS is cleared, and the count covers only the frames since the previous clear. Frames that arrived during the wait (any broadcast) stayed in the queue uncounted, so the driver was that many frames behind from then on.
+
+**Fix:** reception (RXCR1 RXE) is turned on at the end of `ksz_init()`, after the clear. On the board, starts with packets sent during the wait: 3 of 3 bad before, 3 of 3 good after. The chip model in the host tests now counts the same way (`frames_during_link_wait_do_not_delay_later_ones`).
+
 ## 6. Risks
 
 - **RAM**: about 30 KB of 40 KB (39 KB before 2026-12-22, section 5k). Adding logs or buffers for tests may overflow memory, so test logs only in the `Debug` build.

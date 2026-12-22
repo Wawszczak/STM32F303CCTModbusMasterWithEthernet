@@ -67,7 +67,7 @@ static void init_programs_registers_per_guide(void)
     CHECK_EQ(mock_reg(KSZ_REG_MARL), 0x0001);
     CHECK_EQ(mock_reg(KSZ_REG_IER), 0);                    /* armed later in ksz_init */
     CHECK(mock_reg(KSZ_REG_TXCR) & KSZ_TXCR_TXE);
-    CHECK(mock_reg(KSZ_REG_RXCR1) & KSZ_RXCR1_RXE);
+    CHECK(!(mock_reg(KSZ_REG_RXCR1) & KSZ_RXCR1_RXE));     /* ksz_init turns RX on */
     CHECK_EQ(mock_reg(KSZ_REG_CGCR), 0x0A35);              /* 0x0835 + LEDSEL0, rest untouched */
     uint16_t rxqcr = mock_reg(KSZ_REG_RXQCR);
     CHECK(rxqcr & KSZ_RXQCR_FRAME_INT);
@@ -75,6 +75,27 @@ static void init_programs_registers_per_guide(void)
     CHECK(!(rxqcr & KSZ_RXQCR_TWOBYTE)); /* driver strips 8-byte header only */
     CHECK(ksz_init(NULL, MAC));
     CHECK_EQ(mock_reg(KSZ_REG_IER), 0xE000 | KSZ_INT_RX_STOPPED | KSZ_INT_TX_STOPPED | KSZ_INT_SPI_ERR);
+}
+
+/* Frames on the wire during the 3 s auto-negotiation wait used to stay in the
+ * queue uncounted: every later frame was then delivered only when the next
+ * one came (late or lost pings, seen on hardware 2026-12-22). */
+static void frames_during_link_wait_do_not_delay_later_ones(void)
+{
+    mock_reset();
+    CHECK(ksz_hw_preinit(MAC));
+    inject(60, 0x01, MOCK_RX_GOOD);
+    inject(60, 0x02, MOCK_RX_GOOD);
+    CHECK(ksz_init(NULL, MAC));
+    CHECK(mock_reg(KSZ_REG_RXCR1) & KSZ_RXCR1_RXE);
+    for (uint8_t seed = 0x31; seed < 0x35; seed++) {
+        uint8_t got[4] = {0};
+        inject(60, seed, MOCK_RX_GOOD);
+        CHECK_EQ(service(got, 4), 1);
+        CHECK_EQ(got[0], seed);
+        CHECK_EQ(mock_rxq_count(), 0);
+    }
+    check_protocol_clean();
 }
 
 static void single_frame_payload_without_crc(void)
@@ -248,7 +269,7 @@ static void spi_clock_boot_selftest(uint32_t board_max_hz, uint32_t expect_hz, u
     CHECK_EQ(mock_spi_hz, expect_hz);                      /* what the bus really runs at */
     CHECK_EQ(hspi2.Init.BaudRatePrescaler, expect_presc);
     CHECK_EQ(mock_reg(KSZ_REG_MARL), 0x0001);              /* self-test pattern replaced by the MAC */
-    CHECK(mock_reg(KSZ_REG_RXCR1) & KSZ_RXCR1_RXE);        /* init completed after the fallback */
+    CHECK(mock_reg(KSZ_REG_TXCR) & KSZ_TXCR_TXE);          /* init completed after the fallback */
 }
 
 static void spi_clock_raised_to_18mhz_on_good_board(void)
@@ -283,6 +304,7 @@ static void spi_errors_flagged_by_chip_are_counted_and_acked(void)
 int main(void)
 {
     RUN(init_programs_registers_per_guide);
+    RUN(frames_during_link_wait_do_not_delay_later_ones);
     RUN(single_frame_payload_without_crc);
     RUN(three_queued_frames_delivered_once_in_order);
     RUN(error_frames_released_good_ones_kept);
