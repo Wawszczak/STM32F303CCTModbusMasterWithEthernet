@@ -15,7 +15,7 @@
 // --- Memory and buffer settings ---
 // STM32F303CCT6 has 40 KB RAM; keep LwIP pools tight.
 #define MEM_ALIGNMENT                   4
-#define MEM_SIZE                        (4*1024)   // LwIP heap: 4 KB, in CCM-RAM (below)
+#define MEM_SIZE                        (3*1024)   // LwIP heap: 3 KB, in CCM-RAM (below); peak 2376 B (2026-12-18)
 /* The heap lives in CCM-RAM (nettask.c, lwip_ram_heap): only the CPU touches
  * it -- TX goes out by blocking SPI, RX DMA targets rx_task's own buffer. */
 #define LWIP_RAM_HEAP_POINTER           lwip_ram_heap
@@ -24,7 +24,7 @@
 extern unsigned char lwip_ram_heap[];
 #endif
 #define MEMP_NUM_PBUF                   8
-#define PBUF_POOL_SIZE                  6          // 6 × 1520 = 9120 bytes
+#define PBUF_POOL_SIZE                  4          // 4 × 1520 = 6080 bytes; peak 2 in use (2026-12-18)
 #define PBUF_POOL_BUFSIZE               1520
 
 /* Default MEMP_NUM_SYS_TIMEOUT == LWIP_NUM_SYS_TIMEOUT_INTERNAL, i.e. exactly
@@ -44,6 +44,13 @@ extern unsigned char lwip_ram_heap[];
 #define ARP_TABLE_SIZE                  10
 
 #define LWIP_TCP                        1
+/* One MQTT connection (+1 closing after a reconnect); no server. Peaks: 2 / 2 / 0 (2026-12-18) */
+#define MEMP_NUM_TCP_PCB                3
+#define MEMP_NUM_TCP_SEG                8          /* >= TCP_SND_QUEUELEN (8) */
+#define MEMP_NUM_TCP_PCB_LISTEN         1
+/* Nothing here sends or expects fragmented IP packets */
+#define IP_REASSEMBLY                   0
+#define IP_FRAG                         0
 #define LWIP_UDP                        1    // <-- Enable UDP for DHCP (and DNS if needed)
 #define LWIP_ICMP                       1    // Enable ICMP for PING
 #define LWIP_SNMP                       0
@@ -67,7 +74,7 @@ extern unsigned char lwip_ram_heap[];
 #define DEFAULT_TCP_RECVMBOX_SIZE       8
 #define DEFAULT_ACCEPTMBOX_SIZE         8
 
-#define TCPIP_THREAD_STACKSIZE          4096   /* bytes → 1024 words in CMSIS-OS2 */
+#define TCPIP_THREAD_STACKSIZE          2560   /* bytes; peak use ~1300 B (2026-12-18) */
 #define TCPIP_THREAD_PRIO               24
 #define DEFAULT_THREAD_STACKSIZE        2048
 
