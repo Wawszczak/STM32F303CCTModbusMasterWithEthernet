@@ -15,7 +15,9 @@ from __future__ import annotations
 import glob
 import os
 import re
+import struct
 import subprocess
+import zlib
 from dataclasses import dataclass
 
 UID_BASE = 0x1FFFF7AC          # STM32F3 96-bit unique ID
@@ -129,11 +131,11 @@ class StLink:
         return words[:count]
 
     def device_mac(self) -> str:
-        """MAC the firmware derives from the UID (ethernetif_ksz8851.c, mac_from_uid)."""
-        uid0, uid1 = self.read32(UID_BASE, 2)
-        return mac_from_uid(uid0, uid1)
+        """MAC the firmware derives from the UID (mac_uid.h, mac_from_uid)."""
+        return mac_from_uid(*self.read32(UID_BASE, 3))
 
 
-def mac_from_uid(uid0: int, uid1: int) -> str:
-    b = [0x02, uid0 & 0xFF, (uid0 >> 8) & 0xFF, (uid0 >> 16) & 0xFF, (uid0 >> 24) & 0xFF, uid1 & 0xFF]
+def mac_from_uid(uid0: int, uid1: int, uid2: int) -> str:
+    h = zlib.crc32(struct.pack("<3I", uid0, uid1, uid2))
+    b = [0x02, 0x4D, 0x42, (h >> 16) & 0xFF, (h >> 8) & 0xFF, h & 0xFF]
     return ":".join(f"{x:02x}" for x in b)

@@ -16,9 +16,11 @@ Usage:
   python flash_and_label.py --create-config  # also write /srv/tftp/<MAC>.cfg skeleton
 """
 
+import struct
 import subprocess
 import re
 import sys
+import zlib
 import argparse
 import os
 import glob
@@ -130,16 +132,10 @@ def build_firmware(clean_first=False):
     print("Build successful.")
 
 
-def uid_to_mac(uid0, uid1):
-    """Derive 6-byte MAC from STM32 UID — must match firmware mac_from_uid()."""
-    return [
-        0x02,                       # locally administered, unicast
-        (uid0 >>  0) & 0xFF,
-        (uid0 >>  8) & 0xFF,
-        (uid0 >> 16) & 0xFF,
-        (uid0 >> 24) & 0xFF,
-        (uid1 >>  0) & 0xFF,
-    ]
+def uid_to_mac(uid0, uid1, uid2):
+    """Derive 6-byte MAC from STM32 UID — must match firmware mac_from_uid() (mac_uid.h)."""
+    h = zlib.crc32(struct.pack("<3I", uid0, uid1, uid2))
+    return [0x02, 0x4D, 0x42, (h >> 16) & 0xFF, (h >> 8) & 0xFF, h & 0xFF]
 
 
 def flash_firmware(elf_path):
@@ -230,7 +226,7 @@ def main():
     uid0, uid1, uid2 = read_uid_words()
     print(f"UID: {uid0:08X} {uid1:08X} {uid2:08X}")
 
-    mac = uid_to_mac(uid0, uid1)
+    mac = uid_to_mac(uid0, uid1, uid2)
     mac_str = print_label(mac)
 
     if not args.no_flash:

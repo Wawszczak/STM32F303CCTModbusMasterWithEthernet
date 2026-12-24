@@ -9,6 +9,7 @@
 
 #include "ethernetif_ksz8851.h"
 #include "ksz8851.h"
+#include "mac_uid.h"
 #include "lwip/etharp.h"
 #include "netif/ethernet.h"
 #include "cmsis_os2.h"
@@ -17,19 +18,7 @@
 /* STM32F3xx unique device ID — 96 bits at fixed address, factory-programmed */
 #define STM32_UID_BASE  0x1FFFF7ACU
 
-static void mac_from_uid(uint8_t mac[6])
-{
-    uint32_t uid0 = *(volatile const uint32_t *) STM32_UID_BASE;
-    uint32_t uid1 = *(volatile const uint32_t *)(STM32_UID_BASE + 4U);
-    mac[0] = 0x02U;                        /* locally administered, unicast */
-    mac[1] = (uint8_t)(uid0 >>  0);
-    mac[2] = (uint8_t)(uid0 >>  8);
-    mac[3] = (uint8_t)(uid0 >> 16);
-    mac[4] = (uint8_t)(uid0 >> 24);
-    mac[5] = (uint8_t)(uid1 >>  0);
-}
-
-void ethernetif_get_mac(uint8_t mac[6]) { mac_from_uid(mac); }
+void ethernetif_get_mac(uint8_t mac[6]) { mac_from_uid((const uint8_t *)STM32_UID_BASE, mac); }
 
 #define RX_TASK_STACK   1024
 
@@ -136,7 +125,7 @@ err_t ethernetif_ksz8851_init(struct netif *netif)
   s_netif = netif;
 
   uint8_t mac[6];
-  mac_from_uid(mac);
+  ethernetif_get_mac(mac);
 
   netif->hwaddr_len = ETH_HWADDR_LEN;
   memcpy(netif->hwaddr, mac, 6);

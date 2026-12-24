@@ -50,7 +50,7 @@ Selected modules are compiled with the host `gcc` + the Unity framework (a singl
 | `dhcp_options.c` | options 66/67 (TFTP server/bootfile), 57 |
 | `Modbus.c` | CRC16, building FC03/FC06/FC16 frames, parsing replies and exceptions, timeouts |
 | `ksz8851.c` | **KSZ8851 register mock (RX queue model with RXQCR START/RELEASE)**: catches bugs of the "RELEASE after a good frame" class from commit `e853ce2` without hardware |
-| `mac_from_uid` | the same algorithm as in `flash_and_label.py` (consistent labels) |
+| `mac_from_uid` (`mac_uid.h`) | MAC = `02:4D:42` + 24 bits of the CRC-32 of the whole UID (since 2026-12-23; before: `02` + 5 UID bytes); the same in `flash_and_label.py` and `tools/hil` (`tools/test_mac_uid.py`) |
 
 On top of that, `cppcheck` on `Core/` and `.su` analysis (task stack vs `NET_TASK_STACK`).
 
