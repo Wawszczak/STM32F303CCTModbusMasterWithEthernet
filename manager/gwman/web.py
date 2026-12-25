@@ -553,9 +553,11 @@ def create_app(opt: Options) -> FastAPI:
     # -- bus plans -----------------------------------------------------------
     def plan_or_404(pid: str):
         try:
-            return core.plans.load(pid)
+            plan = core.plans.load(pid)
         except PlanError:
             raise HTTPException(404, "no such plan")
+        plan_follow_macs(plan)
+        return plan
 
     def back(pid: str, msg: str = "", err: str = ""):
         q = urlencode({k: v for k, v in (("msg", msg), ("err", err)) if v})
@@ -572,18 +574,54 @@ def create_app(opt: Options) -> FastAPI:
         s = core.settings.value
         plan.default_response_ms = s.default_response_ms
         for g, st in core.registry.all():
-            cfg = core.read_cfg(g.mac)
-            if st == "bare" or cfg is None:
-                continue
-            b = plan.add_bus(g.name or cfg.mqtt_topic_prefix or g.mac, cfg, g.mac)
-            for sl, ms in core.responses(cfg.mqtt_topic_prefix or core.prefix(g.mac)).items():
-                plan.response_ms[f"{b.id}:{sl}"] = ms
-            for sl, t in core.device_types(cfg.mqtt_topic_prefix or core.prefix(g.mac)).items():
-                plan.device_types[f"{b.id}:{sl}"] = t
-            for sl, n in core.device_names(cfg.mqtt_topic_prefix or core.prefix(g.mac)).items():
-                plan.device_names[f"{b.id}:{sl}"] = n
+            if st != "bare":
+                plan_bring(plan, g)
         core.plans.save(plan)
         return back(plan.id)
+
+    def plan_bring(plan, g):
+        """Copy a gateway's current config into the plan as a bus."""
+        cfg = core.read_cfg(g.mac)
+        if cfg is None:
+            return None
+        prefix = core.prefix(g.mac)
+        b = plan.add_bus(g.name or cfg.mqtt_topic_prefix or g.mac, cfg, g.mac)
+        for sl, ms in core.responses(prefix).items():
+            plan.response_ms[f"{b.id}:{sl}"] = ms
+        for sl, t in core.device_types(prefix).items():
+            plan.device_types[f"{b.id}:{sl}"] = t
+        for sl, n in core.device_names(prefix).items():
+            plan.device_names[f"{b.id}:{sl}"] = n
+        return b
+
+    def plan_missing(plan) -> list:
+        """Gateways with a config that came after the plan was made."""
+        macs = {b.mac for b in plan.buses}
+        prefixes = {b.config().mqtt_topic_prefix for b in plan.buses}
+        return [g for g, st in core.registry.all()
+                if st != "bare" and g.mac not in macs and core.prefix(g.mac) not in prefixes]
+
+    def plan_follow_macs(plan) -> None:
+        """A bus whose gateway lost its config file (new MAC, file renamed) goes to the
+        gateway that has the same topic prefix now."""
+        for b in plan.buses:
+            if b.mac and not core.registry.has_cfg(b.mac):
+                prefix = b.config().mqtt_topic_prefix
+                now = [g.mac for g, st in core.registry.all()
+                       if prefix and st != "bare" and core.prefix(g.mac) == prefix]
+                if len(now) == 1:
+                    b.mac = now[0]
+
+    @web.post("/plans/{pid}/bring")
+    async def plan_bring_gateway(pid: str, mac: str = Form(...)):
+        plan = plan_or_404(pid)
+        g = core.registry.get(mac)
+        if not g or g.mac not in {m.mac for m in plan_missing(plan)}:
+            return back(pid, err="that gateway has no config or is in the plan already")
+        b = plan_bring(plan, g)
+        plan.log.append(f"{b.name}: copied from gateway {g.mac}")
+        core.plans.save(plan)
+        return back(pid, msg=f"{b.name} added to the plan")
 
     @web.get("/plans/{pid}", response_class=HTMLResponse)
     async def plan_page(request: Request, pid: str, msg: str = "", err: str = ""):
@@ -595,6 +633,7 @@ def create_app(opt: Options) -> FastAPI:
                 measured[b.id] = busload.measured(g.stats, g.bus_stats)
         gws = [(g, st) for g, st in core.registry.all()]
         return page(request, "plan.html", plan=plan, rows=plan.evaluate(), measured=measured, gws=gws,
+                    missing=plan_missing(plan),
                     types={b.id: plan_meta(plan, b)[0] for b in plan.buses},
                     names={b.id: plan_meta(plan, b)[1] for b in plan.buses},
                     gw_names={g.mac: g.name or g.mac for g, _ in gws},

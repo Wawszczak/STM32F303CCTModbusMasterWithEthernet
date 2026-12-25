@@ -568,3 +568,24 @@ def test_mqtt_topics_follow_a_changed_mac(client):
     assert (reg.get(MAC).mqtt_status, reg.get(MAC_B).mqtt_status) == ("online", "")
     assert reg.get(MAC).version == "v9" and reg.get(MAC_B).version != "v9"
     m.client, m.connected = None, False
+
+
+def test_plan_brings_in_a_later_gateway_and_follows_a_new_mac(client):
+    core = client.core
+    configured(client, MAC, CFG_A, "T1")
+    token = csrf(client, "/plans")
+    url = client.post("/plans", data={"csrf": token, "name": "p"}, follow_redirects=False).headers["location"]
+    assert "not in this plan" not in client.get(url).text
+    configured(client, MAC_B, CFG_B, "T2")                          # came after the plan
+    assert "Add T2" in client.get(url).text
+    core.settings.save(device_names={"modbus/T2:20": "boiler"})
+    client.post(url + "/bring", data={"csrf": token, "mac": MAC_B})
+    page = client.get(url).text
+    assert 'id="bus-t2"' in page and "boiler" in page and "not in this plan" not in page
+    assert "already" in str(client.post(url + "/bring", data={"csrf": token, "mac": MAC_B}).url)
+    # T2 gets a new MAC, its file is renamed: the bus of the plan follows, no second T2
+    mac_c = "02-00-00-00-00-03"
+    configured(client, mac_c, CFG_B, "T2")
+    core.cfg_path(MAC_B).unlink()
+    page = client.get(url).text
+    assert f"/gw/{mac_c}" in page and f'/gw/{MAC_B}"' not in page and "not in this plan" not in page

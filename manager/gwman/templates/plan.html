@@ -13,6 +13,11 @@
 <p class="muted">Thresholds: up to {{ warn_pct|int }} % fine, {{ warn_pct|int }}–{{ error_pct|int }} % little headroom, over {{ error_pct|int }} % too much.
 Firmware limits: {{ max_lines }} slave lines{% if plan.size_limit %}, {{ plan.size_limit }} B of config{% endif %}.
 A device moves with all its lines, only between buses of the same speed and framing.</p>
+{% if missing %}<div class="note row">Gateways not in this plan (it is a copy made {{ plan.created[:10] }}):
+{% for g in missing %}<form method="post" action="{{ base }}/plans/{{ plan.id }}/bring" class="inline">
+  <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="mac" value="{{ g.mac }}">
+  <button>Add {{ g.name or g.mac }}</button></form>
+{% endfor %}</div>{% endif %}
 
 <div class="buses">
 {% for b, load, errors in rows %}
