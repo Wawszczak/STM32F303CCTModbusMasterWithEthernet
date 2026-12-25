@@ -67,7 +67,7 @@ const osThreadAttr_t defaultTask_attributes = {
   .priority = (osPriority_t) osPriorityNormal,
 };
 /* USER CODE BEGIN PV */
-volatile LedMode gLedMode = LED_BLINK;
+volatile LedMode gLedMode = LED_WAIT;
 
 /* USER CODE END PV */
 
@@ -613,8 +613,8 @@ void StartDefaultTask(void *argument)
       if (!sos) { sos = true; sos_start = HAL_GetTick(); }
       HAL_GPIO_WritePin(GreenLed_GPIO_Port, GreenLed_Pin,
                         led_sos_on(HAL_GetTick() - sos_start) ? GPIO_PIN_SET : GPIO_PIN_RESET);
-    } else if (tick % 5 == 0)
-      HAL_GPIO_TogglePin(GreenLed_GPIO_Port, GreenLed_Pin);  /* LED 500 ms */
+    } else if (tick % (led_toggle_ms(gLedMode) / 100u) == 0)
+      HAL_GPIO_TogglePin(GreenLed_GPIO_Port, GreenLed_Pin);  /* slow: ready for MQTT commands */
 
     osDelay(100);
     tick++;
