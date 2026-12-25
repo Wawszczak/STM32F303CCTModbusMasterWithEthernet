@@ -46,7 +46,7 @@ class App:
         self.registry = Registry(opt.data, opt.tftp_dir)
         self.logs = logs.LogStore(opt.log_dir)
         self.auth = Auth(opt)
-        self.mqtt = Mqtt(self.registry.on_mqtt_status, self.registry.on_info, self.registry.on_stats)
+        self.mqtt = Mqtt(self.registry.on_mqtt_status, self._on_info, self.registry.on_stats)
         self.plans = PlanStore(opt.data)
         self.updater = firmware.Updater(self.mqtt, self.registry)
         self.profiles = devtypes.load_profiles()
@@ -115,8 +115,25 @@ class App:
             return cfg.mqtt_topic_prefix
         return "stm32/" + mac.replace("-", "")          # the firmware's fallback
 
-    def refresh_prefixes(self) -> None:
-        self.mqtt.set_prefixes({self.prefix(g.mac): g.mac for g, st in self.registry.all() if st != "bare"})
+    def refresh_prefixes(self, owner: str = "") -> None:
+        """Whose topics are whose. Two config files may hold one prefix (a gateway with a new
+        MAC and the old file still there): the topics belong to `owner`, else to the gateway
+        heard last; the others have no MQTT status of their own."""
+        rows = sorted((g for g, st in self.registry.all() if st != "bare"),
+                      key=lambda g: (g.mac == owner, g.last_seen))
+        prefixes = {self.prefix(g.mac): g.mac for g in rows}
+        for g in rows:
+            if prefixes[self.prefix(g.mac)] != g.mac:
+                self.registry.on_mqtt_status(g.mac, "")
+        self.mqtt.set_prefixes(prefixes)
+
+    def _on_info(self, mac: str, info: dict) -> None:
+        """<prefix>/info names its sender: trust that over our guess from the config files."""
+        real = cfgfile.norm_mac(str(info.get("mac", "")))
+        if real and real != mac and self.registry.get(real) and self.prefix(real) == self.prefix(mac):
+            self.refresh_prefixes(owner=real)
+            mac = real
+        self.registry.on_info(mac, info)
 
     def start_mqtt(self) -> None:
         s = self.settings.value
@@ -530,6 +547,7 @@ def create_app(opt: Options) -> FastAPI:
     async def forget(mac: str):
         g = gateway_or_404(mac)
         core.registry.forget(g.mac)
+        core.refresh_prefixes()
         return RedirectResponse(B + "/", status_code=303)
 
     # -- bus plans -----------------------------------------------------------

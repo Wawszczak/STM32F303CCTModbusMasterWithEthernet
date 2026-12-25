@@ -538,3 +538,33 @@ def test_plan_device_types_and_edit(client):
     # named on the gateway page too
     client.post(f"/gw/{MAC}/type", data={"csrf": token, "slave": "1", "type": "mr-di-4", "name": "stairs"})
     assert client.core.device_names("modbus/T1") == {1: "stairs", 30: "hall switches"}
+
+
+def test_mqtt_topics_follow_a_changed_mac(client):
+    """New firmware, new MAC, the old config file left behind: two files, one prefix."""
+    from types import SimpleNamespace
+    core = client.core
+    configured(client, MAC, CFG_A, "T1")
+    reg, m = core.registry, core.mqtt
+    reg.get(MAC).last_seen = "2026-12-20T10:00:00+01:00"
+    core.refresh_prefixes()
+    msg = lambda t, p: m._on_message(None, None, SimpleNamespace(topic="modbus/T1/" + t, payload=p.encode()))
+    msg("status", "online")
+    assert reg.get(MAC).mqtt_status == "online"
+
+    configured(client, MAC_B, CFG_A, "T1 new")
+    reg.get(MAC_B).last_seen = "2026-12-24T21:00:00+01:00"
+    sent = []
+    m.client, m.connected = SimpleNamespace(subscribe=lambda t, qos: sent.append(t), unsubscribe=lambda t: None), True
+    m.subscribed = {f"modbus/T1/{t}" for t in ("status", "info", "stats", "reply/+")}
+    core.refresh_prefixes()
+    assert sorted(sent) == ["modbus/T1/info", "modbus/T1/stats", "modbus/T1/status"]   # retained ones again
+    msg("status", "online")
+    assert (reg.get(MAC).mqtt_status, reg.get(MAC_B).mqtt_status) == ("", "online")
+
+    # the guess was wrong: the sender names itself in <prefix>/info
+    msg("info", '{"mac": "%s", "fw": "v9"}' % MAC)
+    msg("status", "online")
+    assert (reg.get(MAC).mqtt_status, reg.get(MAC_B).mqtt_status) == ("online", "")
+    assert reg.get(MAC).version == "v9" and reg.get(MAC_B).version != "v9"
+    m.client, m.connected = None, False

@@ -78,6 +78,11 @@ class Mqtt:
     # -- gateways -------------------------------------------------------
     def set_prefixes(self, prefixes: dict[str, str]) -> None:
         with self._mu:
+            # a prefix that now belongs to another gateway: subscribe again, so that the
+            # broker repeats the retained status, info and stats for the new owner
+            for p, mac in prefixes.items():
+                if self.prefixes.get(p, mac) != mac:
+                    self.subscribed -= {f"{p}/status", f"{p}/info", f"{p}/stats"}
             self.prefixes = dict(prefixes)
         self._sync_subscriptions()
 
