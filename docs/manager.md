@@ -129,6 +129,9 @@ F2 29.4%) checked by hand outside the repo: the model gives exactly these number
   gives the `slave=` lines (MR-DI-4 inputs every 100 ms, MR-RO-4 states every 2 s, SDM-16RO outputs every 2 s),
   or one line typed by hand. Plus a ✕ button that removes a device and "Edit config"
   with the full text of the bus config (checked as if by the gateway). Everything goes into the plan's journal.
+- **Removing a gateway** (2026-12-25): the link at the bottom of its page takes it off the list and its
+  config off TFTP (kept beside as `<MAC>.cfg.removed`, which no gateway asks for). Refused while the
+  gateway is online, because it would start without a config next time.
 - **Gateways added later** (2026-12-25): a plan is a copy made when it was created. Gateways with a
   config that are not in it are listed at the top, each with an "Add" button. When a gateway's MAC
   changes and its config file is renamed, the plan's bus follows it by the topic prefix.

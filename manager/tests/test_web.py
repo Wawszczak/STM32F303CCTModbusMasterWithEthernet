@@ -589,3 +589,24 @@ def test_plan_brings_in_a_later_gateway_and_follows_a_new_mac(client):
     core.cfg_path(MAC_B).unlink()
     page = client.get(url).text
     assert f"/gw/{mac_c}" in page and f'/gw/{MAC_B}"' not in page and "not in this plan" not in page
+
+
+def test_remove_gateway_takes_its_config_off_tftp(client):
+    core = client.core
+    configured(client, MAC, CFG_A, "old T1")
+    configured(client, MAC_B, CFG_A, "T1")                          # the same board with its new MAC
+    token = csrf(client, f"/gw/{MAC}")
+    page = client.get(f"/gw/{MAC}").text
+    assert f"confirm('Remove this gateway and take {MAC}.cfg off TFTP?" in page.replace("&#39;", "'")
+    # online: refused, nothing changes
+    core.registry.on_mqtt_status(MAC_B, "online")
+    r = client.post(f"/gw/{MAC_B}/forget", data={"csrf": token})
+    assert "is online and needs its config" in r.text and core.cfg_path(MAC_B).exists()
+    # the old entry goes with its file
+    r = client.post(f"/gw/{MAC}/forget", data={"csrf": token})
+    assert f"kept as {MAC}.cfg.removed" in r.text
+    assert core.registry.get(MAC) is None and not core.cfg_path(MAC).exists()
+    assert core.opt.tftp_dir.joinpath(f"{MAC}.cfg.removed").read_bytes() == CFG_A.encode()
+    assert core.mqtt.prefixes == {"modbus/T1": MAC_B}
+    from gwman.registry import Registry
+    assert Registry(core.opt.data, core.opt.tftp_dir).get(MAC) is None      # not back after a restart

@@ -546,9 +546,18 @@ def create_app(opt: Options) -> FastAPI:
     @web.post("/gw/{mac}/forget")
     async def forget(mac: str):
         g = gateway_or_404(mac)
+        if g.state(core.registry.has_cfg(g.mac)) == "online":      # it would start bare next time
+            q = urlencode({"err": "this gateway is online and needs its config: disconnect it first"})
+            return RedirectResponse(f"{B}/gw/{g.mac}?{q}", status_code=303)
+        try:
+            kept = lines.retire(core.opt.tftp_dir, g.mac)
+        except OSError as ex:
+            q = urlencode({"err": f"cannot remove the config file: {ex.strerror}"})
+            return RedirectResponse(f"{B}/gw/{g.mac}?{q}", status_code=303)
         core.registry.forget(g.mac)
         core.refresh_prefixes()
-        return RedirectResponse(B + "/", status_code=303)
+        msg = f"{g.name or g.mac} removed" + (f"; its config is off TFTP, kept as {kept}" if kept else "")
+        return RedirectResponse(f"{B}/?{urlencode({'msg': msg})}", status_code=303)
 
     # -- bus plans -----------------------------------------------------------
     def plan_or_404(pid: str):

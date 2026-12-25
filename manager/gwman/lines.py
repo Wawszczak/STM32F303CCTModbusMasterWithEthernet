@@ -77,6 +77,18 @@ def copy(tftp_dir: Path, src: str, dst: str, overwrite: bool = False) -> str:
     return f"line {line} copied from {sp.stem} to {dp.stem}: both gateways now publish under it"
 
 
+def retire(tftp_dir: Path, mac: str) -> str:
+    """Take a config off TFTP: it stays beside as <MAC>.cfg.removed, which TFTP does not serve.
+    Returns the new file name, "" when there was no config."""
+    m = cfgfile.norm_mac(mac)
+    if not m:
+        raise LineError("bad MAC address")
+    p = tftp_dir / cfgfile.cfg_name(m)
+    if not p.is_file():
+        return ""
+    return p.replace(p.with_suffix(".cfg.removed")).name
+
+
 def install(tftp_dir: Path, mac: str, text: str, overwrite: bool = False) -> None:
     """Write a config (e.g. from a plan) as <MAC>.cfg."""
     m = cfgfile.norm_mac(mac)

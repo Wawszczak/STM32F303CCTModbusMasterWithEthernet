@@ -188,7 +188,10 @@
 </section>
 {% endif %}
 
-<form method="post" action="{{ base }}/gw/{{ g.mac }}/forget" class="danger" onsubmit="return confirm('Remove this gateway from the list? Its config file stays.')">
-  <input type="hidden" name="csrf" value="{{ csrf }}"><button class="link">Remove from the list</button>
+<form method="post" action="{{ base }}/gw/{{ g.mac }}/forget" class="danger" onsubmit="return confirm({{ ("'Remove this gateway and take " ~ g.mac ~ ".cfg off TFTP? A copy stays as " ~ g.mac ~ ".cfg.removed.'") if cfg_text else "'Remove this gateway from the list?'" }})">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  {% if state == 'online' %}<button class="link" disabled title="It is online and needs its config: disconnect it first">Remove the gateway and its config</button>
+  <span class="muted small">only when it is not online</span>
+  {% else %}<button class="link">{{ 'Remove the gateway and its config' if cfg_text else 'Remove from the list' }}</button>{% endif %}
 </form>
 {% endblock %}

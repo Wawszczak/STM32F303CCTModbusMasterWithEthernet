@@ -1,6 +1,7 @@
 {% extends "base.html" %}
 {% block title %}Dashboard{% endblock %}
 {% block body %}
+{% if request.query_params.get('msg') %}<p class="note">{{ request.query_params.get('msg') }}</p>{% endif %}
 {% if not rows %}
 <h1>Dashboard</h1>
 <p class="empty">No gateway yet. Point DHCP option 66 (TFTP server) at this machine and power a gateway on:
