@@ -1,5 +1,5 @@
 /*
- * Host tests for Core/Inc/status_led.h (SOS pattern of the status LED).
+ * Host tests for Core/Inc/status_led.h (patterns of the status LED).
  */
 #include "test.h"
 #include "status_led.h"
@@ -44,8 +44,16 @@ static void dark_after_the_signal(void)
     CHECK(!led_sos_on(0xFFFFFFFFu));
 }
 
+static void slow_only_when_ready(void)
+{
+    CHECK_EQ(LED_WAIT, 0);                                       /* the state after a reset */
+    CHECK_EQ(led_toggle_ms(LED_READY), 500);
+    CHECK_EQ(led_toggle_ms(LED_WAIT), 100);
+}
+
 int main(void)
 {
+    RUN(slow_only_when_ready);
     RUN(sos_three_times_with_3s_gaps);
     RUN(dot_is_200ms_dash_600ms);
     RUN(dark_after_the_signal);

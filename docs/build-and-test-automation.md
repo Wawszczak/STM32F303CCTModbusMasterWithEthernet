@@ -714,6 +714,22 @@ The `net`, `tcpip_thread` and `ksz_rx` stacks are allocated from the FreeRTOS he
 
 **Fix:** reception (RXCR1 RXE) is turned on at the end of `ksz_init()`, after the clear. On the board, starts with packets sent during the wait: 3 of 3 bad before, 3 of 3 good after. The chip model in the host tests now counts the same way (`frames_during_link_wait_do_not_delay_later_ones`).
 
+## 5m. MQTT state after a short link drop; status LED (2026-12-25)
+
+**Fault:** after a short link drop (cable, switch restart) a gateway logged `[MQTT] connect() -> -10` every 5 s. The firmware kept its own "MQTT connected" flag and cleared it when the link went down. The TCP connection survived the drop, so lwIP was still connected (-10 = ERR_ISCONN), the connect callback did not come again, and the flag stayed cleared until the connection closed or the gateway was reset. Meanwhile new values could be published late.
+
+**Fix:** the flag is gone; `mqtt_up()` in `nettask.c` asks the lwIP client. Checked on hardware with a real link drop (PHY auto-negotiation restarted, twice): 10 failed connects before, none after, and the MQTT connection stays.
+
+**Status LED** (`status_led.h`): shows whether the gateway takes MQTT commands.
+
+| Green status LED | Meaning |
+|---|---|
+| slow blink, toggles every 0.5 s | ready: link up, MQTT connected, the broker confirmed the subscription to `<prefix>/+/+/+/set` |
+| fast flicker, toggles every 0.1 s | not ready: starting, no link, no config or no broker |
+| `...---...` three times, then a reset | DHCP gave no TFTP server (option 66) |
+
+The LED does not show the state of the Modbus bus. A broker that vanishes without closing the connection is noticed within 90 s (MQTT keep-alive).
+
 ## 6. Risks
 
 - **RAM**: about 30 KB of 40 KB (39 KB before 2026-12-22, section 5k). Adding logs or buffers for tests may overflow memory, so test logs only in the `Debug` build.

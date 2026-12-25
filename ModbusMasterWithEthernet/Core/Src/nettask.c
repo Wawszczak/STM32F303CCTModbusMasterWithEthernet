@@ -97,11 +97,16 @@ static bool               gMqttConnecting;
 static struct mqtt_connect_client_info_t gMqttCi;
 
 #define EVT_DHCP_BOUND   (1U << 1)
-#define EVT_MQTT_CONN    (1U << 2)
 
 /* -------------------------------------------------------------------------- */
 /* Internal helpers                                                            */
 /* -------------------------------------------------------------------------- */
+
+/* The only source of truth for "MQTT is connected". A flag of our own, cleared
+ * on link loss, got out of step: the TCP connection survives a short link drop,
+ * so mqtt_conn_cb never came to set it again and connect() returned ERR_ISCONN
+ * (-10) every 5 s (seen on a gateway 2026-12-25). Reads one byte: safe in any task. */
+static bool mqtt_up(void) { return gMqtt && mqtt_client_is_connected(gMqtt); }
 static void print_ip(const char *tag, const ip_addr_t *ip) {
     printf("[%s] %s\r\n", tag, ipaddr_ntoa(ip));
 }
@@ -131,7 +136,7 @@ static void link_status_cb(struct netif *netif) {
     } else {
         printf("[NET] Link DOWN\r\n");
         netif_set_down(netif);
-        xEventGroupClearBits(gNetEvents, EVT_DHCP_BOUND | EVT_MQTT_CONN);
+        xEventGroupClearBits(gNetEvents, EVT_DHCP_BOUND);
     }
 }
 
@@ -157,6 +162,8 @@ static char      gCmdTopic[TELEM_TOPIC_MAX];
 static char      gCmdPayload[CMD_PAYLOAD_MAX];
 static u16_t     gCmdLen;
 static bool      gSubPending;
+static volatile bool gCmdSubscribed;            /* the broker confirmed .../+/+/+/set: status LED */
+static char      gCmdFilter[TELEM_TOPIC_MAX];
 
 /* Administrator commands <prefix>/cmd/<name> (diag.h), same callbacks. */
 static DiagCmd   gAdm = DIAG_NONE;
@@ -391,18 +398,21 @@ static void mqtt_incoming_data_cb(void *arg, const u8_t *data, u16_t len, u8_t f
 }
 
 static void mqtt_sub_cb(void *arg, err_t result) {
-    if (result == ERR_OK) printf("[MQTT] Subscribed to %s\r\n", (const char *)arg);
+    if (result == ERR_OK) {
+        printf("[MQTT] Subscribed to %s\r\n", (const char *)arg);
+        if (arg == gCmdFilter) gCmdSubscribed = true;
+    }
     else { printf("[MQTT] Subscribe to %s failed (%d), retrying\r\n", (const char *)arg, result); gSubPending = true; }
 }
 
 /* QoS 1: the broker keeps commands for us across short TCP drops.
  * Subscribing again to a filter we already have is harmless. */
 static void subscribe_commands(void) {
-    static char filter[TELEM_TOPIC_MAX];
     static char admin[MQTT_TOPIC_MAXLEN + 16];
-    snprintf(filter, sizeof filter, "%s/+/+/+/set", gConfig.mqtt_topic_prefix);
+    gCmdSubscribed = false;
+    snprintf(gCmdFilter, sizeof gCmdFilter, "%s/+/+/+/set", gConfig.mqtt_topic_prefix);
     diag_filter(gConfig.mqtt_topic_prefix, admin, sizeof admin);
-    gSubPending = mqtt_subscribe(gMqtt, filter, 1, mqtt_sub_cb, filter) != ERR_OK ||
+    gSubPending = mqtt_subscribe(gMqtt, gCmdFilter, 1, mqtt_sub_cb, gCmdFilter) != ERR_OK ||
                   mqtt_subscribe(gMqtt, admin, 1, mqtt_sub_cb, admin) != ERR_OK ||
                   mqtt_subscribe(gMqtt, gStatusTopic, 1, mqtt_sub_cb, gStatusTopic) != ERR_OK;
 }
@@ -510,7 +520,7 @@ static void syslog_send(const char *buf, uint16_t n) {
  * for PUBACK). Syslog does not wait for MQTT: with syslog on, a chunk that
  * MQTT cannot take right now goes to syslog only. */
 static void publish_log(void) {
-    bool mqtt = gConfig.mqtt_log && gMqtt && mqtt_client_is_connected(gMqtt);
+    bool mqtt = gConfig.mqtt_log && mqtt_up();
     if (!gSyslogOn && !mqtt) return;             /* MQTT only and offline: keep the lines */
     if (gSyslogOn && !syslog_ready()) return;    /* lines wait for the ARP answer */
     char buf[LOGBUF_MSG_MAX];
@@ -553,7 +563,7 @@ static __attribute__((noinline)) bool publish_stats(void) {
 /* Status and info first (once per connect), then the answer to a read (rare,
  * someone waits for it), then telemetry, then log. */
 static void publish_pending(void) {
-    if (gMqtt && mqtt_client_is_connected(gMqtt)) {
+    if (mqtt_up()) {
         if (gOnlinePending && !gGoingDown &&
             mqtt_publish(gMqtt, gStatusTopic, "online", 6, 1, 1, mqtt_pub_cb,
                          (void *)UINTPTR_MAX) == ERR_OK)
@@ -581,7 +591,7 @@ static void do_announce_reboot(void *ctx) {
     (void)ctx;
     publish_log();
     gGoingDown = true;                           /* our own "offline" must not be answered */
-    if (!(gMqtt && mqtt_client_is_connected(gMqtt))) return;
+    if (!mqtt_up()) return;
     mqtt_publish(gMqtt, gStatusTopic, "offline", 7, 1, 1, mqtt_pub_cb, (void *)UINTPTR_MAX);
 }
 
@@ -601,7 +611,7 @@ static void mqtt_pub_cb(void *arg, err_t result) {
 
 static void do_publish_pending(void *ctx) {
     (void)ctx;
-    if (gSubPending && gMqtt && mqtt_client_is_connected(gMqtt)) subscribe_commands();
+    if (gSubPending && mqtt_up()) subscribe_commands();
     publish_pending();
 }
 
@@ -616,7 +626,6 @@ static void mqtt_conn_cb(mqtt_client_t *client, void *arg, mqtt_connection_statu
         mqtt_set_inpub_callback(client, mqtt_incoming_publish_cb,
                                 mqtt_incoming_data_cb, NULL);
         subscribe_commands();               /* before the publish burst takes every request slot */
-        xEventGroupSetBits(gNetEvents, EVT_MQTT_CONN);
         /* Availability for openHAB; the broker publishes "offline" (LWT) if we
          * vanish. Sent by publish_pending() below, ahead of the telemetry burst. */
         gOnlinePending = true;
@@ -625,7 +634,6 @@ static void mqtt_conn_cb(mqtt_client_t *client, void *arg, mqtt_connection_statu
         publish_pending();
     } else {
         printf("[MQTT] Disconnected (status %d)\r\n", status);
-        xEventGroupClearBits(gNetEvents, EVT_MQTT_CONN);
     }
 }
 
@@ -899,8 +907,9 @@ static void NetTask(void *arg) {
     TickType_t last_reconnect = xTaskGetTickCount();
 
     for (;;) {
-        EventBits_t bits = xEventGroupGetBits(gNetEvents);
-        bool mqtt_connected = (bits & EVT_MQTT_CONN) != 0;
+        bool link_up = netif_is_link_up(&gnetif);
+        bool mqtt_connected = link_up && mqtt_up();
+        gLedMode = mqtt_connected && gCmdSubscribed ? LED_READY : LED_WAIT;
 
         /* New Modbus values: publish them. PUBACKs keep the pipeline going on
          * their own (mqtt_pub_cb); this covers values that arrive while idle.
@@ -930,10 +939,9 @@ static void NetTask(void *arg) {
             NVIC_SystemReset();
         }
 
-        /* Reconnect if link is up but MQTT is disconnected */
-        if (!netif_is_link_up(&gnetif)) {
-            xEventGroupClearBits(gNetEvents, EVT_MQTT_CONN);
-        } else if (!mqtt_connected) {
+        /* Reconnect if link is up but MQTT is disconnected. A connection that
+         * did not survive the link loss is closed by lwIP (keep-alive, 90 s). */
+        if (link_up && !mqtt_connected) {
             TickType_t now = xTaskGetTickCount();
             if ((now - last_reconnect) > pdMS_TO_TICKS(MQTT_RECONNECT_MS)) {
                 last_reconnect = now;
