@@ -35,6 +35,7 @@
 #include "ccmram.h"
 #include "poll_sched.h"
 #include "mb_write.h"
+#include "mb_rx.h"
 #include "FreeRTOS.h"
 #include "task.h"
 #include "queue.h"
@@ -60,6 +61,8 @@ static mb_stats_fn s_stats_fn;                   /* ModbusTask_OnStats() */
 
 extern UART_HandleTypeDef huart1;
 
+_Static_assert(MB_UART_ERR_NOISE == HAL_UART_ERROR_NE, "mb_rx.h follows the HAL");
+
 #define MB_WRITE_QUEUE      8u      /* commands waiting for the bus */
 #define MB_WRITE_ATTEMPTS   3u
 
@@ -76,7 +79,9 @@ static TaskHandle_t      s_task;
 static volatile bool     s_pause_req; /* ModbusTask_Pause(): keep off the bus */
 static volatile bool     s_paused;    /* the task has seen it and is idle */
 static volatile uint16_t s_rx_size;   /* bytes delivered by the last RX event */
-static volatile uint8_t  s_rx_error;  /* USART error (overrun, framing, noise) */
+static volatile uint8_t  s_rx_error;  /* USART error that ends the reception (overrun, framing) */
+static volatile uint8_t  s_rx_noise;  /* noise flag seen in this reply; its CRC decides */
+static uint32_t          s_noisy;     /* transactions with the noise flag since boot */
 static uint8_t          *s_rx_buf;    /* armed by the TX-complete interrupt */
 static uint16_t          s_rx_len;
 static volatile uint8_t  s_rx_armed;
@@ -129,11 +134,18 @@ void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)
 void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
 {
     if (huart != &huart1 || s_task == NULL) return;
-    bus_mark_quiet_isr();
     s_err_code = huart->ErrorCode;
     s_err_after_us = (DWT->CYCCNT - s_txend_cyc) / (SystemCoreClock / 1000000u);
     s_err_bytes = s_rx_armed ? (uint32_t)(huart->RxXferSize - huart->RxXferCount) : 0xFFu;
     s_err_isr = huart->Instance->ISR;
+    if (mb_uart_noise_only(s_err_code)) {
+        /* the three samples of a bit differed and the majority was taken: the
+         * byte is stored and the HAL keeps receiving. The CRC tells whether
+         * the reply is good. */
+        s_rx_noise = 1u;
+        return;
+    }
+    bus_mark_quiet_isr();
     s_rx_error = 1u;
     BaseType_t woken = pdFALSE;
     vTaskNotifyGiveFromISR(s_task, &woken);
@@ -163,15 +175,14 @@ static void rx_flush(void)
 
 typedef enum { MB_OK, MB_TX_FAIL, MB_TIMEOUT, MB_UART_ERROR } MbResult;
 
-/* Send a request and collect the reply into rx (up to `expect` bytes).
- * Returns the byte count in *got. Ends early on a complete exception reply. */
-static MbResult transact(const uint8_t *tx, uint8_t tx_len, uint8_t *rx,
+static MbResult transact_frame(const uint8_t *tx, uint8_t tx_len, uint8_t *rx,
                          uint8_t expect, uint32_t timeout_ms, uint8_t *got)
 {
     *got = 0;
     HAL_UART_Abort(&huart1);
     rx_flush();
     s_rx_error = 0;
+    s_rx_noise = 0;
     s_rx_armed = 0;
     s_err_code = 0;
     s_rx_buf = rx;
@@ -210,6 +221,16 @@ static MbResult transact(const uint8_t *tx, uint8_t tx_len, uint8_t *rx,
             return MB_UART_ERROR;
     }
     return MB_OK;
+}
+
+/* Send a request and collect the reply into rx (up to `expect` bytes).
+ * Returns the byte count in *got. Ends early on a complete exception reply. */
+static MbResult transact(const uint8_t *tx, uint8_t tx_len, uint8_t *rx,
+                         uint8_t expect, uint32_t timeout_ms, uint8_t *got)
+{
+    MbResult r = transact_frame(tx, tx_len, rx, expect, timeout_ms, got);
+    if (s_rx_noise) s_noisy++;
+    return r;
 }
 
 /* ---- serial line from the TFTP config ---- */
@@ -367,6 +388,7 @@ static void modbus_task(void *arg) {
     static uint16_t  regs[MODBUS_MAX_REGS];
     static PollSched sched;                       /* RAM, not this stack */
     static uint16_t  fails[MODBUS_MAX_SLAVES];    /* consecutive failures per line */
+    static uint16_t  noisy[MODBUS_MAX_SLAVES];    /* good replies with noise per line */
 
     /* Silence between two requests: the configured gap, never below t3.5. */
     uint32_t gap_us = cfg->modbus_poll_delay_ms * 1000u;
@@ -379,7 +401,7 @@ static void modbus_task(void *arg) {
 
     const uint32_t report_s = cfg->stats_interval_s ? cfg->stats_interval_s : STATS_INTERVAL_DEFAULT_S;
     TickType_t report_at = xTaskGetTickCount() + pdMS_TO_TICKS(report_s * 1000u);
-    uint32_t skipped_reported = 0, polls_reported = 0;
+    uint32_t skipped_reported = 0, polls_reported = 0, noisy_reported = 0;
     /* uptime in s, counted by report so it does not wrap with the tick count (49 days) */
     uint32_t uptime_s = xTaskGetTickCount() / configTICK_RATE_HZ;
     /* diagnostics: what preceded a failure, and 10-second totals */
@@ -499,6 +521,10 @@ static void modbus_task(void *arg) {
                                                          : sl->reg_count;
                     telem_update(line, regs, n);   /* also publishes what was written */
                     n_ok++;
+                    /* good data over a poor signal: name the slave, not every time */
+                    if (s_rx_noise && noisy[line]++ % 1000u == 0u)
+                        printf("[MB] Slave %u: noise in a good reply (%u so far), check its wiring\n",
+                               sl->id, (unsigned)noisy[line]);
                 } else {
                     err = (pkt.exception_errors > 0u) ? "exception" : "bad reply";
                     n_bad++;
@@ -555,11 +581,12 @@ static void modbus_task(void *arg) {
             }
             /* lowest free stack since boot: room left for longer frames */
             const uint32_t stack_free = uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t);
-            printf("[MB] Stats %lu s: %lu polls/s (ok %lu, timeout %lu, uart err %lu, bad %lu), slots missed %lu, "
+            printf("[MB] Stats %lu s: %lu polls/s (ok %lu, timeout %lu, uart err %lu, bad %lu), noisy %lu, slots missed %lu, "
                    "writes ok %lu failed %lu, silent lines %u, stack free %lu B\n",
                    (unsigned long)report_s,
                    (unsigned long)((polls - polls_reported) / report_s), (unsigned long)n_ok,
                    (unsigned long)n_timeout, (unsigned long)n_uart, (unsigned long)n_bad,
+                   (unsigned long)(s_noisy - noisy_reported),
                    (unsigned long)(sched.skipped - skipped_reported),
                    (unsigned long)n_wr_ok, (unsigned long)n_wr_fail, silent,
                    (unsigned long)stack_free);
@@ -569,6 +596,7 @@ static void modbus_task(void *arg) {
                     .uptime = uptime_s,
                     .polls = polls - polls_reported, .ok = n_ok, .timeout = n_timeout,
                     .uart_err = n_uart, .bad = n_bad, .missed = sched.skipped - skipped_reported,
+                    .noisy = s_noisy - noisy_reported,
                     .writes_ok = n_wr_ok, .writes_failed = n_wr_fail,
                     .stack_free = stack_free, .heap_free = xPortGetFreeHeapSize(),
                     .heap_min = xPortGetMinimumEverFreeHeapSize(),
@@ -577,6 +605,7 @@ static void modbus_task(void *arg) {
                 s_stats_fn(&st);
             }
             n_ok = n_timeout = n_uart = n_bad = n_wr_ok = n_wr_fail = 0;
+            noisy_reported = s_noisy;
             if (sched.skipped != skipped_reported) {
                 printf("[MB] Bus overloaded: %lu polls/s done, %lu slots missed in %lu s -- lower the "
                        "rates, raise modbus_baud or shorten modbus_poll_delay_ms\n",

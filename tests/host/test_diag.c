@@ -213,11 +213,11 @@ static void stats_payload(void)
 {
     char out[DIAG_STATS_MAX];
     DiagStats s = { .interval = 60, .uptime = 3600, .polls = 3000, .ok = 2998, .timeout = 2,
-                    .uart_err = 0, .bad = 0, .missed = 0, .writes_ok = 1, .writes_failed = 0,
+                    .uart_err = 0, .bad = 0, .noisy = 7, .missed = 0, .writes_ok = 1, .writes_failed = 0,
                     .stack_free = 608, .heap_free = 1120, .heap_min = 912, .lines = 5, .silent = 0 };
     int n = diag_format_stats(out, sizeof out, &s);
     CHECK_STR(out, "{\"interval\":60,\"uptime\":3600,\"polls\":3000,\"ok\":2998,\"timeout\":2,"
-                   "\"uart_err\":0,\"bad\":0,\"missed\":0,\"writes_ok\":1,\"writes_failed\":0,"
+                   "\"uart_err\":0,\"bad\":0,\"noisy\":7,\"missed\":0,\"writes_ok\":1,\"writes_failed\":0,"
                    "\"lines\":5,\"silent\":0,\"stack_free\":608,\"heap_free\":1120,\"heap_min\":912}");
     CHECK_EQ(n, (int)strlen(out));
     /* every number at its largest still fits, whole */
