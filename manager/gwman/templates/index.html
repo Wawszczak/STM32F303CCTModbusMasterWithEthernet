@@ -51,7 +51,8 @@ it asks for its config file and shows up here.</p>
     {% if h.level != 'unknown' %}
     <div class="facts small"><span class="{{ 'lvl warn' if h.failed }}">{{ h.failed }} failed</span>
       <span class="{{ 'lvl error' if h.silent }}">{{ h.silent }} silent</span>
-      <span class="{{ 'lvl warn' if h.slots_missed }}">{{ h.slots_missed }} slots missed</span><span class="muted">/ {{ h.period_s }} s</span></div>
+      <span class="{{ 'lvl warn' if h.slots_missed }}">{{ h.slots_missed }} slots missed</span>
+      {% if h.noisy is not none %}<span class="{{ 'lvl warn' if h.noisy_pct >= noisy_warn }}" title="Transactions in which the receiver saw noise on the bus, good replies too. Many of them: check cable, termination and star wiring.">{{ h.noisy }} noisy</span>{% endif %}<span class="muted">/ {{ h.period_s }} s</span></div>
     {% endif %}
     {% set fill = h.real_pct if h.real_pct is not none else h.model_pct %}
     {% if fill is not none %}

@@ -23,9 +23,10 @@ from . import cfgfile
 
 DEFAULT_RESPONSE_MS = 6.0       # F&F MR-* and SDM-16RO, from cmd/read timings
 WARN_PCT, ERROR_PCT = 80.0, 90.0
+NOISY_WARN_PCT = 1.0            # transactions with the noise flag: a warning from here on
 STATS_RE = re.compile(
     r"(?P<period>\d+) s: (?P<polls>\d+) polls/s \(ok (?P<ok>\d+), timeout (?P<timeout>\d+), "
-    r"uart err (?P<uart>\d+), bad (?P<bad>\d+)\), slots missed (?P<missed>\d+)")
+    r"uart err (?P<uart>\d+), bad (?P<bad>\d+)\)(?:, noisy (?P<noisy>\d+))?, slots missed (?P<missed>\d+)")
 TAIL_RE = re.compile(r"^, writes ok (\d+) failed (\d+), silent lines (\d+)")
 
 
@@ -139,6 +140,12 @@ class Measured:
     writes_ok: int | None = None        # newer firmware only
     writes_failed: int | None = None
     silent_lines: int | None = None
+    noisy: int | None = None            # transactions with UART noise, good replies too; None: not reported
+
+    @property
+    def noisy_pct(self) -> float:
+        n = self.ok + self.failed
+        return min(100.0, 100.0 * (self.noisy or 0) / n) if n else 0.0
 
     @property
     def failed(self) -> int:
@@ -153,12 +160,13 @@ class Measured:
 def parse_stats(text: str) -> Measured | None:
     """'60 s: 50 polls/s (ok 3000, timeout 0, uart err 0, bad 0), slots missed 0,
     writes ok 0 failed 0, silent lines 0' (the [MB] Stats log line, ModbusTask.c;
-    older firmware stops after "slots missed")."""
+    older firmware stops after "slots missed", newer has ", noisy 0" before it)."""
     m = STATS_RE.search(text or "")
     if not m:
         return None
-    g = {k: int(v) for k, v in m.groupdict().items()}
-    r = Measured(g["period"], g["polls"], g["ok"], g["timeout"], g["uart"], g["bad"], g["missed"])
+    g = {k: int(v) for k, v in m.groupdict().items() if v is not None}
+    r = Measured(g["period"], g["polls"], g["ok"], g["timeout"], g["uart"], g["bad"], g["missed"],
+                 noisy=g.get("noisy"))
     t = TAIL_RE.search(text[m.end():])
     if t:
         r.writes_ok, r.writes_failed, r.silent_lines = (int(x) for x in t.groups())
@@ -167,12 +175,13 @@ def parse_stats(text: str) -> Measured | None:
 
 def from_json(d: dict | None) -> Measured | None:
     """<prefix>/stats: {"interval", "polls", "ok", "timeout", "uart_err", "bad", "missed",
-    "writes_ok", "writes_failed", "silent", ...}; counts are for the last interval."""
+    "writes_ok", "writes_failed", "silent", ...}, newer firmware also "noisy"; counts are for the last interval."""
     if not d or not d.get("interval"):
         return None
     n = lambda k: int(d.get(k) or 0)
     return Measured(n("interval"), n("polls") // n("interval"), n("ok"), n("timeout"), n("uart_err"),
-                    n("bad"), n("missed"), n("writes_ok"), n("writes_failed"), n("silent"))
+                    n("bad"), n("missed"), n("writes_ok"), n("writes_failed"), n("silent"),
+                    n("noisy") if "noisy" in d else None)
 
 
 def measured(stats: dict | None, line: str) -> Measured | None:
@@ -192,6 +201,8 @@ class Health:
     model_pct: float | None = None
     period_s: int = 0
     reasons: list[str] = field(default_factory=list)
+    noisy: int | None = None            # None: the firmware does not report it
+    noisy_pct: float = 0.0
 
 
 def health(cfg: cfgfile.GatewayConfig | None, load: BusLoad | None, m: Measured | None,
@@ -210,17 +221,21 @@ def health(cfg: cfgfile.GatewayConfig | None, load: BusLoad | None, m: Measured 
         tmo = cfg.modbus_timeout_ms or cfgfile.DEFAULT_TIMEOUT_MS
         fail_ms = 8 * char_ms + tmo + max(gap, 3.5 * char_ms, 1.75)
         real = (m.ok * ok_ms + m.failed * fail_ms) / (m.period_s * 1000.0) * 100.0
-    h = Health("ok", m.error_pct, m.failed, silent, m.slots_missed, real, model, m.period_s)
+    h = Health("ok", m.error_pct, m.failed, silent, m.slots_missed, real, model, m.period_s,
+               noisy=m.noisy, noisy_pct=m.noisy_pct)
+    noise = m.noisy_pct >= NOISY_WARN_PCT
     if silent:
         h.reasons.append(f"{silent} silent line{'s' if silent > 1 else ''} (no reply)")
     if m.failed:
         h.reasons.append(f"{m.failed} failed polls ({m.error_pct:.2g} %)")
+    if noise:
+        h.reasons.append(f"noise in {m.noisy} transactions ({m.noisy_pct:.2g} %), check the wiring")
     if m.slots_missed:
         h.reasons.append(f"{m.slots_missed} slots missed")
     if real is not None and real > WARN_PCT:
         h.reasons.append(f"bus really {real:.0f} % busy")
     if silent or m.error_pct >= 1.0 or (real or 0) > ERROR_PCT:
         h.level = "error"
-    elif m.failed or m.slots_missed or (real or 0) > WARN_PCT:
+    elif m.failed or noise or m.slots_missed or (real or 0) > WARN_PCT:
         h.level = "warn"
     return h

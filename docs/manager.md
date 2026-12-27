@@ -78,6 +78,9 @@ which provides the parser and the limits.
    The model also computes the expected requests/s, so you can see whether the bus keeps up.
    Newer firmware also publishes the report as retained JSON on `<prefix>/stats` (with uptime, free heap
    and the Modbus task stack); the panel prefers it to the log line and shows uptime and memory on the gateway page.
+   Firmware from 2026-12-27 on also counts `noisy`: transactions in which the receiver saw noise, good
+   replies too. The dashboard, the gateway page and the plan show it; from 1% of the transactions the
+   bus gets a warning to check its wiring. It does not count as a failed poll. Older firmware: not shown.
 3. **Planning mode:** a draft on a copy of the configs, with no write to TFTP. A device (slave id with
    all its lines) is moved between buses, and the result for each bus
    is recomputed at once: %, number of lines, file size. A device has its own speed

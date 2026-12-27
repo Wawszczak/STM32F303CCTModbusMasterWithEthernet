@@ -160,3 +160,19 @@ def test_stats_json_report():
     line = "60 s: 40 polls/s (ok 2400, timeout 0, uart err 0, bad 0), slots missed 0"
     assert busload.measured({}, line).polls_per_s == 40           # older firmware: the log line
     assert busload.measured(None, "") is None
+
+
+def test_noisy_transactions():
+    old = "60 s: 50 polls/s (ok 3000, timeout 0, uart err 0, bad 0), slots missed 4, writes ok 1 failed 2, silent lines 0"
+    new = old.replace("), slots", "), noisy 45, slots") + ", stack free 608 B"
+    assert busload.parse_stats(old).noisy is None
+    m = busload.parse_stats(new)
+    assert (m.noisy, m.slots_missed, m.writes_ok, m.writes_failed, m.silent_lines, m.failed) == (45, 4, 1, 2, 0, 0)
+    d = {"interval": 60, "polls": 3000, "ok": 3000}
+    assert busload.from_json(d).noisy is None                      # older firmware does not count it
+    assert busload.from_json(d | {"noisy": 0}).noisy == 0
+    cfg = cfgfile.parse("mqtt_broker=192.0.2.10\nslave=1,3,16,4\n")
+    h = lambda n: busload.health(cfg, busload.compute(cfg), busload.from_json(d | {"noisy": n}))
+    assert (h(29).level, h(29).noisy, h(29).reasons) == ("ok", 29, [])
+    assert h(30).level == "warn" and h(30).failed == 0 and "noise in 30 transactions (1 %)" in h(30).reasons[0]
+    assert busload.from_json({"interval": 60, "noisy": 3}).noisy_pct == 0.0     # no polls at all

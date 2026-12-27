@@ -347,6 +347,7 @@ def create_app(opt: Options) -> FastAPI:
         busiest = max(((h.real_pct if h.real_pct is not None else h.model_pct or 0, h, mac)
                        for mac, h in healths.items()), default=None, key=lambda x: x[0])
         return page(request, "index.html", rows=rows, loads=loads, measured=measured, prefixes=prefixes,
+                    noisy_warn=busload.NOISY_WARN_PCT,
                     healths=healths, counts=counts, attention=attention, names=names,
                     events=[e.as_dict() for e in events],
                     total=dict(buses=len(hs), clean=sum(1 for h in known if h.level == "ok"),
@@ -387,7 +388,7 @@ def create_app(opt: Options) -> FastAPI:
                     msg=request.query_params.get("msg", ""), err=request.query_params.get("err", ""),
                     cfg_errors=cfg.errors() if cfg else [], cfg_warnings=cfg.warnings(g.version or "") if cfg else [],
                     load=core.bus_load(g.mac, cfg) if cfg else None,
-                    measured=busload.measured(g.stats, g.bus_stats))
+                    measured=busload.measured(g.stats, g.bus_stats), noisy_warn=busload.NOISY_WARN_PCT)
 
     @web.post("/gw/{mac}/response")
     async def gw_response(mac: str, slave: int = Form(...), ms: str = Form("")):

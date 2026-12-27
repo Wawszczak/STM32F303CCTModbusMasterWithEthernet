@@ -126,6 +126,11 @@ def test_gateway_page_load_and_check(client):
     client.core.registry.on_stats(MAC, {"interval": 60, "uptime": 90061, "polls": 1800, "ok": 1800, "heap_free": 1120, "heap_min": 912, "stack_free": 608})
     page = client.get(f"/gw/{MAC}").text
     assert "30 polls/s" in page and "1 d 01:01" in page and "lowest 912 B" in page and "stack 608 B" in page
+    assert "noisy" not in page and " noisy</span>" not in client.get("/").text     # not reported
+    client.core.registry.on_stats(MAC, {"interval": 60, "polls": 1800, "ok": 1800, "noisy": 90})
+    assert "noisy 90 (5 %)" in client.get(f"/gw/{MAC}").text
+    home = client.get("/").text
+    assert "90 noisy" in home and "noise in 90 transactions (5 %), check the wiring" in home
     # a slower device: reply time set on the gateway page counts in the model
     client.post(f"/gw/{MAC}/response", data={"csrf": csrf(client), "slave": "1", "ms": "26"})
     assert client.core.settings.value.response_ms == {"modbus/T1:1": 26.0}

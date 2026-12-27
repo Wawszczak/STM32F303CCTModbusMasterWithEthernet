@@ -148,6 +148,7 @@
       <td>{% if measured %}{{ measured.polls_per_s }} polls/s over {{ measured.period_s }} s:
         ok {{ measured.ok }}, <span class="{{ 'lvl error' if measured.timeout else '' }}">timeout {{ measured.timeout }}</span>,
         uart err {{ measured.uart_err }}, bad {{ measured.bad }},
+        {% if measured.noisy is not none %}<span class="{{ 'lvl warn' if measured.noisy_pct >= noisy_warn }}" title="Transactions in which the receiver saw noise on the bus, good replies too. Many of them: check cable, termination and star wiring.">noisy {{ measured.noisy }}{% if measured.noisy %} ({{ '%.2g' % measured.noisy_pct }} %){% endif %}</span>,{% endif %}
         <span class="{{ 'lvl error' if measured.slots_missed else '' }}">slots missed {{ measured.slots_missed }}</span>
         {% else %}<span class="muted">no bus report yet (<code>/stats</code> or “[MB] Stats” in the log)</span>{% endif %}</td>
     </tr></tbody>

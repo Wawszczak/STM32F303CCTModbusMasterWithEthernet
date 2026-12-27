@@ -26,7 +26,7 @@ A device moves with all its lines, only between buses of the same speed and fram
   <h2>{{ b.name }} <span class="muted small">{{ load.bus.label }}{% if b.mac %} · <a class="mono" href="{{ base }}/gw/{{ b.mac }}" title="Gateway page: restart, log, registers">{{ gw_names.get(b.mac, b.mac) }}</a>{% else %} · new{% endif %}</span></h2>
   {% include "_loadbar.html" %}
   {% set m = measured.get(b.id) %}
-  {% if m %}<p class="small muted">Measured now: {{ m.polls_per_s }} polls/s, timeout {{ m.timeout }}, slots missed {{ m.slots_missed }} (current config on the gateway)</p>{% endif %}
+  {% if m %}<p class="small muted">Measured now: {{ m.polls_per_s }} polls/s, timeout {{ m.timeout }}, {% if m.noisy is not none %}noisy {{ m.noisy }}, {% endif %}slots missed {{ m.slots_missed }} (current config on the gateway)</p>{% endif %}
   {% for e in errors %}<p class="lvl error small mono">{{ e }}</p>{% endfor %}
   {% if load.devices %}
   <table class="list compact bustable">
