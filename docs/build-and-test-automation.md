@@ -515,7 +515,7 @@ Build: FLASH 162 116 B (61.8%), RAM 37 232 B (90.9%), CCMRAM 7 912 B.
 | `<prefix>/cmd/write` | `slave,fc,addr,value`, fc 5 (coil 0/1) or 6 (register 0–65535 or −32768..−1) | write of any register, also outside the config (e.g. setting the address and speed of a new module); one attempt without retries; reply on `reply/write` (`ok`, `exception` with code, `timeout`, `bad request`) |
 | `<prefix>/reply/read` | JSON | `{"req":"103,3,16,4","result":"ok","values":[0,0,0,0],"ms":7}`; other results: `timeout` (with the byte count), `exception` (with the code), `bad request` (with a description) |
 | `<prefix>/cmd/reboot` | exactly `reboot` | publishes `offline`, restarts, downloads the config from TFTP again |
-| `<prefix>/stats` | JSON, retained, QoS 1 (added 2026-12-17) | the bus report of the `[MB] Stats` log line, every `stats_interval_s`: `{"interval":60,"uptime":3600,"polls":3000,"ok":2998,"timeout":2,"uart_err":0,"bad":0,"missed":0,"writes_ok":1,"writes_failed":0,"lines":5,"silent":0,"stack_free":608,"heap_free":1120,"heap_min":912}`; counts are for the interval, `uptime` in s, `stack_free` the lowest free stack of the Modbus task since boot, `heap_*` the FreeRTOS heap now and its lowest (B). A report that comes while the previous one is not yet out is dropped. |
+| `<prefix>/stats` | JSON, retained, QoS 1 (added 2026-12-17) | the bus report of the `[MB] Stats` log line, every `stats_interval_s`: `{"interval":60,"uptime":3600,"polls":3000,"ok":2998,"timeout":2,"uart_err":0,"bad":0,"noisy":0,"missed":0,"writes_ok":1,"writes_failed":0,"lines":5,"silent":0,"stack_free":608,"heap_free":1120,"heap_min":912}`; counts are for the interval, `uptime` in s, `stack_free` the lowest free stack of the Modbus task since boot, `heap_*` the FreeRTOS heap now and its lowest (B). A report that comes while the previous one is not yet out is dropped. |
 | `<prefix>/log` | log lines | copy of the UART output with time since startup `[s.ms]`, QoS 0; **only with `mqtt_log=1`** (off by default since 12.12, see below) |
 
 - **Commands without retain:** a command replayed by the broker with retain is ignored.
@@ -729,6 +729,20 @@ The `net`, `tcpip_thread` and `ksz_rx` stacks are allocated from the FreeRTOS he
 | `...---...` three times, then a reset | DHCP gave no TFTP server (option 66) |
 
 The LED does not show the state of the Modbus bus. A broker that vanishes without closing the connection is noticed within 90 s (MQTT keep-alive).
+
+## 5n. Noise on the bus no longer drops a reply (2026-12-27)
+
+**Fault:** on the climate bus (19200 8N1, sensors 201-204 in a star behind a hub) every read of 202 and 203 failed with `UART error`, over 1200 in a row, while 201 and 204 worked. The log always gave `usart err 0x2`: the noise flag and nothing else, in the first bytes of the reply.
+
+**Cause:** the noise flag means that the three samples of a bit differed; the receiver takes the majority, stores the byte and goes on. The firmware treated it like a lost byte and dropped the reply without checking its CRC.
+
+**Fix:** noise alone (`mb_rx.h`) does not end the reception; the CRC decides. Framing, parity and overrun errors still drop the reply.
+
+**The signal is still poor**, so it stays visible:
+
+- `noisy` in `<prefix>/stats` and in the `[MB] Stats` line: transactions with the noise flag in the interval, whether the reply was good or not.
+- `[MB] Slave 202: noise in a good reply (1 so far), check its wiring`: at the first such reply of a line and every 1000th.
+- a reply spoiled by noise now counts as `bad`, not `uart err`.
 
 ## 6. Risks
 

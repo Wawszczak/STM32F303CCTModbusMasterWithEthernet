@@ -19,7 +19,7 @@ LWIP_SRC := $(addprefix $(LWIP)/core/, init.c def.c inet_chksum.c ip.c mem.c mem
 NETSIM_CFLAGS := -std=gnu11 -g -O1 -Wall -Wno-unused-parameter -Wno-address $(SAN) -DT_TIMEOUT_S=120 \
                  -Inetsim -Istubs -I. -I$(LWIP)/include -I$(INC)
 
-TESTS := test_config_parser test_poll_sched test_mb_write test_modbus test_dhcp_options test_ksz8851 test_telemetry test_diag test_logbuf test_netlog test_fw_image test_status_led test_crash test_mac_uid netsim
+TESTS := test_config_parser test_poll_sched test_mb_write test_modbus test_dhcp_options test_ksz8851 test_telemetry test_diag test_logbuf test_netlog test_fw_image test_status_led test_mb_rx test_crash test_mac_uid netsim
 
 all: run
 
@@ -48,6 +48,9 @@ $(OUT)/test_netlog: test_netlog.c $(SRC)/netlog.c $(INC)/netlog.h test.h | $(OUT
 	$(CC) $(CFLAGS) -o $@ test_netlog.c $(SRC)/netlog.c
 $(OUT)/test_fw_image: test_fw_image.c $(SRC)/fw_image.c $(INC)/fw_image.h test.h | $(OUT)
 	$(CC) $(CFLAGS) -o $@ test_fw_image.c $(SRC)/fw_image.c
+$(OUT)/test_mb_rx: test_mb_rx.c $(INC)/mb_rx.h test.h | $(OUT)
+	$(CC) $(CFLAGS) -o $@ test_mb_rx.c
+
 $(OUT)/test_status_led: test_status_led.c $(INC)/status_led.h test.h | $(OUT)
 	$(CC) $(CFLAGS) -o $@ test_status_led.c
 $(OUT)/test_mac_uid: test_mac_uid.c $(INC)/mac_uid.h $(SRC)/fw_image.c test.h | $(OUT)

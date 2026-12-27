@@ -112,7 +112,11 @@ foreach ($f in Get-ChildItem $buildDir -Recurse -Filter subdir.mk) {
 $sw = [Diagnostics.Stopwatch]::StartNew()
 Push-Location $buildDir
 try {
-    if ($Clean) { & make clean | Out-Null }
+    if ($Clean) {
+        & make clean | Out-Null
+        # the generated rule does not know the sources added to subdir.mk by hand
+        Get-ChildItem $buildDir -Recurse -File -Include *.o, *.d | Remove-Item -Force
+    }
     $log = & make "-j$Jobs" all 2>&1 | ForEach-Object { "$_" }
     $rc = $LASTEXITCODE
 } finally { Pop-Location }
