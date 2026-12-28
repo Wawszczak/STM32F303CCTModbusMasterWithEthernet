@@ -13,6 +13,7 @@
 </div>
 {% if request.query_params.get('saved') %}<p class="note">Config saved. The gateway reads it at its next start: restart it to apply.</p>{% endif %}
 {% if request.query_params.get('rebooting') %}<p class="note">Restart sent.</p>{% endif %}
+{% if cfg and running_as != prefix %}<p class="note">Still running as <b class="mono">{{ running_as }}</b>: the prefix <b class="mono">{{ prefix }}</b> from its config file takes effect when the gateway restarts.</p>{% endif %}
 {% if msg %}<p class="note">{{ msg }}</p>{% endif %}
 {% if err %}<p class="err">{{ err }}</p>{% endif %}
 
@@ -170,6 +171,14 @@
     {% endfor %}
     </tbody>
   </table>
+  {% if lost %}
+  <form method="post" action="{{ base }}/gw/{{ g.mac }}/recover" class="row">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>Names, types and reply times left under a prefix that no gateway has any more
+      <select name="src">{% for p, devs in lost.items() %}<option value="{{ p }}">{{ p }}: {{ devs|join(', ')|truncate(80) }}</option>{% endfor %}</select></label>
+    <button>Take over</button>
+  </form>
+  {% endif %}
 </section>
 {% endif %}
 

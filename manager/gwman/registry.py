@@ -67,6 +67,7 @@ class Gateway:
     config_summary: str = ""
     mqtt_status: str = ""               # online / offline, from <prefix>/status
     mqtt_status_at: str = ""
+    live_prefix: str = ""               # the topic prefix it runs with; its file may hold a new one
     silent: list = field(default_factory=list)   # "slave fcN reg R" lines that stopped answering
     extra: dict = field(default_factory=dict)
 
@@ -216,6 +217,16 @@ class Registry:
             g = self.gw.get(mac)
             if g:
                 self._set(g, mqtt_status=status, mqtt_status_at=now().isoformat(timespec="seconds"))
+
+    def set_live_prefix(self, mac: str, prefix: str) -> list[str]:
+        """The gateway runs with this prefix, so no other one does; returns the MACs that lost it."""
+        with self._lock:
+            lost = [g for g in self.gw.values() if prefix and g.mac != mac and g.live_prefix == prefix]
+            for g in lost:
+                self._set(g, live_prefix="")
+            if mac in self.gw:
+                self._set(self.gw[mac], live_prefix=prefix)
+            return [g.mac for g in lost]
 
     def rename(self, mac: str, name: str) -> None:
         with self._lock:

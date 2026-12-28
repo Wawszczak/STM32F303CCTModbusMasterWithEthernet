@@ -46,7 +46,8 @@ class App:
         self.registry = Registry(opt.data, opt.tftp_dir)
         self.logs = logs.LogStore(opt.log_dir)
         self.auth = Auth(opt)
-        self.mqtt = Mqtt(self.registry.on_mqtt_status, self._on_info, self.registry.on_stats)
+        self.mqtt = Mqtt(self._on_status, self._on_info, self._on_stats)
+        self.heard: dict[str, dict] = {}     # prefix -> last "status", "info" and the "mac" that info names
         self.plans = PlanStore(opt.data)
         self.updater = firmware.Updater(self.mqtt, self.registry)
         self.profiles = devtypes.load_profiles()
@@ -56,6 +57,9 @@ class App:
         rq = logs.tftp_request(e)
         if rq:
             self.registry.on_tftp(*rq)
+            mac = cfgfile.mac_from_filename(rq[1])
+            if mac and not rq[2]:            # it starts without a config: no prefix of ours
+                self.registry.set_live_prefix(mac, "")
         else:
             self.registry.on_log(e)
 
@@ -73,12 +77,51 @@ class App:
 
     def write_cfg(self, mac: str, cfg: cfgfile.GatewayConfig) -> None:
         p = self.cfg_path(mac)
+        before = self.prefix(mac) if p.exists() else ""
+        self.keep_live(mac)
         if p.exists():                      # one step back, for mistakes
             p.with_suffix(".cfg.bak").write_bytes(p.read_bytes())
         tmp = p.with_suffix(".tmp")
         tmp.write_bytes(cfg.render().encode("utf-8"))
         tmp.replace(p)
+        after = self.prefix(mac)
+        if before and before != after:
+            self.move_devices(before, after, keep=before in lines.lines(self.opt.tftp_dir).values())
         self.refresh_prefixes()
+
+    PER_SLAVE = ("device_names", "device_types", "response_ms")     # settings by "<prefix>:<slave>"
+
+    def move_devices(self, src: str, dst: str, slaves: set[int] | None = None, keep: bool = False) -> int:
+        """Names, types and reply times go along when a bus gets another prefix. What is already
+        there under the new one stays; keep: leave the old entries (another gateway uses them)."""
+        changes, n = {}, 0
+        for kind in self.PER_SLAVE:
+            d = dict(getattr(self.settings.value, kind))
+            for sl, v in self._per_slave(d, src).items():
+                if (slaves is None or sl in slaves) and f"{dst}:{sl}" not in d:
+                    d[f"{dst}:{sl}"] = v
+                    n += 1
+                    if not keep:
+                        del d[f"{src}:{sl}"]
+            changes[kind] = d
+        if n:
+            self.settings.save(**changes)
+        return n
+
+    def lost_devices(self, mac: str, cfg: cfgfile.GatewayConfig) -> dict[str, list[str]]:
+        """Entries under prefixes that no config file has any more, for slaves of this config
+        that lack them: prefix -> what each is ("1 hall")."""
+        used, mine = set(lines.lines(self.opt.tftp_dir).values()), self.prefix(mac)
+        slaves, names = {str(s.slave) for s in cfg.slaves}, self.settings.value.device_names
+        out: dict[str, set[int]] = {}
+        for kind in self.PER_SLAVE:
+            d = getattr(self.settings.value, kind)
+            for k in d:
+                p, _, sl = k.rpartition(":")
+                if p and p not in used and sl in slaves and f"{mine}:{sl}" not in d:
+                    out.setdefault(p, set()).add(int(sl))
+        return {p: [f"{sl} {names.get(f'{p}:{sl}', '')}".strip() for sl in sorted(v)]
+                for p, v in sorted(out.items())}
 
     @staticmethod
     def _per_slave(d: dict, prefix: str) -> dict[int, object]:
@@ -115,28 +158,91 @@ class App:
             return cfg.mqtt_topic_prefix
         return "stm32/" + mac.replace("-", "")          # the firmware's fallback
 
+    def topic(self, mac: str) -> str:
+        """The prefix to talk to the gateway under: the one it runs with. Its file may hold
+        another, which it reads only at its next start."""
+        g = self.registry.get(mac)
+        return (g.live_prefix if g else "") or self.prefix(mac)
+
+    def keep_live(self, mac: str) -> None:
+        """Before its file changes: until the restart the gateway runs with what the file has now."""
+        g = self.registry.get(mac)
+        if g and not g.live_prefix and self.registry.has_cfg(g.mac):
+            p = self.prefix(g.mac)
+            if not any(o.live_prefix == p for o, _ in self.registry.all()):
+                self.registry.set_live_prefix(g.mac, p)
+
+    def _bak_prefix(self, mac: str) -> str:
+        """The prefix before the last change of the file, for a gateway not heard on MQTT yet."""
+        p = self.cfg_path(mac).with_suffix(".cfg.bak")
+        try:
+            return cfgfile.parse(p.read_bytes().decode("utf-8", "replace")).mqtt_topic_prefix
+        except OSError:
+            return ""
+
     def refresh_prefixes(self, owner: str = "") -> None:
-        """Whose topics are whose. Two config files may hold one prefix (a gateway with a new
-        MAC and the old file still there): the topics belong to `owner`, else to the gateway
-        heard last; the others have no MQTT status of their own."""
+        """Whose topics are whose: first who runs with a prefix, then whose file has it. Two
+        config files may hold one prefix (a gateway with a new MAC and the old file still
+        there): the topics belong to `owner`, else to the gateway heard last; the others have
+        no MQTT status of their own."""
         rows = sorted((g for g, st in self.registry.all() if st != "bare"),
                       key=lambda g: (g.mac == owner, g.last_seen))
-        prefixes = {self.prefix(g.mac): g.mac for g in rows}
+        prefixes = {b: g.mac for g in rows if not g.live_prefix and (b := self._bak_prefix(g.mac))}
+        prefixes.update({self.prefix(g.mac): g.mac for g in rows})
+        prefixes.update({self.topic(g.mac): g.mac for g in rows})
         for g in rows:
-            if prefixes[self.prefix(g.mac)] != g.mac:
+            if prefixes[self.topic(g.mac)] != g.mac:
                 self.registry.on_mqtt_status(g.mac, "")
+        self.heard = {p: h for p, h in self.heard.items() if p in prefixes}
         self.mqtt.set_prefixes(prefixes)
 
-    def _on_info(self, mac: str, info: dict) -> None:
+    def _runs_with(self, mac: str, prefix: str) -> None:
+        """The gateway was heard under this prefix."""
+        g = self.registry.get(mac)
+        if not g or g.live_prefix == prefix:
+            return
+        lost = self.registry.set_live_prefix(mac, prefix)
+        for m in [mac, *lost]:
+            self.registry.on_mqtt_status(m, self.heard.get(self.topic(m), {}).get("status", ""))
+        h = self.heard.get(prefix, {})
+        if h.get("mac") == mac:
+            self.registry.on_info(mac, h["info"])
+        self.refresh_prefixes(owner=mac)
+
+    def _on_status(self, mac: str, status: str, prefix: str, live: bool) -> None:
+        h = self.heard.setdefault(prefix, {})
+        h["status"] = status
+        # A gateway says "offline" before a restart (its LWT does otherwise), so "online" under a
+        # prefix means that it is there now, also when the message is a retained one.
+        if status == "online" and (h.get("mac") == mac or (not h.get("mac") and prefix == self.prefix(mac))):
+            self._runs_with(mac, prefix)
+        if prefix == self.topic(mac):
+            self.registry.on_mqtt_status(mac, status)
+
+    def _on_info(self, mac: str, info: dict, prefix: str, live: bool) -> None:
         """<prefix>/info names its sender: trust that over our guess from the config files."""
         real = cfgfile.norm_mac(str(info.get("mac", "")))
-        if real and real != mac and self.registry.get(real) and self.prefix(real) == self.prefix(mac):
-            self.refresh_prefixes(owner=real)
+        h = self.heard.setdefault(prefix, {})
+        h["mac"], h["info"] = real, info
+        now_there = live or h.get("status") == "online"
+        if real and real != mac and self.registry.get(real):
+            if self.topic(real) == prefix:
+                self.refresh_prefixes(owner=real)
+            elif not now_there:
+                return                       # left by a gateway that has moved on
             mac = real
-        self.registry.on_info(mac, info)
+        if real == mac and now_there:
+            self._runs_with(mac, prefix)
+        if prefix == self.topic(mac):
+            self.registry.on_info(mac, info)
+
+    def _on_stats(self, mac: str, stats: dict, prefix: str, live: bool) -> None:
+        if prefix == self.topic(mac):
+            self.registry.on_stats(mac, stats)
 
     def start_mqtt(self) -> None:
         s = self.settings.value
+        self.heard.clear()
         self.mqtt.start(asyncio.get_running_loop(), s.mqtt_broker, s.mqtt_port, s.mqtt_user, s.mqtt_password)
         self.refresh_prefixes()
 
@@ -381,7 +487,8 @@ def create_app(opt: Options) -> FastAPI:
         others = [(m, ln, core.registry.get(m)) for m, ln in all_lines.items() if m != g.mac]
         twins = [m for m, ln in all_lines.items() if m != g.mac and cfg_text and ln == prefix]
         return page(request, "gateway.html", g=g, state=g.state(bool(cfg_text)), cfg_text=cfg_text,
-                    prefix=prefix, recent=recent, cfg=cfg, devices=devices, types=types, names=names, others=others, twins=twins,
+                    prefix=prefix, running_as=core.topic(g.mac), recent=recent,
+                    lost=core.lost_devices(g.mac, cfg) if cfg else {}, cfg=cfg, devices=devices, types=types, names=names, others=others, twins=twins,
                     profiles=core.profiles, functions=devtypes.FUNCTIONS,
                     profiles_json=json.dumps({k: p.as_dict() for k, p in core.profiles.items()}).replace("</", "<\\/"),
                     write_functions=devtypes.WRITE_FUNCTIONS, read_max=devtypes.READ_MAX,
@@ -426,6 +533,16 @@ def create_app(opt: Options) -> FastAPI:
         core.settings.save(device_types=ts, device_names=ns)
         return RedirectResponse(f"{B}/gw/{g.mac}#devices", status_code=303)
 
+    @web.post("/gw/{mac}/recover")
+    async def gw_recover(mac: str, src: str = Form(...)):
+        """Take the names, types and reply times left under a prefix that no config has any more."""
+        g = gateway_or_404(mac)
+        cfg = core.read_cfg(g.mac)
+        if not cfg or src not in core.lost_devices(g.mac, cfg):
+            return gw_back(g.mac, err=f"nothing to take over from {src}", anchor="#load")
+        n = core.move_devices(src, core.prefix(g.mac), {s.slave for s in cfg.slaves})
+        return gw_back(g.mac, msg=f"{n} device settings taken over from {src}", anchor="#load")
+
     def gw_back(mac: str, msg: str = "", err: str = "", anchor: str = ""):
         q = urlencode({k: v for k, v in (("msg", msg), ("err", err)) if v})
         return RedirectResponse(f"{B}/gw/{mac}" + (f"?{q}" if q else "") + anchor, status_code=303)
@@ -434,6 +551,7 @@ def create_app(opt: Options) -> FastAPI:
     async def gw_line(mac: str, src: str = Form(...), mode: str = Form("move"), overwrite: str = Form("")):
         """Assign another config's line to this gateway: move (old board goes bare) or copy."""
         g = gateway_or_404(mac)
+        core.keep_live(g.mac)
         try:
             op = lines.copy if mode == "copy" else lines.move
             msg = op(core.opt.tftp_dir, src, g.mac, overwrite=bool(overwrite))
@@ -505,7 +623,7 @@ def create_app(opt: Options) -> FastAPI:
     async def reboot(mac: str):
         g = gateway_or_404(mac)
         try:
-            await core.mqtt.command(core.prefix(g.mac), "reboot", "reboot", want_reply=False)
+            await core.mqtt.command(core.topic(g.mac), "reboot", "reboot", want_reply=False)
         except RuntimeError as ex:
             raise HTTPException(503, str(ex))
         return RedirectResponse(f"{B}/gw/{g.mac}?rebooting=1", status_code=303)
@@ -521,7 +639,7 @@ def create_app(opt: Options) -> FastAPI:
         except devtypes.RequestError as ex:
             return JSONResponse({"result": "bad request", "error": str(ex)}, status_code=400)
         try:
-            return await core.mqtt.command(core.prefix(g.mac), "read", payload, timeout=5)
+            return await core.mqtt.command(core.topic(g.mac), "read", payload, timeout=5)
         except RuntimeError as ex:
             return JSONResponse({"result": "error", "req": payload, "error": str(ex)}, status_code=503)
 
@@ -538,9 +656,9 @@ def create_app(opt: Options) -> FastAPI:
         if confirm != payload:
             return JSONResponse({"result": "not confirmed", "req": payload,
                                  "error": "the write was not confirmed"}, status_code=400)
-        log.warning("write %s on %s (%s)", payload, g.mac, core.prefix(g.mac))
+        log.warning("write %s on %s (%s)", payload, g.mac, core.topic(g.mac))
         try:
-            return await core.mqtt.command(core.prefix(g.mac), "write", payload, timeout=5)
+            return await core.mqtt.command(core.topic(g.mac), "write", payload, timeout=5)
         except RuntimeError as ex:
             return JSONResponse({"result": "error", "req": payload, "error": str(ex)}, status_code=503)
 
@@ -747,6 +865,7 @@ def create_app(opt: Options) -> FastAPI:
         after = busload.BusParams.of(cfg).label
         if err:
             return bus_page(request, plan, b, st, name or b.name, err)
+        plan_meta_keep(plan, b)              # found by the old prefix, which may change now
         b.cfg, b.name = cfg.render(), (name[:40] or b.name)
         plan.log.append(f"{b.name}: bus settings changed" + (f", {before} -> {after}" if after != before else ""))
         core.plans.save(plan)
@@ -921,6 +1040,7 @@ def create_app(opt: Options) -> FastAPI:
         g = core.registry.get(mac)
         if not g:
             return back(pid, err="unknown gateway")
+        core.keep_live(g.mac)
         try:
             lines.install(core.opt.tftp_dir, g.mac, b.cfg, overwrite=bool(overwrite))
         except lines.LineError as ex:
@@ -935,7 +1055,12 @@ def create_app(opt: Options) -> FastAPI:
         ts.update({f"{prefix}:{sl}": t for sl, t in types.items() if sl in slaves})
         ns = {k: v for k, v in core.settings.value.device_names.items() if not mine(k)}
         ns.update({f"{prefix}:{sl}": n for sl, n in names.items() if sl in slaves})
-        core.settings.save(device_types=ts, device_names=ns)
+        rs = dict(core.settings.value.response_ms)
+        for sl, ms in plan.responses(b.id).items():
+            model = core.profiles[types[sl]].response_ms if sl in types else core.settings.value.default_response_ms
+            if sl in slaves and ms != model:
+                rs.setdefault(f"{prefix}:{sl}", ms)     # a time set on the gateway page stays
+        core.settings.save(device_types=ts, device_names=ns, response_ms=rs)
         old = g.name
         core.registry.rename(g.mac, b.name)  # the gateway now runs this bus
         plan.log.append(f"bus {b.name} written to {old or g.mac}")
@@ -990,7 +1115,7 @@ def create_app(opt: Options) -> FastAPI:
         out = []
         for g, st in core.registry.all():
             if st != "bare":
-                out.append((g, st, core.prefix(g.mac)))
+                out.append((g, st, core.topic(g.mac)))
         return out
 
     @web.get("/firmware", response_class=HTMLResponse)

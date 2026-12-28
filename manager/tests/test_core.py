@@ -112,7 +112,7 @@ def test_mqtt_info_topic_reaches_the_registry():
     from types import SimpleNamespace
     from gwman.mqttc import Mqtt
     got = []
-    m = Mqtt(lambda *a: None, lambda mac, info: got.append((mac, info)))
+    m = Mqtt(lambda *a: None, lambda mac, info, prefix, live: got.append((mac, info)))
     m.prefixes = {"modbus/T1": "02-00-00-00-00-01"}
     msg = lambda t, p: SimpleNamespace(topic=t, payload=p.encode())
     m._on_message(None, None, msg("modbus/T1/info", '{"fw":"6a22bcb"}'))
@@ -147,7 +147,7 @@ def test_mqtt_stats_topic_reaches_the_registry():
     from types import SimpleNamespace
     from gwman.mqttc import Mqtt
     got = []
-    m = Mqtt(lambda *a: None, lambda *a: None, lambda mac, d: got.append((mac, d)))
+    m = Mqtt(lambda *a: None, lambda *a: None, lambda mac, d, prefix, live: got.append((mac, d)))
     m.prefixes = {"modbus/T1": "02-00-00-00-00-01"}
     m._on_message(None, None, SimpleNamespace(topic="modbus/T1/stats", payload=b'{"interval":60}'))
     assert got == [("02-00-00-00-00-01", {"interval": 60})]

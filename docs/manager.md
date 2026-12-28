@@ -135,6 +135,13 @@ F2 29.4%) checked by hand outside the repo: the model gives exactly these number
 - **Removing a gateway** (2026-12-25): the link at the bottom of its page takes it off the list and its
   config off TFTP (kept beside as `<MAC>.cfg.removed`, which no gateway asks for). Refused while the
   gateway is online, because it would start without a config next time.
+- **Changing the topic prefix** (2026-12-28): the gateway reads its file only at start, so until then the
+  panel talks to it (restart, read, write, update, status) under the prefix it runs with, and its page
+  says so. That prefix is taken from MQTT: "online" together with an `<prefix>/info` that names the
+  gateway; what stays retained under an old prefix does not count. Names, device types and reply
+  times move to the new prefix without overwriting what is there; when another config file still has
+  the old prefix, they are copied. Entries left under a prefix that no config has any more (changed by
+  an older panel or by hand) can be taken over under "Bus load" on the gateway page.
 - **Gateways added later** (2026-12-25): a plan is a copy made when it was created. Gateways with a
   config that are not in it are listed at the top, each with an "Add" button. When a gateway's MAC
   changes and its config file is renamed, the plan's bus follows it by the topic prefix.

@@ -615,3 +615,149 @@ def test_remove_gateway_takes_its_config_off_tftp(client):
     assert core.mqtt.prefixes == {"modbus/T1": MAC_B}
     from gwman.registry import Registry
     assert Registry(core.opt.data, core.opt.tftp_dir).get(MAC) is None      # not back after a restart
+
+
+# ---------------------------------------------------------------- a changed topic prefix
+def mqtt_msg(core, topic, payload, retain=False):
+    from types import SimpleNamespace
+    core.mqtt._on_message(None, None, SimpleNamespace(topic=topic, payload=payload.encode(), retain=retain))
+
+
+def sent_commands(core, monkeypatch):
+    sent = []
+
+    async def command(prefix, name, payload, **kw):
+        sent.append((prefix, name))
+        return {"result": "ok"}
+    monkeypatch.setattr(core.mqtt, "command", command)
+    return sent
+
+
+def info(mac, fw="v1"):
+    return json.dumps({"mac": mac, "fw": fw, "ip": "10.0.0.5", "cfg": f"{mac}.cfg"})
+
+
+def test_commands_use_the_prefix_the_gateway_runs_with(client, monkeypatch):
+    core = client.core
+    configured(client, MAC, CFG_A, "T1")
+    core.refresh_prefixes()
+    mqtt_msg(core, "modbus/T1/status", "online", True)
+    mqtt_msg(core, "modbus/T1/info", info(MAC), True)
+    sent, token = sent_commands(core, monkeypatch), csrf(client)
+    assert "Still running as" not in client.get(f"/gw/{MAC}").text
+
+    client.post(f"/gw/{MAC}/cfg", data={"csrf": token, "text": CFG_A.replace("modbus/T1", "modbus/F1")})
+    assert core.prefix(MAC) == "modbus/F1"
+    page = client.get(f"/gw/{MAC}").text                               # still online, under the old one
+    assert '<span class="state online">' in page and "Still running as" in page
+    client.post(f"/gw/{MAC}/reboot", data={"csrf": token})
+    client.post(f"/api/gw/{MAC}/read", data={"csrf": token, "slave": "1", "addr": "16"})
+    assert sent == [("modbus/T1", "reboot"), ("modbus/T1", "read")]
+    from gwman.registry import Registry
+    core.registry.save()                                               # known after a panel restart too
+    assert Registry(core.opt.data, core.opt.tftp_dir).get(MAC).live_prefix == "modbus/T1"
+
+    # the restart: offline under the old prefix, online under the new; the old topics stay retained
+    mqtt_msg(core, "modbus/T1/status", "offline")
+    assert core.registry.get(MAC).mqtt_status == "offline"
+    mqtt_msg(core, "modbus/F1/status", "online")
+    mqtt_msg(core, "modbus/F1/info", info(MAC, "v2"))
+    mqtt_msg(core, "modbus/T1/info", info(MAC), True)
+    mqtt_msg(core, "modbus/T1/status", "offline", True)
+    g = core.registry.get(MAC)
+    assert (g.mqtt_status, g.version, core.topic(MAC)) == ("online", "v2", "modbus/F1")
+    assert core.mqtt.prefixes == {"modbus/F1": MAC}
+    client.post(f"/gw/{MAC}/reboot", data={"csrf": token})
+    assert sent[-1] == ("modbus/F1", "reboot") and "Still running as" not in client.get(f"/gw/{MAC}").text
+
+    # and back again: the retained leftovers of the first prefix do not count
+    client.post(f"/gw/{MAC}/cfg", data={"csrf": token, "text": CFG_A})
+    mqtt_msg(core, "modbus/T1/info", info(MAC), True)
+    mqtt_msg(core, "modbus/T1/status", "offline", True)
+    assert core.topic(MAC) == "modbus/F1" and core.registry.get(MAC).mqtt_status == "online"
+
+
+def test_prefix_changed_before_the_panel_kept_it(client):
+    """The file was changed by an older panel: the running prefix is found through the .bak."""
+    core = client.core
+    configured(client, MAC, CFG_A.replace("modbus/T1", "modbus/F1"), "T1")
+    core.cfg_path(MAC).with_suffix(".cfg.bak").write_text(CFG_A)
+    core.refresh_prefixes()
+    assert core.mqtt.prefixes == {"modbus/T1": MAC, "modbus/F1": MAC}
+    mqtt_msg(core, "modbus/T1/status", "online", True)
+    assert core.topic(MAC) == "modbus/F1"                              # nobody named yet
+    mqtt_msg(core, "modbus/T1/info", info(MAC), True)
+    assert core.topic(MAC) == "modbus/T1" and core.registry.get(MAC).mqtt_status == "online"
+
+
+def test_two_gateways_swap_prefixes(client, monkeypatch):
+    core = client.core
+    configured(client, MAC, CFG_A, "A")
+    configured(client, MAC_B, CFG_B, "B")
+    core.refresh_prefixes()
+    for p, m in (("modbus/T1", MAC), ("modbus/T2", MAC_B)):
+        mqtt_msg(core, p + "/status", "online", True)
+        mqtt_msg(core, p + "/info", info(m), True)
+    core.settings.save(device_names={"modbus/T1:1": "hall", "modbus/T2:20": "boiler"})
+    token, sent = csrf(client), sent_commands(core, monkeypatch)
+    client.post(f"/gw/{MAC}/cfg", data={"csrf": token, "text": CFG_A.replace("/T1", "/T3")})
+    client.post(f"/gw/{MAC_B}/cfg", data={"csrf": token, "text": CFG_B.replace("/T2", "/T1")})
+    client.post(f"/gw/{MAC}/reboot", data={"csrf": token})
+    client.post(f"/gw/{MAC_B}/reboot", data={"csrf": token})
+    assert sent == [("modbus/T1", "reboot"), ("modbus/T2", "reboot")]  # never to the other one
+    mqtt_msg(core, "modbus/T1/status", "offline")
+    mqtt_msg(core, "modbus/T1/status", "online")                       # B took T1 over
+    mqtt_msg(core, "modbus/T1/info", info(MAC_B))
+    mqtt_msg(core, "modbus/T3/status", "online")
+    mqtt_msg(core, "modbus/T3/info", info(MAC))
+    assert (core.topic(MAC), core.topic(MAC_B)) == ("modbus/T3", "modbus/T1")
+    assert [core.registry.get(m).mqtt_status for m in (MAC, MAC_B)] == ["online", "online"]
+    assert core.settings.value.device_names == {"modbus/T3:1": "hall", "modbus/T1:20": "boiler"}
+
+
+def test_names_types_and_times_follow_the_prefix(client):
+    core = client.core
+    configured(client, MAC, CFG_A, "T1")
+    core.settings.save(device_names={"modbus/T1:1": "hall", "modbus/T1:2": "stairs", "modbus/F1:2": "kept"},
+                       device_types={"modbus/T1:1": "mr-di-4"}, response_ms={"modbus/T1:1": 26.0, "modbus/T10:1": 9.0})
+    token = csrf(client)
+    client.post(f"/gw/{MAC}/cfg", data={"csrf": token, "text": CFG_A.replace("modbus/T1", "modbus/F1")})
+    s = core.settings.value
+    assert core.device_names("modbus/F1") == {1: "hall", 2: "kept"}    # nothing overwritten
+    assert s.device_types == {"modbus/F1:1": "mr-di-4"} and s.response_ms == {"modbus/F1:1": 26.0, "modbus/T10:1": 9.0}
+    # another config file still has the old prefix: it keeps its entries
+    configured(client, MAC_B, CFG_A.replace("modbus/T1", "modbus/F1"), "twin")
+    client.post(f"/gw/{MAC}/cfg", data={"csrf": token, "text": CFG_A.replace("modbus/T1", "modbus/F9")})
+    assert core.device_names("modbus/F9") == core.device_names("modbus/F1") == {1: "hall", 2: "kept"}
+
+
+def test_recover_devices_of_an_old_prefix(client):
+    core = client.core
+    configured(client, MAC, CFG_A, "F1")
+    configured(client, MAC_B, CFG_B, "B")
+    core.settings.save(device_names={"modbus/old:1": "hall", "modbus/old:2": "x", "modbus/T1:2": "stairs",
+                                     "modbus/old:77": "elsewhere", "modbus/T2:3": "B's"},
+                       response_ms={"modbus/old:2": 30.0})
+    page = client.get(f"/gw/{MAC}").text
+    assert '<option value="modbus/old">' in page and '<option value="modbus/T2">' not in page
+    token = csrf(client)
+    assert "nothing" in client.post(f"/gw/{MAC}/recover", data={"csrf": token, "src": "modbus/T2"}).text
+    client.post(f"/gw/{MAC}/recover", data={"csrf": token, "src": "modbus/old"})
+    assert core.device_names("modbus/T1") == {1: "hall", 2: "stairs"}
+    assert core.settings.value.response_ms == {"modbus/T1:2": 30.0}
+    assert core.device_names("modbus/old") == {2: "x", 77: "elsewhere"} and core.device_names("modbus/T2") == {3: "B's"}
+    assert '<option value="modbus/old">' not in client.get(f"/gw/{MAC}").text
+
+
+def test_plan_with_a_new_prefix_keeps_devices_and_commands(client):
+    core = client.core
+    configured(client, MAC, CFG_A, "T1")
+    core.settings.save(device_names={"modbus/T1:1": "hall"}, response_ms={"modbus/T1:1": 26.0})
+    token = csrf(client, "/plans")
+    url = client.post("/plans", data={"csrf": token, "name": "p"}, follow_redirects=False).headers["location"]
+    plan = core.plans.load("p")
+    plan.bus("t1").cfg = CFG_A.replace("modbus/T1", "modbus/F1")
+    core.plans.save(plan)
+    client.post(url + "/bus/t1/apply", data={"csrf": token, "mac": MAC, "overwrite": "1"})
+    assert core.prefix(MAC) == "modbus/F1" and core.topic(MAC) == "modbus/T1"
+    assert core.device_names("modbus/F1") == {1: "hall"} and core.responses("modbus/F1") == {1: 26.0}

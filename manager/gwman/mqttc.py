@@ -20,15 +20,18 @@ log = logging.getLogger("gwman.mqtt")
 
 
 class Mqtt:
-    def __init__(self, on_status: Callable[[str, str], None],
-                 on_info: Callable[[str, dict], None] | None = None,
-                 on_stats: Callable[[str, dict], None] | None = None):
-        self.on_status = on_status              # (mac, "online"/"offline")
-        self.on_info = on_info                  # (mac, the <prefix>/info JSON)
-        self.on_stats = on_stats                # (mac, the <prefix>/stats JSON)
+    """The callbacks get (mac, payload, prefix, live): live is False for a retained message the
+    broker repeats when we subscribe, which may be left from a gateway that has moved on."""
+
+    def __init__(self, on_status: Callable[[str, str, str, bool], None],
+                 on_info: Callable[[str, dict, str, bool], None] | None = None,
+                 on_stats: Callable[[str, dict, str, bool], None] | None = None):
+        self.on_status = on_status              # payload "online"/"offline"
+        self.on_info = on_info                  # payload: the <prefix>/info JSON
+        self.on_stats = on_stats                # payload: the <prefix>/stats JSON
         self.client: mqtt.Client | None = None
         self.loop: asyncio.AbstractEventLoop | None = None
-        self.prefixes: dict[str, str] = {}      # prefix -> mac
+        self.prefixes: dict[str, str] = {}      # prefix -> mac; a gateway may have two (file, running)
         self.subscribed: set[str] = set()
         self.waiting: dict[str, list[asyncio.Future]] = {}   # reply topic -> futures
         self.locks: dict[str, asyncio.Lock] = {}               # one command at a time per gateway
@@ -101,20 +104,23 @@ class Mqtt:
 
     def _on_message(self, _c, _u, msg):
         topic, payload = msg.topic, msg.payload.decode("utf-8", "replace")
+        live = not getattr(msg, "retain", False)
         if topic.endswith("/status"):
-            mac = self.prefixes.get(topic[:-len("/status")])
+            prefix = topic[:-len("/status")]
+            mac = self.prefixes.get(prefix)
             if mac and payload in ("online", "offline"):
-                self.on_status(mac, payload)
+                self.on_status(mac, payload, prefix, live)
             return
         for end, cb in (("/info", self.on_info), ("/stats", self.on_stats)):
             if topic.endswith(end):
-                mac = self.prefixes.get(topic[:-len(end)])
+                prefix = topic[:-len(end)]
+                mac = self.prefixes.get(prefix)
                 try:
                     d = json.loads(payload)
                 except ValueError:
                     return
                 if mac and cb and isinstance(d, dict):
-                    cb(mac, d)
+                    cb(mac, d, prefix, live)
                 return
         if "/reply/" in topic and self.loop:
             self.loop.call_soon_threadsafe(self._deliver, topic, payload)
