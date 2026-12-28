@@ -765,6 +765,7 @@ def create_app(opt: Options) -> FastAPI:
                     types={b.id: plan_meta(plan, b)[0] for b in plan.buses},
                     names={b.id: plan_meta(plan, b)[1] for b in plan.buses},
                     gw_names={g.mac: g.name or g.mac for g, _ in gws},
+                    gw_lines={g.mac: core.prefix(g.mac) for g, _ in gws},
                     profiles=core.profiles, functions=devtypes.FUNCTIONS, data_types=cfgfile.TYPES,
                     msg=msg, err=err, bauds=cfgfile.BAUDS, warn_pct=busload.WARN_PCT,
                     error_pct=busload.ERROR_PCT, max_lines=cfgfile.MAX_SLAVE_LINES)
@@ -1040,6 +1041,11 @@ def create_app(opt: Options) -> FastAPI:
         g = core.registry.get(mac)
         if not g:
             return back(pid, err="unknown gateway")
+        line = b.config().mqtt_topic_prefix
+        for o, st in core.registry.all():
+            if line and o.mac != g.mac and st == "online" and line in (core.prefix(o.mac), core.topic(o.mac)):
+                return back(pid, err=f"{b.name} not assigned to {g.name or g.mac}: {o.name or o.mac} ({o.mac}) is online "
+                                     f"with its line {line}, and two gateways would publish under it")
         core.keep_live(g.mac)
         try:
             lines.install(core.opt.tftp_dir, g.mac, b.cfg, overwrite=bool(overwrite))

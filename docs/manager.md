@@ -135,6 +135,9 @@ F2 29.4%) checked by hand outside the repo: the model gives exactly these number
 - **Removing a gateway** (2026-12-25): the link at the bottom of its page takes it off the list and its
   config off TFTP (kept beside as `<MAC>.cfg.removed`, which no gateway asks for). Refused while the
   gateway is online, because it would start without a config next time.
+- **Assigning a bus of a plan** (2026-12-28): the gateway list shows name, line and MAC, and nothing is
+  chosen for a new bus. A bus whose line another gateway runs online is refused. A bus without
+  devices has no button, because the firmware refuses such a config; the page says so.
 - **Changing the topic prefix** (2026-12-28): the gateway reads its file only at start, so until then the
   panel talks to it (restart, read, write, update, status) under the prefix it runs with, and its page
   says so. That prefix is taken from MQTT: "online" together with an `<prefix>/info` that names the

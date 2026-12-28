@@ -272,7 +272,7 @@ def test_plan_assign_bus(client):
     token = csrf(client, "/plans")
     url = client.post("/plans", data={"csrf": token, "name": "p"}, follow_redirects=False).headers["location"]
     client.post(url + "/move", data={"csrf": token, "slave": "5", "src": "t1", "dst": "t2"})
-    assert "Assign to gateway" in client.get(url).text
+    assert "Assign T2 to gateway" in client.get(url).text
     r = client.post(url + "/bus/t2/apply", data={"csrf": token, "mac": MAC_B, "overwrite": "1"})
     assert "written" in str(r.url)
     # the gateway takes the bus name
@@ -761,3 +761,30 @@ def test_plan_with_a_new_prefix_keeps_devices_and_commands(client):
     client.post(url + "/bus/t1/apply", data={"csrf": token, "mac": MAC, "overwrite": "1"})
     assert core.prefix(MAC) == "modbus/F1" and core.topic(MAC) == "modbus/T1"
     assert core.device_names("modbus/F1") == {1: "hall"} and core.responses("modbus/F1") == {1: 26.0}
+
+
+def test_plan_assign_is_hard_to_get_wrong(client):
+    """The bus of one running gateway written to another by mistake: two gateways of one name."""
+    from gwman import cfgfile
+    core = client.core
+    configured(client, MAC, CFG_A, "Climate")
+    configured(client, MAC_B, CFG_B, "DI-1")
+    core.registry.on_mqtt_status(MAC_B, "online")
+    token = csrf(client, "/plans")
+    url = client.post("/plans", data={"csrf": token, "name": "p"}, follow_redirects=False).headers["location"]
+    r = client.post(url + "/bus/di-1/apply", data={"csrf": token, "mac": MAC, "overwrite": "1"})
+    assert "DI-1 not assigned to Climate" in r.text and "two gateways would publish" in r.text
+    assert core.registry.get(MAC).name == "Climate" and core.cfg_path(MAC).read_bytes() == CFG_A.encode()
+    # to its own gateway it still goes
+    assert "written" in str(client.post(url + "/bus/di-1/apply", data={"csrf": token, "mac": MAC_B, "overwrite": "1"}).url)
+    # a new bus: no gateway chosen, and no button before it has a device
+    plan = core.plans.load("p")
+    new = "mqtt_broker=192.0.2.10\nmqtt_topic_prefix=modbus/new\nmodbus_baud=9600\n"
+    plan.add_bus("Climate-9600", cfgfile.parse(new))
+    core.plans.save(plan)
+    part = lambda: client.get(url).text.split('id="bus-climate-9600"')[1]
+    assert "Add a device to be able to assign Climate-9600" in part() and "Assign Climate-9600" not in part()
+    plan.bus("climate-9600").cfg = new + "slave=1,3,0,1\n"
+    core.plans.save(plan)
+    assert "Assign Climate-9600 to gateway" in part() and f'{MAC}" selected' not in part() and f'{MAC_B}" selected' not in part()
+    assert f">Climate · modbus/T1 · {MAC}</option>" in part()
