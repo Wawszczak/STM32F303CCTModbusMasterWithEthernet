@@ -342,7 +342,8 @@ Results go to `tools/hil/results/<date>/` (outside git): `report.txt`, `uart.log
 | `modbus_poll_interval` | how often to read a line that has no rate of its own: `250`, `250ms`, `5s`, `2min`, `20Hz`; from 10 ms (100 Hz) to 1 h | 1s |
 | `modbus_poll_delay_ms` | minimum bus silence between two requests. The firmware never goes below the 3.5-character gap required by RTU: approx. 4 ms at 9600 Bd, 1.75 ms above 19200 Bd. | 5 |
 | `modbus_timeout_ms` | time allowed for the reply. The firmware adds the time the reply itself takes on the bus, which matters at low speeds. | 500 |
-| `slave=id,fc,start,n[,deadband[,interval[,type]]]` | the 6th field is the rate of this line; an empty field keeps the default. The 7th field is the value type (section 5f) | — |
+| `modbus_restore_delay_ms` | at least this long between two writes that put lost outputs back (section 5o), 50–10000 | 250 |
+| `slave=id,fc,start,n[,deadband[,interval[,type[,mode]]]]` | the 6th field is the rate of this line; an empty field keeps the default. The 7th field is the value type (section 5f), the 8th what to do when outputs change by themselves (section 5o) | — |
 
 The bus defaults are 115200 8N1, as before. So working installations need no changes. The Modbus specification itself assumes 19200 8E1 as the default.
 
@@ -515,7 +516,7 @@ Build: FLASH 162 116 B (61.8%), RAM 37 232 B (90.9%), CCMRAM 7 912 B.
 | `<prefix>/cmd/write` | `slave,fc,addr,value`, fc 5 (coil 0/1) or 6 (register 0–65535 or −32768..−1) | write of any register, also outside the config (e.g. setting the address and speed of a new module); one attempt without retries; reply on `reply/write` (`ok`, `exception` with code, `timeout`, `bad request`) |
 | `<prefix>/reply/read` | JSON | `{"req":"103,3,16,4","result":"ok","values":[0,0,0,0],"ms":7}`; other results: `timeout` (with the byte count), `exception` (with the code), `bad request` (with a description) |
 | `<prefix>/cmd/reboot` | exactly `reboot` | publishes `offline`, restarts, downloads the config from TFTP again |
-| `<prefix>/stats` | JSON, retained, QoS 1 (added 2026-12-17) | the bus report of the `[MB] Stats` log line, every `stats_interval_s`: `{"interval":60,"uptime":3600,"polls":3000,"ok":2998,"timeout":2,"uart_err":0,"bad":0,"noisy":0,"missed":0,"writes_ok":1,"writes_failed":0,"lines":5,"silent":0,"stack_free":608,"heap_free":1120,"heap_min":912}`; counts are for the interval, `uptime` in s, `stack_free` the lowest free stack of the Modbus task since boot, `heap_*` the FreeRTOS heap now and its lowest (B). A report that comes while the previous one is not yet out is dropped. |
+| `<prefix>/stats` | JSON, retained, QoS 1 (added 2026-12-17) | the bus report of the `[MB] Stats` log line, every `stats_interval_s`: `{"interval":60,"uptime":3600,"polls":3000,"ok":2998,"timeout":2,"uart_err":0,"bad":0,"noisy":0,"missed":0,"writes_ok":1,"writes_failed":0,"restored":0,"restore_held":0,"lines":5,"silent":0,"stack_free":608,"heap_free":1120,"heap_min":912}`; counts are for the interval, `restored` and `restore_held` see section 5o, `uptime` in s, `stack_free` the lowest free stack of the Modbus task since boot, `heap_*` the FreeRTOS heap now and its lowest (B). A report that comes while the previous one is not yet out is dropped. |
 | `<prefix>/log` | log lines | copy of the UART output with time since startup `[s.ms]`, QoS 0; **only with `mqtt_log=1`** (off by default since 12.12, see below) |
 
 - **Commands without retain:** a command replayed by the broker with retain is ignored.
@@ -744,8 +745,54 @@ The LED does not show the state of the Modbus bus. A broker that vanishes withou
 - `[MB] Slave 202: noise in a good reply (1 so far), check its wiring`: at the first such reply of a line and every 1000th.
 - a reply spoiled by noise now counts as `bad`, not `uart err`.
 
+## 5o. Outputs come back after a module lost its power (2026-12-29)
+
+**Why:** the gateways and the switch are on a backed-up supply, the relay modules are not. After a power cut an SDM-16RO comes back with all outputs off. An MR-RO-4 remembers its outputs, but it also comes back ON when OFF was sent during the cut. The gateway kept running and knows the right state, so it puts it back without openHAB or MQTT.
+
+**Config:** the 8th field of a `slave=` line, for FC1 lines and FC3 lines with a 16-bit type, at most 32 values:
+
+```
+slave=102,1,816,8,,2s,,restore       # all eight outputs
+slave=102,1,824,8,,2s,,restore:0f    # only the first four (hex mask, bit 0 = first)
+slave=120,3,16,1,,2s,,report         # as before; the same as leaving the field out
+```
+
+**Order of an upgrade: firmware first, then the config.** Firmware before this version refuses a line with 8 fields and stops reading it.
+
+**The wanted state** of an output is what the first good read after the start of the gateway shows, then every write the module confirmed (`.../set` and `cmd/write`). Failed writes:
+
+- OFF counts anyway: what was switched off during the cut stays off.
+- ON does not: openHAB was told it failed, and the light must not go on by itself an hour later.
+- ON where the module answered, but the answer was damaged: the next read decides, because the output may well be on.
+
+**What happens** when a read differs from it:
+
+1. The differing outputs are written one at a time, OFF first, `modbus_restore_delay_ms` apart on the whole bus. Commands from MQTT go first and replace a waiting correction of the same output.
+2. The line is read again. Differing values are not published meanwhile.
+3. An output written just now may still read as before, so only a second read in a row counts as different.
+
+**When it gives up:** after 3 rounds without success, or when a line would need a 4th restore within 10 minutes. It could be keeping an overloaded power supply in a loop. The real state is then published and becomes the wanted one, so nothing old is switched on later. The line is watched again after a command to it, or after 10 minutes without a change.
+
+**Faster return:** a silent line is read every 10 s. When any line of a module answers, its other silent lines are now read at once. A line that never answers on a working module is woken only once and keeps its slow rate.
+
+**In the log and in `<prefix>/stats`:**
+
+- `[MB] Slave 102 fc1 reg 816: outputs changed by themselves, restoring`, then `[MB] Restore slave 102 coil 816 = 1: OK` for each output, then `outputs restored`, or an `ERROR:` line when it gives up.
+- `restored`: corrective writes the modules confirmed in the interval, not counted in `writes_ok`.
+- `restore_held`: lines where the gateway has given up for now.
+
+**Limits:**
+
+- The wanted state is lost when the gateway restarts; it then takes what the modules show. This matters only when a module loses power while the gateway is restarting.
+- A cut shorter than the poll interval is found at the next poll, a longer one up to 10 s after the module is back.
+- Only values 0 and 1 are restored; a register with another value is left alone.
+
+**Code:** `restore.c` (logic, no RTOS), `ModbusTask.c` (writes), `sched_wake()` in `poll_sched.c`, `telem_update_hold()` in `telemetry.c`. Flash +2.5 KB, RAM +2.3 KB.
+
+**Tests:** `test_restore` for the rules, and `test_mbtask`: the real `ModbusTask.c` with a simulated bus, clock and modules that lose power, drop off under load or lose their answers. On the desk board (2026-12-29), with two simulated relay modules on the RS-485 bus next to five touch panels: a power cut with OFF and ON sent during it, a 0.5 s dip, an overloaded supply (gave up after 3 rounds per line) and a command that starts it again. Free stack 604 B, as before.
+
 ## 6. Risks
 
-- **RAM**: about 30 KB of 40 KB (39 KB before 2026-12-22, section 5k). Adding logs or buffers for tests may overflow memory, so test logs only in the `Debug` build.
+- **RAM**: about 33 KB of 40 KB (39 KB before 2026-12-22, section 5k). Adding logs or buffers for tests may overflow memory, so test logs only in the `Debug` build.
 - **Shared USART2**: debug log and RS-485 on the same peripheral (reinit in `main.c`). Modbus is already on USART1, but it is worth confirming on the schematic.
 - **Windows permissions**: the DHCP server (port 67), Npcap and disabling the adapter need admin rights, so they have to be set up once.

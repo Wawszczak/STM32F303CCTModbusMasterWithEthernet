@@ -131,6 +131,11 @@ void telem_init(const DeviceConfig *cfg)
 
 void telem_update(uint8_t line, const uint16_t *values, uint8_t n)
 {
+    telem_update_hold(line, values, n, 0u);
+}
+
+void telem_update_hold(uint8_t line, const uint16_t *values, uint8_t n, uint32_t hold)
+{
     if (s_cfg == NULL || line >= s_cfg->slave_count) return;
     uint8_t nv = value_count(line);
     if (nv == 0u) return;
@@ -142,6 +147,14 @@ void telem_update(uint8_t line, const uint16_t *values, uint8_t n)
     uint8_t have = bits ? (uint8_t)(n * 16u < nv ? n * 16u : nv) : (uint8_t)(n / w < nv ? n / w : nv);
     for (uint8_t i = 0; i < have; i++) {
         uint16_t s = slot_of(line, i);
+        if (i < 32u && ((hold >> i) & 1u)) {
+            if (!valid) {
+                TELEM_LOCK();
+                bit_set(s_confirm, s);
+                TELEM_UNLOCK();
+            }
+            continue;
+        }
         /* one value at a time: short locks, and a 32-bit value is never torn */
         TELEM_LOCK();
         if (bits) {

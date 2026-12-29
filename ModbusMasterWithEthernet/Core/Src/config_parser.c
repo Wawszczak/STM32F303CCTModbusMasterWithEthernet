@@ -129,12 +129,35 @@ static bool parse_decimal(const char *s, float *out) {
     return true;
 }
 
+/* "", "report", "restore", "restore:<hex mask>" for a line of `count` values */
+static bool parse_mode(const char *s, uint32_t count, uint32_t *mask) {
+    *mask = 0;
+    if (*s == '\0' || ieq(s, "report")) return true;
+    if (count == 0u || count > 32u) return false;
+    const uint32_t all = 0xFFFFFFFFu >> (32u - count);
+    if (ieq(s, "restore")) { *mask = all; return true; }
+    static const char word[] = "restore:";
+    for (uint8_t i = 0; word[i]; i++, s++)
+        if ((char)(*s | 0x20) != word[i]) return false;
+    uint8_t digits = 0;
+    for (; *s; s++) {
+        char c = (char)(*s | 0x20);                /* lower case; digits stay */
+        uint32_t d;
+        if (*s >= '0' && *s <= '9')    d = (uint32_t)(*s - '0');
+        else if (c >= 'a' && c <= 'f') d = (uint32_t)(c - 'a') + 10u;
+        else return false;
+        if (++digits > 8u) return false;
+        *mask = (*mask << 4) | d;
+    }
+    return *mask != 0u && (*mask & ~all) == 0u;
+}
+
 /* One "slave=" value; returns false if the line must be skipped. */
 static bool parse_slave(char *val, ModbusSlaveConfig *sl) {
-    char *f[7];
-    int n = split_fields(val, f, 7);
-    if (n < 4 || n > 7) return false;
-    uint32_t id, func, start, count, deadband = 0, interval = 0;
+    char *f[8];
+    int n = split_fields(val, f, 8);
+    if (n < 4 || n > 8) return false;
+    uint32_t id, func, start, count, deadband = 0, interval = 0, restore = 0;
     uint8_t type = MB_TYPE_UINT16;
     const char *e;
     if (!parse_uint(f[0], &e, &id) || *e) return false;
@@ -142,7 +165,7 @@ static bool parse_slave(char *val, ModbusSlaveConfig *sl) {
     if (!parse_uint(f[2], &e, &start) || *e) return false;
     if (!parse_uint(f[3], &e, &count) || *e) return false;
     if (n >= 6 && f[5][0] != '\0' && !parse_interval(f[5], &interval)) return false;
-    if (n == 7 && f[6][0] != '\0' && !parse_type(f[6], &type)) return false;
+    if (n >= 7 && f[6][0] != '\0' && !parse_type(f[6], &type)) return false;
     /* deadband: a whole number, or for float32 lines any decimal (kept as bfloat16) */
     if (n >= 5 && f[4][0] != '\0') {
         if (mb_type_is_float(type)) {
@@ -162,6 +185,9 @@ static bool parse_slave(char *val, ModbusSlaveConfig *sl) {
     /* coils / discrete inputs are bits; a 32-bit value needs whole register pairs */
     if (type != MB_TYPE_UINT16 && func < 3u) return false;
     if (count % mb_type_width(type) != 0u) return false;
+    /* only what a command can write can be put back: coils and 16-bit holding registers */
+    if (n == 8 && !parse_mode(f[7], count, &restore)) return false;
+    if (restore && ((func != 1u && func != 3u) || mb_type_width(type) != 1u)) return false;
     sl->value_type  = type;
     sl->id          = (uint8_t)id;
     sl->function    = (uint8_t)func;
@@ -169,6 +195,7 @@ static bool parse_slave(char *val, ModbusSlaveConfig *sl) {
     sl->reg_count   = (uint8_t)count;
     /* coils / discrete inputs are 0/1: any change matters */
     sl->deadband    = (func >= 3u) ? (uint16_t)deadband : 0u;
+    sl->restore_mask = restore;
     sl->interval_ms = interval;                       /* 0 = global default, filled in later */
     return true;
 }
@@ -184,6 +211,7 @@ void config_stream_begin(ConfigStream *s, DeviceConfig *cfg) {
     cfg->syslog_port = SYSLOG_PORT_DEFAULT;
     cfg->modbus_poll_delay_ms = MODBUS_POLL_DELAY_DEFAULT_MS;
     cfg->modbus_timeout_ms = MODBUS_TIMEOUT_DEFAULT_MS;
+    cfg->modbus_restore_delay_ms = MODBUS_RESTORE_DELAY_DEFAULT_MS;
     cfg->stats_interval_s = STATS_INTERVAL_DEFAULT_S;
     cfg->modbus_poll_interval_ms = MODBUS_INTERVAL_DEFAULT_MS;
     cfg->modbus_baud = MODBUS_BAUD_DEFAULT;
@@ -258,15 +286,19 @@ static void parse_line(ConfigStream *s) {
                 }
 
             } else if (strcmp(key, "modbus_poll_delay_ms") == 0 ||
+                       strcmp(key, "modbus_restore_delay_ms") == 0 ||
                        strcmp(key, "modbus_timeout_ms") == 0) {
-                bool poll = (key[7] == 'p');
-                long lo = poll ? MODBUS_POLL_DELAY_MIN_MS : MODBUS_TIMEOUT_MIN_MS;
-                long hi = poll ? MODBUS_POLL_DELAY_MAX_MS : MODBUS_TIMEOUT_MAX_MS;
+                bool poll = (key[7] == 'p'), rest = (key[7] == 'r');
+                long lo = poll ? MODBUS_POLL_DELAY_MIN_MS
+                        : rest ? MODBUS_RESTORE_DELAY_MIN_MS : MODBUS_TIMEOUT_MIN_MS;
+                long hi = poll ? MODBUS_POLL_DELAY_MAX_MS
+                        : rest ? MODBUS_RESTORE_DELAY_MAX_MS : MODBUS_TIMEOUT_MAX_MS;
                 char *end;
                 long v = strtol(val, &end, 10);
                 if (end != val && *end == '\0' && v >= lo && v <= hi) {
-                    if (poll) cfg->modbus_poll_delay_ms = (uint16_t)v;
-                    else      cfg->modbus_timeout_ms = (uint16_t)v;
+                    if (poll)      cfg->modbus_poll_delay_ms = (uint16_t)v;
+                    else if (rest) cfg->modbus_restore_delay_ms = (uint16_t)v;
+                    else           cfg->modbus_timeout_ms = (uint16_t)v;
                 } else {
                     printf("[CFG] Bad %s: %s (%ld-%ld), keeping default\n", key, val, lo, hi);
                 }

@@ -48,6 +48,11 @@ void     telem_init(const DeviceConfig *cfg);
  * registers as read, or for FC1/FC2 lines the bits packed 16 per entry (as
  * modbus_processReply() returns them, n = (reg_count + 15) / 16). */
 void     telem_update(uint8_t line, const uint16_t *values, uint8_t n);
+/* The same, but the values in `hold` (bit 0 = first value of the line, 16-bit
+ * lines and coils only) are not taken: they are about to be written back
+ * (restore.h). What was known before stays; a value never published yet, or
+ * written just now, is published by the next read that is not held. */
+void     telem_update_hold(uint8_t line, const uint16_t *values, uint8_t n, uint32_t hold);
 /* (Re)connect to the broker: send the full state again. */
 void     telem_mark_all_dirty(void);
 /* Publish `line`/`reg` again even if unchanged (after a write, to show the

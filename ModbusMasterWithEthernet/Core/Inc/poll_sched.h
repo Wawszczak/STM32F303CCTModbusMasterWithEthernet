@@ -28,6 +28,7 @@ typedef struct {
     uint32_t skipped;          /* slots missed because the bus was busy (overload) */
     uint32_t polls[MODBUS_MAX_SLAVES];   /* completed polls per line */
     uint8_t  timeouts[MODBUS_MAX_SLAVES]; /* consecutive unanswered polls per line */
+    uint32_t woken[(MODBUS_MAX_SLAVES + 31u) / 32u]; /* silent lines sched_wake() made due */
 } PollSched;
 
 /* Lines that share a period are spread evenly over it (but over at most
@@ -60,3 +61,8 @@ void sched_done(PollSched *s, uint8_t line, uint32_t now);
 #define SCHED_SILENT_RETRY  10000u   /* ticks: 10 s */
 bool sched_result(PollSched *s, uint8_t line, bool answered);
 bool sched_silent(const PollSched *s, uint8_t line);
+
+/* Slave `id` answered something: read its silent lines at `now` instead of up
+ * to SCHED_SILENT_RETRY later. Once per silence, so a line that never answers
+ * on a slave that does keeps its slow rate. */
+void sched_wake(PollSched *s, const DeviceConfig *cfg, uint8_t id, uint32_t now);

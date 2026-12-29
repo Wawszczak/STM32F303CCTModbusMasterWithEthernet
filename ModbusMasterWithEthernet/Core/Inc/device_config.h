@@ -106,6 +106,8 @@ typedef struct {
                           * from the last published one; 0 = every change.
                           * float32 lines: bfloat16 (mb_float_from_bf16) */
     uint32_t interval_ms;  /* how often this line is read (modbus_poll_interval if not given) */
+    uint32_t restore_mask; /* values put back when the module lost them (restore.h), bit 0 =
+                            * first; 0 = report only */
 } ModbusSlaveConfig;
 
 /* Defaults and limits for the optional timing/QoS keys (config_parser.h) */
@@ -115,6 +117,9 @@ typedef struct {
 #define MODBUS_TIMEOUT_DEFAULT_MS      500u    /* reply deadline */
 #define MODBUS_TIMEOUT_MIN_MS          10u
 #define MODBUS_TIMEOUT_MAX_MS          5000u   /* watchdogs are fed by defaultTask, not by the poll loop */
+#define MODBUS_RESTORE_DELAY_DEFAULT_MS 250u   /* between two corrective writes (restore.h) */
+#define MODBUS_RESTORE_DELAY_MIN_MS    50u
+#define MODBUS_RESTORE_DELAY_MAX_MS    10000u
 #define MODBUS_INTERVAL_DEFAULT_MS     1000u   /* each line once a second unless told otherwise */
 #define STATS_INTERVAL_DEFAULT_S       60u     /* "[MB] Stats <n> s:" report period */
 #define STATS_INTERVAL_MIN_S           10u
@@ -142,6 +147,7 @@ typedef struct {
     uint16_t          syslog_port;
     uint16_t          modbus_poll_delay_ms;
     uint16_t          modbus_timeout_ms;
+    uint16_t          modbus_restore_delay_ms;
     uint16_t          stats_interval_s;    /* bus statistics report period */
     uint32_t          modbus_poll_interval_ms; /* default for slave lines without their own */
     uint32_t          modbus_baud;
