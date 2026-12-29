@@ -27,6 +27,7 @@ class Profile:
     reads: list[dict] = field(default_factory=list)
     outputs: list[dict] = field(default_factory=list)
     lines: list[dict] = field(default_factory=list)     # slave= lines a new device of this type gets
+    power_loss: str = ""                                 # what its outputs do when its power returns
 
     def output_at(self, fc: int, addr: int) -> str:
         """Label of the output a write would drive, '' if none."""
@@ -35,9 +36,30 @@ class Profile:
                 return o["label"]
         return ""
 
+    def output_numbers(self, read_fc: int) -> dict[int, int]:
+        """Address -> output number (1, 2, ...) for the outputs a line with this read function
+        shows: coils are written with FC5, holding registers with FC6."""
+        fc, out = {1: 5, 3: 6}.get(read_fc), {}
+        for o in self.outputs:
+            if o["fc"] == fc:
+                for a in range(o["addr"], o["addr"] + o.get("count", 1)):
+                    out[a] = len(out) + 1
+        return out
+
+    def restore_problem(self, line) -> str:
+        """A line may restore only addresses that are outputs of this device type; "" if fine.
+        The generic type has no register map: anything goes."""
+        if self.id == "generic" or not line.restores:
+            return ""
+        known = self.output_numbers(line.func)
+        bad = [str(line.start + i) for i in range(line.count)
+               if line.restores >> i & 1 and line.start + i not in known]
+        return f"restore: {', '.join(bad)} is not an output of {self.name}" if bad else ""
+
     def as_dict(self) -> dict:
         return {"id": self.id, "name": self.name, "note": self.note, "reads": self.reads,
-                "outputs": self.outputs, "lines": self.lines}
+                "outputs": self.outputs, "lines": self.lines, "power_loss": self.power_loss,
+                "numbers": {fc: self.output_numbers(fc) for fc in (1, 3)}}
 
 
 def load_profiles(folder: Path = HERE) -> dict[str, Profile]:
@@ -47,7 +69,7 @@ def load_profiles(folder: Path = HERE) -> dict[str, Profile]:
         out[f.stem] = Profile(id=f.stem, name=d["name"], note=d.get("note", ""),
                               response_ms=float(d.get("response_ms", 6)),
                               reads=d.get("reads", []), outputs=d.get("outputs", []),
-                              lines=d.get("lines", []))
+                              lines=d.get("lines", []), power_loss=d.get("power_loss", ""))
     return out
 
 

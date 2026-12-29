@@ -48,7 +48,8 @@ def test_good_file():
     ("slave=10,1,16,4,,,int32", "FC3 or FC4"),
     ("slave=10,3,16,3,,,int32_swap", "even count"),
     ("slave=10,3,16", "not slave="),
-    ("slave=10,3,16,4,,,,extra", "not slave="),
+    ("slave=10,3,16,4,,,,,extra", "not slave="),
+    ("slave=10,3,16,4,,,,extra", "mode: report"),
     ("slave=10,3,-1,4", "not slave="),
     ("slave=0x10,3,16,4", "not slave="),
 ])
@@ -141,3 +142,46 @@ def test_big_line_warning_follows_the_gateway_version():
     assert any("firmware without the register pool" in w for w in c.warnings(""))
     assert any("this gateway's firmware (1.4.2)" in w for w in c.warnings("1.4.2"))
     assert not any("more than 8" in w for w in c.warnings("26-12-16.11-54"))
+
+
+# ---------------------------------------------------------------- mode: report / restore
+@pytest.mark.parametrize("line,mask", [
+    ("slave=102,1,816,8,,2s,,restore", 0xFF),
+    ("slave=102,1,816,8,,2s,,restore:0F", 0x0F),
+    ("slave=10,3,16,1,,,,restore", 1),
+    ("slave=10,1,0,32,,,,restore:80000000", 0x80000000),
+    ("slave=10,3,16,1,,,int16,RESTORE", 1),
+    ("slave=10,3,16,1,,,,report", 0),
+    ("slave=10,3,16,1,,,,", 0)])
+def test_restore_mode(line, mask):
+    c = parse("mqtt_broker=192.0.2.10\n" + line + "\n")
+    assert c.errors() == [] and c.slaves[0].restores == mask
+    again = parse(c.render())
+    assert again.slaves[0].restores == mask and again.render() == c.render()
+    assert ("restore" in c.render()) == bool(mask) and "report" not in c.render()
+
+
+@pytest.mark.parametrize("line,why", [
+    ("slave=10,1,0,4,,,,restore:0", "mask 0"),
+    ("slave=10,1,0,4,,,,restore:10", "past the count"),
+    ("slave=10,1,0,4,,,,restore:", "mode: report"),
+    ("slave=10,1,0,4,,,,restore:0x3", "mode: report"),
+    ("slave=10,2,0,4,,,,restore", "FC1 or FC3"),
+    ("slave=10,4,0,4,,,,restore", "FC1 or FC3"),
+    ("slave=10,3,0,4,,,uint32,restore", "16-bit type"),
+    ("slave=10,3,0,33,,,,restore", "count 1-32"),
+    ("slave=10,3,0,999999999,,,,restore", "count 1-60")])
+def test_restore_mode_refused(line, why):
+    assert why in errs("mqtt_broker=192.0.2.10\n" + line + "\n")
+
+
+def test_restore_needs_new_firmware(monkeypatch):
+    c = parse("mqtt_broker=192.0.2.10\nmodbus_restore_delay_ms=500\nslave=10,1,0,4,,,,restore\n")
+    assert "modbus_restore_delay_ms=500" in c.render() and c.errors() == []
+    assert "50-10000" in errs("mqtt_broker=192.0.2.10\nmodbus_restore_delay_ms=49\n")
+    assert "not know" in c.restore_refusal("26-12-27.23-13")             # none released yet: all are too old
+    monkeypatch.setattr(cfgfile, "RESTORE_SINCE", "26-12-30.10-00")
+    assert "not know" in c.restore_refusal("26-12-30.09-59") and "not know" in c.restore_refusal("ota-test-3")
+    assert c.restore_refusal("26-12-30.10-00") == "" and c.warnings("26-12-30.10-00") == []
+    assert c.restore_refusal("") == "" and "not known" in " ".join(c.warnings(""))
+    assert parse(GOOD).restore_refusal("26-12-27.23-13") == ""

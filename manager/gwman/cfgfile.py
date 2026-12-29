@@ -23,6 +23,10 @@ INTERVAL_MIN_MS, INTERVAL_MAX_MS = 10, 3600000
 DEFAULT_INTERVAL_MS = 1000  # MODBUS_INTERVAL_DEFAULT_MS
 DEFAULT_POLL_DELAY_MS = 5   # MODBUS_POLL_DELAY_DEFAULT_MS
 DEFAULT_TIMEOUT_MS = 500    # MODBUS_TIMEOUT_DEFAULT_MS
+DEFAULT_RESTORE_DELAY_MS = 250    # MODBUS_RESTORE_DELAY_DEFAULT_MS
+RESTORE_DELAY_MIN_MS, RESTORE_DELAY_MAX_MS = 50, 10000
+RESTORE_MAX = 32            # a restore line has at most this many values (32-bit mask)
+RESTORE_SINCE = ""          # first firmware version with the 8th slave= field; "": none released yet
 WIDE_TYPES = ("int32", "uint32", "int32_swap", "uint32_swap", "float32", "float32_swap")
 FLOAT_TYPES = ("float32", "float32_swap")
 _DECIMAL_RE = re.compile(r"^(?=\.?\d)\d{0,9}(\.\d*)?$")   # parse_decimal(): "0.5", ".25", "100"
@@ -51,6 +55,34 @@ def parse_interval(text: str) -> int | None:
 def has_register_pool(version: str) -> bool:
     """Firmware versioned by build time (YY-MM-DD.HH-MM) came with the register pool."""
     return bool(_DATE_VERSION_RE.match(version or ""))
+
+
+def has_restore(version: str) -> bool | None:
+    """Does this firmware know the mode field of a slave= line? Older ones skip a line that has
+    it, so its relays would not even be read. None: the version is not known."""
+    if not version:
+        return None
+    return bool(RESTORE_SINCE and _DATE_VERSION_RE.match(version) and version >= RESTORE_SINCE)
+
+
+def parse_mode(text: str, count: int) -> tuple[int, str]:
+    """The mode field: (mask of the restored values, problem). "" and "report": nothing is
+    restored; "restore": all values of the line; "restore:<hex>": bit 0 = its first value."""
+    t = (text or "").strip().lower()
+    if t in ("", "report"):
+        return 0, ""
+    full = (1 << max(0, min(count, MAX_REGS))) - 1
+    if t == "restore":
+        return full, ""
+    m = re.fullmatch(r"restore:([0-9a-f]{1,8})", t)
+    if not m:
+        return 0, "mode: report, restore or restore:<hex mask>"
+    mask = int(m.group(1), 16)
+    if not mask:
+        return 0, "restore mask 0: use report"
+    if mask & ~full:
+        return 0, "restore mask has bits past the count"
+    return mask, ""
 
 
 def norm_mac(mac: str) -> str | None:
@@ -82,6 +114,12 @@ class SlaveLine:
     interval: str = ""
     type: str = ""
     comment: str = ""
+    mode: str = ""                      # "" = report; restore[:<hex mask>], see parse_mode()
+
+    @property
+    def restores(self) -> int:
+        """Mask of the values the gateway puts back after the module lost power; 0: only reports."""
+        return parse_mode(self.mode, self.count)[0]
 
     def problems(self) -> list[str]:
         """Why the firmware would skip this line (parse_slave() in config_parser.c)."""
@@ -110,11 +148,22 @@ class SlaveLine:
                 p.append("32-bit types need FC3 or FC4")
             elif self.count % 2:
                 p.append("32-bit types need an even count")
+        mask, bad = parse_mode(self.mode, self.count)
+        if bad:
+            p.append(bad)
+        elif mask:
+            if self.func not in (1, 3):
+                p.append("restore needs FC1 or FC3 (outputs)")
+            if t in WIDE_TYPES:
+                p.append("restore needs a 16-bit type")
+            if self.count > RESTORE_MAX:
+                p.append(f"restore: count 1-{RESTORE_MAX}")
         return p
 
     def render(self) -> str:
         parts = [str(self.slave), str(self.func), str(self.start), str(self.count)]
-        tail = ["" if self.deadband is None else str(self.deadband), self.interval, self.type]
+        tail = ["" if self.deadband is None else str(self.deadband), self.interval, self.type,
+                "" if self.mode.lower() == "report" else self.mode.lower()]
         while tail and tail[-1] == "":
             tail.pop()
         return "slave=" + ",".join(parts + tail)
@@ -135,6 +184,7 @@ class GatewayConfig:
     modbus_poll_interval: str = ""
     modbus_poll_delay_ms: int | None = None
     modbus_timeout_ms: int | None = None
+    modbus_restore_delay_ms: int | None = None
     stats_interval_s: int | None = None
     slaves: list[SlaveLine] = field(default_factory=list)
     header: str = ""                      # leading comment block, kept as is
@@ -146,7 +196,7 @@ class GatewayConfig:
     GLOBAL_KEYS = ("mqtt_broker", "mqtt_port", "mqtt_topic_prefix", "mqtt_qos", "mqtt_retain",
                    "mqtt_log", "syslog_server", "modbus_baud", "modbus_parity",
                    "modbus_stop_bits", "modbus_poll_interval", "modbus_poll_delay_ms",
-                   "modbus_timeout_ms", "stats_interval_s")
+                   "modbus_timeout_ms", "modbus_restore_delay_ms", "stats_interval_s")
     DEFAULTS = {"mqtt_port": 1883, "mqtt_qos": 1, "mqtt_retain": 1, "mqtt_log": 0,
                 "modbus_baud": 115200, "modbus_parity": "N", "modbus_stop_bits": 1}
 
@@ -191,6 +241,9 @@ class GatewayConfig:
             e.append("modbus_poll_delay_ms: 2-60000")
         if self.modbus_timeout_ms is not None and not 10 <= self.modbus_timeout_ms <= 5000:
             e.append("modbus_timeout_ms: 10-5000")
+        if self.modbus_restore_delay_ms is not None and \
+                not RESTORE_DELAY_MIN_MS <= self.modbus_restore_delay_ms <= RESTORE_DELAY_MAX_MS:
+            e.append(f"modbus_restore_delay_ms: {RESTORE_DELAY_MIN_MS}-{RESTORE_DELAY_MAX_MS}")
         if self.stats_interval_s is not None and not 10 <= self.stats_interval_s <= 3600:
             e.append("stats_interval_s: 10-3600")
         if len(self.slaves) > MAX_SLAVE_LINES:
@@ -201,7 +254,7 @@ class GatewayConfig:
                 e.append(f"{s.render()}: {'; '.join(p)}")
         for line in self.unknown:
             if line.split("=", 1)[0].strip() == "slave":
-                e.append(f"{line}: not slave=<id>,<fc>,<start>,<count>[,<deadband>[,<interval>[,<type>]]]")
+                e.append(f"{line}: not slave=<id>,<fc>,<start>,<count>[,<deadband>[,<interval>[,<type>[,<mode>]]]]")
         for line in self.render().splitlines():
             if len(line) > LINE_MAX and not line.lstrip().startswith("#"):   # comments: harmless
                 e.append(f"line longer than {LINE_MAX} characters: {line[:40]}...")
@@ -216,6 +269,17 @@ class GatewayConfig:
     def pool_used(self) -> int:
         """Slots of the firmware's register pool: one per register, coil or input of an accepted line."""
         return sum(s.count for s in self.slaves[:MAX_SLAVE_LINES] if not s.problems())
+
+    def restore_lines(self) -> list[SlaveLine]:
+        return [s for s in self.slaves if s.restores]
+
+    def restore_refusal(self, fw: str) -> str:
+        """Why this config must not go to a gateway with this firmware; "" when it may."""
+        n = len(self.restore_lines())
+        if not n or has_restore(fw) is not False:
+            return ""
+        return (f"{n} slave line(s) use restore, which this gateway's firmware ({fw}) does not know: it would "
+                "skip them and stop reading those outputs. Update the firmware first or set them to report")
 
     def warnings(self, fw: str | None = None) -> list[str]:
         """Accepted by the firmware, but probably not what was meant.
@@ -235,6 +299,10 @@ class GatewayConfig:
         if big and not has_register_pool(fw or ""):
             who = f"this gateway's firmware ({fw})" if fw else "firmware without the register pool"
             w.append(f"{len(big)} slave line(s) read more than {OLD_MAX_REGS}: {who} skips them")
+        n = len(self.restore_lines())
+        if n and fw is not None and not has_restore(fw):
+            w.append(self.restore_refusal(fw) or f"{n} slave line(s) use restore and the gateway's firmware version "
+                     "is not known: older firmware skips such lines")
         for s in self.slaves:
             if s.deadband and s.func in (1, 2):
                 w.append(f"{s.render()}: deadband is ignored for coils and discrete inputs")
@@ -260,6 +328,10 @@ class GatewayConfig:
 
 
 PARITY_NAMES = {"n": "N", "none": "N", "e": "E", "even": "E", "o": "O", "odd": "O"}
+
+
+# None when the key is missing
+OPTIONAL_NUMBERS = ("modbus_poll_delay_ms", "modbus_timeout_ms", "modbus_restore_delay_ms", "stats_interval_s")
 
 
 def _uint(text: str) -> int:
@@ -298,13 +370,13 @@ def parse(text: str) -> GatewayConfig:
         if key == "slave":
             f = [x.strip() for x in val.split(",")]
             try:
-                if not 4 <= len(f) <= 7:
+                if not 4 <= len(f) <= 8:
                     raise ValueError
                 cfg.slaves.append(SlaveLine(
                     _uint(f[0]), _uint(f[1]), _uint(f[2]), _uint(f[3]),
                     parse_deadband(f[4]) if len(f) > 4 and f[4] else None,
                     f[5] if len(f) > 5 else "", f[6] if len(f) > 6 else "",
-                    "\n".join(pending)))
+                    "\n".join(pending), f[7] if len(f) > 7 else ""))
             except ValueError:
                 cfg.unknown += [f"# {c}" for c in pending] + [line]
             pending = []
@@ -315,7 +387,7 @@ def parse(text: str) -> GatewayConfig:
             cur = getattr(cfg, key)
             if key == "modbus_parity":
                 val = PARITY_NAMES.get(val.lower(), val)
-            if isinstance(cur, int) or key in ("modbus_poll_delay_ms", "modbus_timeout_ms", "stats_interval_s"):
+            if isinstance(cur, int) or key in OPTIONAL_NUMBERS:
                 try:
                     setattr(cfg, key, _uint(val))
                 except ValueError:

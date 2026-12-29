@@ -39,6 +39,9 @@ from `config_parser.h` / `device_config.h` are missing:
   32-bit types only with FC3/FC4 and an even number of registers; `deadband` only FC3/FC4, a whole
   number 0–65535, on `float32` lines any non-negative decimal (`0.5`);
 - `interval` in the firmware format (`250`, `250ms`, `5s`, `2min`, `20Hz`; 10 ms – 1 h), `modbus_poll_interval` included;
+- the 8th `slave=` field, mode: `report` (default, not written), `restore` or `restore:<hex mask>` (bit 0 = first
+  value; not 0, no bit past the count); only FC1, or FC3 with a 16-bit type, and at most 32 values.
+  `modbus_restore_delay_ms` 50–10000 (default 250);
 - `mqtt_broker` required; at least one `slave=` line (as long as the firmware requires it, see "Required firmware changes" item 1);
 - file size counted as it is stored on TFTP (with CRLF, if the file has CRLF), limit 8192 B (2048 B before streamed parsing);
 - unknown keys: a warning instead of silently passing them (the typo `modbus_timout_ms` gives the default 500 ms today).
@@ -158,6 +161,23 @@ F2 29.4%) checked by hand outside the repo: the model gives exactly these number
   another speed are greyed out) and ✕ remove. Every change is made on the device's page: name, address,
   type, reply time and every `slave=` line (function, address, count, deadband, period, data type,
   comment), with an empty row to add one.
+- **Outputs after a power loss** (2026-12-29): a relay module that lost its power comes back with its outputs in
+  its own default state. For each line of outputs the device page offers "report only" (default) or "restore",
+  with a tick per output to leave some alone. The choice appears only on lines that show outputs of the device
+  type (`outputs` of the profile: MR-RO-4, SDM-16RO).
+  - Restoring puts back the last state the gateway knows, on and off, one output after another. It works only
+    while the gateway keeps running: after its own restart the first read counts as the wanted state, so a power
+    cut that also restarts the gateway restores nothing.
+  - Do not use it for gates, door strikes, blinds and other pulse outputs, nor for anything that must not start
+    by itself when the power returns. The page says so.
+  - Older firmware skips a line with the 8th field, so the panel does not write such a config to a gateway whose
+    firmware is older than `RESTORE_SINCE` in `gwman/cfgfile.py` (config text, bus of a plan, line of another
+    gateway), nor does it install an older firmware on a gateway that uses it. A plan may hold it: it is a draft.
+    With an unknown version it writes and warns. While `RESTORE_SINCE` is empty, every known version is refused.
+  - The gateway page shows `restored` from `<prefix>/stats`; `restore_held` (lines whose restoring is on hold after
+    too many tries) goes to "Needs attention". Firmware that does not send them: not shown.
+  - The register form has the modules' own settings to read: MR-RO-4 state memory (518/534/550/566, 1 = on) and time
+    since power-on (1024–1025), SDM-16RO default state (12) and watchdog (8). Not checked on a module from the panel.
 - **Names and types** are kept per slave: in the settings for a gateway (`<prefix>:<slave>`, also editable
   on the gateway page) and in the plan for its buses. A new plan copies them from the gateways, a move
   takes them along, and assigning a bus hands them to the gateway.

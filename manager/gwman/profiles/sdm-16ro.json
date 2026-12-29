@@ -1,6 +1,7 @@
 {
   "name": "SDM-16RO (16 relay outputs)",
   "note": "Outputs 1-16 in coils 816-831.",
+  "power_loss": "This module does not remember its outputs: it starts with the default state from register 12; its watchdog is in register 8.",
   "response_ms": 6,
   "reads": [
     {
@@ -20,6 +21,18 @@
       "fc": 1,
       "addr": 816,
       "count": 16
+    },
+    {
+      "label": "Default output state at start",
+      "fc": 3,
+      "addr": 12,
+      "count": 1
+    },
+    {
+      "label": "Watchdog",
+      "fc": 3,
+      "addr": 8,
+      "count": 1
     }
   ],
   "outputs": [

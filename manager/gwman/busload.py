@@ -141,6 +141,8 @@ class Measured:
     writes_failed: int | None = None
     silent_lines: int | None = None
     noisy: int | None = None            # transactions with UART noise, good replies too; None: not reported
+    restored: int | None = None         # outputs put back after a module lost power
+    restore_held: int | None = None     # lines whose restoring is on hold now: too many tries
 
     @property
     def noisy_pct(self) -> float:
@@ -175,13 +177,16 @@ def parse_stats(text: str) -> Measured | None:
 
 def from_json(d: dict | None) -> Measured | None:
     """<prefix>/stats: {"interval", "polls", "ok", "timeout", "uart_err", "bad", "missed",
-    "writes_ok", "writes_failed", "silent", ...}, newer firmware also "noisy"; counts are for the last interval."""
+    "writes_ok", "writes_failed", "silent", ...}, newer firmware also "noisy",
+    "restored" and "restore_held" (a state, not a count); counts are for the last interval."""
     if not d or not d.get("interval"):
         return None
     n = lambda k: int(d.get(k) or 0)
     return Measured(n("interval"), n("polls") // n("interval"), n("ok"), n("timeout"), n("uart_err"),
                     n("bad"), n("missed"), n("writes_ok"), n("writes_failed"), n("silent"),
-                    n("noisy") if "noisy" in d else None)
+                    n("noisy") if "noisy" in d else None,
+                    n("restored") if "restored" in d else None,
+                    n("restore_held") if "restore_held" in d else None)
 
 
 def measured(stats: dict | None, line: str) -> Measured | None:

@@ -48,3 +48,16 @@ def test_move_copy_collisions(tmp_path):
     assert (tmp_path / f"{B}.cfg").read_bytes().count(b"\r\n") == 2          # bytes as they were
     assert (tmp_path / f"{B}.cfg.bak").read_bytes() == b"mqtt_broker=1.2.3.4\n"
     assert lines.collisions(tmp_path) == {"modbus/F2": [B, C]}
+
+
+def test_outputs_that_may_be_restored():
+    from gwman.cfgfile import SlaveLine
+    ps = devtypes.load_profiles()
+    ro, sdm = ps["mr-ro-4"], ps["sdm-16ro"]
+    assert ro.output_numbers(3) == {16: 1, 32: 2, 48: 3, 64: 4} and ro.output_numbers(1)[3] == 4
+    assert sdm.output_numbers(1)[831] == 16 and sdm.output_numbers(4) == {}
+    assert ro.restore_problem(SlaveLine(1, 3, 16, 1, mode="restore")) == ""
+    assert "17, 18 is not an output" in ro.restore_problem(SlaveLine(1, 3, 16, 3, mode="restore"))
+    assert ro.restore_problem(SlaveLine(1, 3, 16, 3, mode="restore:1")) == ""
+    assert ps["mr-di-4"].restore_problem(SlaveLine(1, 3, 16, 4, mode="restore"))
+    assert ps["generic"].restore_problem(SlaveLine(1, 3, 16, 4, mode="restore")) == ""

@@ -37,7 +37,7 @@ A device moves with all its lines, only between buses of the same speed and fram
       <td class="mono"><a href="{{ dev }}" title="Edit">{{ d.slave }}</a></td>
       <td class="ellipsis" title="{{ nm or '' }}{{ ' · ' if nm and t }}{{ profiles[t].name if t }}">{% if nm %}<b>{{ nm }}</b>{% else %}<span class="muted">no name</span>{% endif %}
         <br><span class="muted small">{{ profiles[t].name if t else 'type unknown' }}</span></td>
-      <td>{{ d.lines }}</td><td class="nowrap">{{ '%.1f' % d.pct }} %</td><td>{{ d.response_ms }}</td>
+      <td>{{ d.lines }}{% if d.slave in restoring[b.id] %} <span class="muted small" title="The gateway puts its outputs back after a power loss of the module">restore</span>{% endif %}</td><td class="nowrap">{{ '%.1f' % d.pct }} %</td><td>{{ d.response_ms }}</td>
       <td class="acts">
         <a href="{{ dev }}" class="icon" title="Edit slave {{ d.slave }}">✎</a>
         {% set pid_ = 'mv-' ~ b.id ~ '-' ~ d.slave %}

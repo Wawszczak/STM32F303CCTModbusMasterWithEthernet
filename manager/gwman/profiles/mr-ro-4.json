@@ -1,6 +1,7 @@
 {
   "name": "F&F MR-RO-4 (4 relays)",
   "note": "Relay state in holding registers 16/32/48/64 (and coils 0-3); counters as 32-bit values after each state register.",
+  "power_loss": "This module can keep the relay state by itself: registers 518/534/550/566 (relays 1-4), 1 = memory on. With its own memory on, restore is not needed.",
   "response_ms": 6,
   "reads": [
     {
@@ -38,6 +39,36 @@
       "fc": 1,
       "addr": 0,
       "count": 4
+    },
+    {
+      "label": "Relay 1 own state memory (1 = on)",
+      "fc": 3,
+      "addr": 518,
+      "count": 1
+    },
+    {
+      "label": "Relay 2 own state memory (1 = on)",
+      "fc": 3,
+      "addr": 534,
+      "count": 1
+    },
+    {
+      "label": "Relay 3 own state memory (1 = on)",
+      "fc": 3,
+      "addr": 550,
+      "count": 1
+    },
+    {
+      "label": "Relay 4 own state memory (1 = on)",
+      "fc": 3,
+      "addr": 566,
+      "count": 1
+    },
+    {
+      "label": "Time since power-on (s, low word first)",
+      "fc": 3,
+      "addr": 1024,
+      "count": 2
     }
   ],
   "outputs": [

@@ -53,9 +53,12 @@ FIELDS = (
           placeholder="e.g. 500ms, 2s, 20Hz", help="Lines without their own period are read this often."),
     Field("modbus_poll_delay_ms", "Gap between requests (ms)", "Modbus", 5, "5", number=(2, 60000)),
     Field("modbus_timeout_ms", "Reply timeout (ms)", "Modbus", 500, "500", number=(10, 5000)),
+    Field("modbus_restore_delay_ms", "Gap between restored outputs (ms)", "Modbus", cfgfile.DEFAULT_RESTORE_DELAY_MS,
+          str(cfgfile.DEFAULT_RESTORE_DELAY_MS), number=(cfgfile.RESTORE_DELAY_MIN_MS, cfgfile.RESTORE_DELAY_MAX_MS),
+          help="Only for lines set to restore: outputs are put back one after another, at least this far apart."),
 )
 # Optional numbers are None in GatewayConfig when missing; show their firmware default anyway.
-_OPTIONAL_NONE = {"stats_interval_s", "modbus_poll_delay_ms", "modbus_timeout_ms"}
+_OPTIONAL_NONE = set(cfgfile.OPTIONAL_NUMBERS)
 GROUPS = ("MQTT", "Log", "Modbus")
 
 

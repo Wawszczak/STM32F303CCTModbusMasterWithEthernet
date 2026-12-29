@@ -431,6 +431,13 @@ def create_app(opt: Options) -> FastAPI:
             h, l = healths.get(g.mac), loads.get(g.mac)
             if h and h.level in ("warn", "error"):
                 attention.append((h.level, g, f"{who}: " + ", ".join(h.reasons)))
+            m = measured.get(g.mac)
+            if m and m.restore_held:
+                attention.append(("error", g, f"{who}: restoring outputs is on hold on {m.restore_held} line"
+                                  f"{'s' if m.restore_held > 1 else ''} after too many tries: check the module's power"))
+            c = cfgs.get(g.mac)
+            if c and c.restore_refusal(g.version):
+                attention.append(("error", g, f"{who}: {c.restore_refusal(g.version)}"))
             if g.silent:
                 attention.append(("error", g, f"{who}: silent " + "; ".join(g.silent)))
             if l and l.problems:
@@ -465,6 +472,9 @@ def create_app(opt: Options) -> FastAPI:
                                busiest=busiest, busiest_gw=core.registry.get(busiest[2]) if busiest else None,
                                devices=sum(len(l.devices) for l in loads.values() if l)))
 
+    def profiles_json() -> str:
+        return json.dumps({k: p.as_dict() for k, p in core.profiles.items()}).replace("</", "<\\/")
+
     def gateway_or_404(mac: str):
         g = core.registry.get(mac)
         if not g:
@@ -490,7 +500,7 @@ def create_app(opt: Options) -> FastAPI:
                     prefix=prefix, running_as=core.topic(g.mac), recent=recent,
                     lost=core.lost_devices(g.mac, cfg) if cfg else {}, cfg=cfg, devices=devices, types=types, names=names, others=others, twins=twins,
                     profiles=core.profiles, functions=devtypes.FUNCTIONS,
-                    profiles_json=json.dumps({k: p.as_dict() for k, p in core.profiles.items()}).replace("</", "<\\/"),
+                    profiles_json=profiles_json(),
                     write_functions=devtypes.WRITE_FUNCTIONS, read_max=devtypes.READ_MAX,
                     msg=request.query_params.get("msg", ""), err=request.query_params.get("err", ""),
                     cfg_errors=cfg.errors() if cfg else [], cfg_warnings=cfg.warnings(g.version or "") if cfg else [],
@@ -553,6 +563,10 @@ def create_app(opt: Options) -> FastAPI:
         g = gateway_or_404(mac)
         core.keep_live(g.mac)
         try:
+            other = core.read_cfg(src) if cfgfile.norm_mac(src) else None
+            refusal = other.restore_refusal(g.version) if other else ""
+            if refusal:
+                raise lines.LineError(refusal)
             op = lines.copy if mode == "copy" else lines.move
             msg = op(core.opt.tftp_dir, src, g.mac, overwrite=bool(overwrite))
         except lines.LineError as ex:
@@ -611,7 +625,7 @@ def create_app(opt: Options) -> FastAPI:
     async def cfg_save(request: Request, mac: str, text: str = Form(...)):
         g = gateway_or_404(mac)
         cfg = cfgfile.parse(text)
-        errors = cfg.errors()
+        errors = cfg.errors() + [x for x in [cfg.restore_refusal(g.version)] if x]
         if errors:
             return page(request, "error.html", message="Config not saved: " + "; ".join(errors))
         old = core.read_cfg(g.mac)          # a browser always sends CRLF: keep the file's own line ends
@@ -764,6 +778,7 @@ def create_app(opt: Options) -> FastAPI:
                     missing=plan_missing(plan),
                     types={b.id: plan_meta(plan, b)[0] for b in plan.buses},
                     names={b.id: plan_meta(plan, b)[1] for b in plan.buses},
+                    restoring={b.id: {s.slave for s in b.config().restore_lines()} for b in plan.buses},
                     gw_names={g.mac: g.name or g.mac for g, _ in gws},
                     gw_lines={g.mac: core.prefix(g.mac) for g, _ in gws},
                     profiles=core.profiles, functions=devtypes.FUNCTIONS, data_types=cfgfile.TYPES,
@@ -912,18 +927,21 @@ def create_app(opt: Options) -> FastAPI:
     def device_page(request: Request, plan, b, slave: int, rows: list[dict], addr: str, type_id: str,
                     reply: str, dev_name: str, err: str = ""):
         model = core.profiles[type_id].response_ms if type_id in core.profiles else plan.default_response_ms
+        g = core.registry.get(b.mac) if b.mac else None
         r = page(request, "device.html", plan=plan, bus=b, slave=slave, rows=rows, addr=addr, type_id=type_id,
                  reply=reply, reply_model=model, dev_name=dev_name, err=err, profiles=core.profiles, functions=devtypes.FUNCTIONS, data_types=cfgfile.TYPES,
-                 max_regs=cfgfile.MAX_REGS, max_bits=cfgfile.MAX_BITS)
+                 max_regs=cfgfile.MAX_REGS, max_bits=cfgfile.MAX_BITS,
+                 gw=g, gw_restore=cfgfile.has_restore(g.version) if g else None,
+                 profiles_json=profiles_json())
         r.status_code = 400 if err else 200
         return r
 
     def line_row(s: cfgfile.SlaveLine | None) -> dict:
         if s is None:
-            return dict(fc="3", start="", count="", deadband="", interval="", type="", comment="")
+            return dict(fc="3", start="", count="", deadband="", interval="", type="", comment="", mode="")
         return dict(fc=str(s.func), start=str(s.start), count=str(s.count),
                     deadband="" if s.deadband is None else str(s.deadband), interval=s.interval,
-                    type=s.type, comment=s.comment.replace("\n", " "))
+                    type=s.type, comment=s.comment.replace("\n", " "), mode=s.mode.lower())
 
     @web.get("/plans/{pid}/bus/{bid}/device/{slave}", response_class=HTMLResponse)
     async def plan_device(request: Request, pid: str, bid: str, slave: int):
@@ -951,7 +969,7 @@ def create_app(opt: Options) -> FastAPI:
         f = await request.form()
         n = int(f.get("rows") or 0)
         rows = [{k: str(f.get(f"{k}_{i}", "")).strip()
-                 for k in ("fc", "start", "count", "deadband", "interval", "type", "comment", "del")}
+                 for k in ("fc", "start", "count", "deadband", "interval", "type", "comment", "mode", "del")}
                 for i in range(n)]
         addr, type_id = str(f.get("addr", "")).strip(), str(f.get("devtype", ""))
         reply = str(f.get("reply_ms", "")).strip().replace(",", ".")
@@ -966,7 +984,7 @@ def create_app(opt: Options) -> FastAPI:
                     lns.append(cfgfile.SlaveLine(
                         new, int(rw["fc"]), int(rw["start"]), int(rw["count"]),
                         cfgfile.parse_deadband(rw["deadband"]) if rw["deadband"] else None,
-                        rw["interval"], rw["type"], rw["comment"]))
+                        rw["interval"], rw["type"], rw["comment"], rw["mode"]))
                 except ValueError:
                     raise ValueError(f"line {i}: address and count are whole numbers, deadband a number")
             try:
@@ -975,6 +993,11 @@ def create_app(opt: Options) -> FastAPI:
                 raise PlanError("reply time: a number of milliseconds")
             if ms is not None and not 0 <= ms <= 5000:
                 raise PlanError("reply time 0-5000 ms")
+            prof = core.profiles.get(type_id)
+            for i, ln in enumerate(lns, 1):
+                bad = prof.restore_problem(ln) if prof else ""
+                if bad:
+                    raise PlanError(f"line {i}: {bad}")
             plan_meta_keep(plan, b)
             msg = plan.set_device(bid, slave, lns)
             plan.set_name(bid, new, dev_name)
@@ -1046,13 +1069,15 @@ def create_app(opt: Options) -> FastAPI:
             if line and o.mac != g.mac and st == "online" and line in (core.prefix(o.mac), core.topic(o.mac)):
                 return back(pid, err=f"{b.name} not assigned to {g.name or g.mac}: {o.name or o.mac} ({o.mac}) is online "
                                      f"with its line {line}, and two gateways would publish under it")
+        c = b.config()
+        if c.restore_refusal(g.version):
+            return back(pid, err=f"{b.name} not assigned to {g.name or g.mac}: {c.restore_refusal(g.version)}")
         core.keep_live(g.mac)
         try:
             lines.install(core.opt.tftp_dir, g.mac, b.cfg, overwrite=bool(overwrite))
         except lines.LineError as ex:
             return back(pid, err=str(ex))
         b.mac = g.mac
-        c = b.config()
         prefix = c.mqtt_topic_prefix or core.prefix(g.mac)
         types, names = plan_meta(plan, b)
         slaves = {s.slave for s in c.slaves}
@@ -1072,7 +1097,10 @@ def create_app(opt: Options) -> FastAPI:
         plan.log.append(f"bus {b.name} written to {old or g.mac}")
         core.plans.save(plan)
         core.refresh_prefixes()
-        return back(pid, msg=f"{b.name} written as {g.mac}.cfg; restart the gateway to load it")
+        note = ""
+        if c.restore_lines() and cfgfile.has_restore(g.version) is None:
+            note = ". Its firmware version is not known: older firmware skips the lines set to restore"
+        return back(pid, msg=f"{b.name} written as {g.mac}.cfg; restart the gateway to load it{note}")
 
     @web.post("/plans/{pid}/delete")
     async def plan_delete(pid: str):
@@ -1167,6 +1195,10 @@ def create_app(opt: Options) -> FastAPI:
                 raise firmware.FirmwareError("type the file name to confirm")
             targets = [firmware.Target(mac=m, name=known[m][0].name, prefix=known[m][1],
                                        from_version=known[m][0].version) for m in macs if m in known]
+            for t in targets:                # e.g. a step back to an older version
+                c = core.read_cfg(t.mac)
+                if c and c.restore_refusal(info.version):
+                    raise firmware.FirmwareError(f"{t.name or t.mac}: {c.restore_refusal(info.version)}")
             core.updater.start(name, info.version, targets)
             msg = f"Updating {len(targets)} gateway(s) to {info.version}"
         except firmware.FirmwareError as ex:

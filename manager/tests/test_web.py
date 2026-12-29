@@ -788,3 +788,80 @@ def test_plan_assign_is_hard_to_get_wrong(client):
     core.plans.save(plan)
     assert "Assign Climate-9600 to gateway" in part() and f'{MAC}" selected' not in part() and f'{MAC_B}" selected' not in part()
     assert f">Climate · modbus/T1 · {MAC}</option>" in part()
+
+
+# ---------------------------------------------------------------- restore after a power loss
+CFG_RO = ("mqtt_broker=192.0.2.10\nmqtt_topic_prefix=modbus/R1\n"
+          "slave=102,1,816,8,,2s\nslave=102,1,824,8,,2s\n")
+NEW_FW, OLD_FW = "26-12-30.10-00", "26-12-27.23-13"
+
+
+def test_restore_in_the_plan_form(client, monkeypatch):
+    monkeypatch.setattr("gwman.cfgfile.RESTORE_SINCE", NEW_FW)
+    core = client.core
+    configured(client, MAC, CFG_RO, "R1")
+    core.registry.on_info(MAC, {"fw": OLD_FW})
+    token = csrf(client)
+    client.post("/plans", data={"csrf": token, "name": "p"})
+    url = "/plans/p/bus/r1/device/102"
+    form = client.get(url).text
+    assert 'name="mode_0" value=""' in form and "does not remember its outputs" in form
+    assert f"runs firmware {OLD_FW}" in form
+    rows = {"csrf": token, "addr": "102", "name": "relays", "devtype": "sdm-16ro", "rows": "3", "reply_ms": "",
+            "fc_0": "1", "start_0": "816", "count_0": "8", "interval_0": "2s", "mode_0": "restore:f3",
+            "fc_1": "1", "start_1": "824", "count_1": "8", "interval_1": "2s", "mode_1": "",
+            "fc_2": "3", "start_2": "", "count_2": ""}
+    bad = client.post(url, data={**rows, "start_0": "800"})
+    assert bad.status_code == 400 and "is not an output of SDM-16RO" in bad.text and 'value="restore:f3"' in bad.text
+    assert "mask 0" in client.post(url, data={**rows, "mode_0": "restore:0"}).text
+    client.post(url, data=rows)
+    b = core.plans.load("p").bus("r1")
+    assert "slave=102,1,816,8,,2s,,restore:f3\n" in b.cfg and "slave=102,1,824,8,,2s\n" in b.cfg
+    assert 'value="restore:f3"' in client.get(url).text and ">restore</span>" in client.get("/plans/p").text
+    # an edit of the whole text and of the bus settings keep the field
+    client.post("/plans/p/bus/r1/cfg", data={"csrf": token, "text": b.cfg.replace("824,8,,2s", "824,8,,5s")})
+    assert "816,8,,2s,,restore:f3" in core.plans.load("p").bus("r1").cfg
+
+    # old firmware: refused and the file untouched; new firmware: written; unknown: written with a warning
+    before = core.cfg_path(MAC).read_text()
+    apply = lambda: client.post("/plans/p/bus/r1/apply", data={"csrf": token, "mac": MAC, "overwrite": "1"}).text
+    assert "R1 not assigned" in apply() and core.cfg_path(MAC).read_text() == before
+    core.registry.get(MAC).version = ""
+    assert "firmware version is not known" in apply() and "restore:f3" in core.cfg_path(MAC).read_text()
+    core.registry.get(MAC).version = NEW_FW
+    page = apply()
+    assert "restart the gateway to load it" in page and "not known" not in page
+
+
+def test_restore_refused_outside_the_plan(client, monkeypatch):
+    monkeypatch.setattr("gwman.cfgfile.RESTORE_SINCE", NEW_FW)
+    core = client.core
+    configured(client, MAC, CFG_RO, "R1")
+    core.registry.on_info(MAC, {"fw": OLD_FW})
+    token = csrf(client)
+    want = CFG_RO.replace("824,8,,2s", "824,8,,2s,,restore")
+    r = client.post(f"/gw/{MAC}/cfg", data={"csrf": token, "text": want})
+    assert "Config not saved" in r.text and "restore" not in core.cfg_path(MAC).read_text()
+    # the file came another way: an error on the dashboard
+    core.cfg_path(MAC).write_text(want)
+    assert "does not know" in client.get("/").text
+    # another board must not take the line over either
+    core.logs.add(logs.entry_from_json(ev("dnsmasq-tftp", f"file /data/tftp/{MAC_B}.cfg not found for 10.0.0.6")))
+    core.registry.on_info(MAC_B, {"fw": OLD_FW})
+    r = client.post(f"/gw/{MAC_B}/line", data={"csrf": token, "src": MAC, "mode": "move"})
+    assert "does not know" in r.text and core.cfg_path(MAC).exists() and not core.cfg_path(MAC_B).exists()
+    core.registry.on_info(MAC, {"fw": NEW_FW})
+    assert "does not know" not in client.get("/").text
+
+
+def test_restore_counters(client):
+    core = client.core
+    configured(client, MAC, CFG_RO, "R1")
+    stats = {"interval": 60, "polls": 60, "ok": 60}
+    core.registry.on_stats(MAC, stats)
+    assert "outputs restored" not in client.get(f"/gw/{MAC}").text
+    core.registry.on_stats(MAC, {**stats, "restored": 3, "restore_held": 0})
+    assert "outputs restored after a power loss: 3" in client.get(f"/gw/{MAC}").text and "on hold" not in client.get("/").text
+    core.registry.on_stats(MAC, {**stats, "restored": 0, "restore_held": 1})
+    assert "on hold on 1 line after too many tries" in client.get(f"/gw/{MAC}").text
+    assert "restoring outputs is on hold on 1 line after" in client.get("/").text

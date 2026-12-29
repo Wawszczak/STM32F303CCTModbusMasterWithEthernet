@@ -52,6 +52,7 @@
     <dt>RS-485</dt><dd>{{ cfg.modbus_baud or 9600 }} baud, {{ {'N':'no parity','E':'even parity','O':'odd parity'}.get(cfg.modbus_parity, cfg.modbus_parity) }}, {{ cfg.modbus_stop_bits or 1 }} stop bit{{ 's' if cfg.modbus_stop_bits == 2 }}</dd>
     <dt>Default period</dt><dd>{{ cfg.modbus_poll_interval or '1s (default)' }}</dd>
     <dt>Gap / timeout</dt><dd>{{ cfg.modbus_poll_delay_ms or '5 (default)' }} ms / {{ cfg.modbus_timeout_ms or '500 (default)' }} ms</dd>
+    {% if cfg.restore_lines() %}<dt>Restore outputs</dt><dd>{{ cfg.restore_lines()|length }} line{{ 's' if cfg.restore_lines()|length > 1 }}, {{ cfg.modbus_restore_delay_ms if cfg.modbus_restore_delay_ms is not none else '250 (default)' }} ms apart</dd>{% endif %}
     <dt>Bus report</dt><dd>every {{ cfg.stats_interval_s or 60 }} s</dd>
     <dt>Slave lines</dt><dd>{{ cfg.slaves|length }} <a class="small" href="#cfgfile">edit file</a></dd>
   </dl>
@@ -151,6 +152,7 @@
         uart err {{ measured.uart_err }}, bad {{ measured.bad }},
         {% if measured.noisy is not none %}<span class="{{ 'lvl warn' if measured.noisy_pct >= noisy_warn }}" title="Transactions in which the receiver saw noise on the bus, good replies too. Many of them: check cable, termination and star wiring.">noisy {{ measured.noisy }}{% if measured.noisy %} ({{ '%.2g' % measured.noisy_pct }} %){% endif %}</span>,{% endif %}
         <span class="{{ 'lvl error' if measured.slots_missed else '' }}">slots missed {{ measured.slots_missed }}</span>
+        {% if measured.restored is not none %}<br>outputs restored after a power loss: {{ measured.restored }}{% if measured.restore_held %}, <span class="lvl error">on hold on {{ measured.restore_held }} line{{ 's' if measured.restore_held > 1 }} after too many tries</span>{% endif %}{% endif %}
         {% else %}<span class="muted">no bus report yet (<code>/stats</code> or “[MB] Stats” in the log)</span>{% endif %}</td>
     </tr></tbody>
   </table>

@@ -87,3 +87,4 @@ button:disabled{opacity:.5;cursor:default}
 .popup{border:1px solid var(--line);border-radius:8px;padding:.8rem 1rem;background:var(--card);color:var(--fg);box-shadow:0 6px 24px rgba(0,0,0,.18);min-width:18rem}
 .popup p{margin:0 0 .5rem}.popup select{width:100%;margin-bottom:.6rem}.popup::backdrop{background:rgba(0,0,0,.15)}
 .setctl input.wide{min-width:24rem}
+.devform td.restore select{min-width:8.5rem}.devform .outs{display:grid;grid-template-columns:repeat(4,auto);gap:.1rem .6rem;justify-content:start;margin-top:.3rem}.devform table.lines input[type=checkbox]{width:auto}

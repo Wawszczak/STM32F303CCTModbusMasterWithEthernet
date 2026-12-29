@@ -233,3 +233,67 @@ for (const sform of document.querySelectorAll('form.settings')) {
     });
   }
 }
+
+// Device lines of a plan: "after power loss" for lines that show outputs. The hidden field holds
+// the mode of the slave= line: "" (report), "restore" or "restore:<hex mask>", bit 0 = first value.
+for (const dform of document.querySelectorAll('form.devform')) {
+  const profiles = JSON.parse(document.getElementById('profiles').textContent);
+  const type = dform.elements.devtype, help = dform.querySelector('.restorehelp');
+  const cells = [...dform.querySelectorAll('td.restore')].map((td, i) => {
+    const el = n => dform.elements[n + '_' + i];
+    const mode = td.querySelector('.mode');
+    const pick = document.createElement('select');
+    pick.innerHTML = '<option value="">report only</option><option value="restore">restore</option>';
+    pick.setAttribute('aria-label', 'After power loss');
+    const outs = document.createElement('div');
+    outs.className = 'outs';
+    td.append(pick, outs);
+    const off = new Set();                     // addresses the user excluded
+    const m = /^restore(?::([0-9a-f]+))?$/.exec(mode.value.trim().toLowerCase());
+    pick.value = m ? 'restore' : '';
+    if (m && m[1]) {
+      const mask = parseInt(m[1], 16);
+      for (let b = 0; b < Math.min(+el('count').value, 32); b++) if (!((mask >>> b) & 1)) off.add(+el('start').value + b);
+    }
+    return {el, mode, pick, outs, off};
+  });
+  const draw = () => {
+    const prof = profiles[type.value];
+    let any = false, restoring = false;
+    for (const c of cells) {
+      const start = parseInt(c.el('start').value, 10), n = Math.min(parseInt(c.el('count').value, 10) || 0, 32);
+      const numbers = (prof && prof.numbers[c.el('fc').value]) || {};
+      const addrs = isNaN(start) ? [] : Array.from({length: n}, (_, b) => start + b);
+      const isOut = addrs.some(a => numbers[a]);
+      const shown = isOut || !!c.pick.value;    // a mode set by hand in the text stays visible
+      c.pick.hidden = !shown;
+      any = any || shown;
+      const on = c.pick.value === 'restore';
+      restoring = restoring || on;
+      const can = a => !isOut || !!numbers[a];
+      let mask = 0;
+      addrs.forEach((a, b) => { if (can(a) && !c.off.has(a)) mask += 2 ** b; });
+      const full = 2 ** n - 1;
+      c.mode.value = !on ? '' : mask === full && n ? 'restore' : 'restore:' + mask.toString(16);
+      c.outs.replaceChildren(...(on && n > 1 ? addrs.filter(can) : []).map(a => {
+        const l = document.createElement('label'), box = document.createElement('input');
+        box.type = 'checkbox';
+        box.checked = !c.off.has(a);
+        box.addEventListener('change', () => { box.checked ? c.off.delete(a) : c.off.add(a); draw(); });
+        l.className = 'check small';
+        l.title = 'address ' + a;
+        l.append(box, ' ' + (numbers[a] || a));
+        return l;
+      }));
+    }
+    help.hidden = !any;
+    dform.querySelector('.restorewarn').hidden = !restoring;
+    dform.querySelector('.powerloss').textContent = (prof && prof.power_loss) || '';
+  };
+  type.addEventListener('change', draw);
+  for (const c of cells) {
+    c.pick.addEventListener('change', draw);
+    for (const n of ['fc', 'start', 'count']) c.el(n).addEventListener('input', draw);
+  }
+  draw();
+}

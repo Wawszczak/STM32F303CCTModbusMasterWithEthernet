@@ -37,7 +37,7 @@ Fill in the empty row to add a line; tick "remove" to drop one.</p>
   <fieldset>
     <legend>Lines read</legend>
     <table class="list compact lines">
-      <thead><tr><th>Function</th><th>Address</th><th>Count</th><th>Deadband</th><th>Period</th><th>Data type</th><th>Comment</th><th></th></tr></thead>
+      <thead><tr><th>Function</th><th>Address</th><th>Count</th><th>Deadband</th><th>Period</th><th>Data type</th><th>After power loss</th><th>Comment</th><th></th></tr></thead>
       <tbody>
       {% for r in rows %}{% set i = loop.index0 %}{% set blank = loop.last and not r.start %}
       <tr{{ ' class=newline' if blank }}>
@@ -47,6 +47,7 @@ Fill in the empty row to add a line; tick "remove" to drop one.</p>
         <td><input name="deadband_{{ i }}" value="{{ r.deadband }}" class="num" placeholder="0"></td>
         <td><input name="interval_{{ i }}" value="{{ r.interval }}" placeholder="bus default"></td>
         <td><select name="type_{{ i }}"><option value="">uint16</option>{% for t in data_types if t != 'uint16' %}<option {{ 'selected' if t == r.type|lower }}>{{ t }}</option>{% endfor %}</select></td>
+        <td class="restore"><input type="hidden" name="mode_{{ i }}" value="{{ r.mode }}" class="mode"></td>
         <td><input name="comment_{{ i }}" value="{{ r.comment }}" maxlength="80"></td>
         <td>{% if not blank %}<label class="check small"><input type="checkbox" name="del_{{ i }}" value="1" {{ 'checked' if r.del }}> remove</label>{% endif %}</td>
       </tr>
@@ -54,8 +55,18 @@ Fill in the empty row to add a line; tick "remove" to drop one.</p>
       </tbody>
     </table>
     <p class="muted small">Deadband: publish only when a value moved at least this far (FC3/FC4; a decimal on float32 lines). Period: e.g. 100ms, 2s, 20Hz.</p>
+    <div class="restorehelp" hidden>
+      <p class="muted small">After power loss (output lines only): when the module comes back with its outputs changed, the gateway either just <b>reports</b>
+      it or <b>restores</b> the last state, on and off. Untick the outputs it must leave alone.
+      It works only while the gateway itself stays powered: after its own restart it takes the outputs as it finds them.</p>
+      <p class="muted small powerloss"></p>
+      <p class="lvl warn small restorewarn" hidden>▲ Do not restore gates, door strikes, blinds and other pulse outputs, nor anything that must not start by itself when the power returns.</p>
+      {% if gw and gw_restore is false %}<p class="lvl warn small">▲ {{ gw.name or gw.mac }} runs firmware {{ gw.version }}, which does not know restore: this bus cannot be assigned to it until it is updated.</p>
+      {% elif gw and gw_restore is none %}<p class="lvl warn small">▲ The firmware version of {{ gw.name or gw.mac }} is not known: older firmware skips lines set to restore.</p>{% endif %}
+    </div>
   </fieldset>
   <div class="row"><button class="primary">Save</button>
     <a class="button" href="{{ base }}/plans/{{ plan.id }}#bus-{{ bus.id }}">Cancel</a></div>
 </form>
+<script type="application/json" id="profiles">{{ profiles_json|safe }}</script>
 {% endblock %}
