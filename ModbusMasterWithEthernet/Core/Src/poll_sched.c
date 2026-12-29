@@ -11,6 +11,7 @@ void sched_init(PollSched *s, const uint32_t *period, uint8_t count, uint32_t no
     if (count > MODBUS_MAX_SLAVES) count = MODBUS_MAX_SLAVES;
     s->count = count;
     s->skipped = 0;
+    for (uint8_t i = 0; i < sizeof(s->woken) / sizeof(s->woken[0]); i++) s->woken[i] = 0;
     for (uint8_t i = 0; i < count; i++) {
         s->period[i] = period[i] ? period[i] : 1u;
         s->polls[i] = 0;
@@ -74,9 +75,23 @@ bool sched_silent(const PollSched *s, uint8_t line)
 bool sched_result(PollSched *s, uint8_t line, bool answered)
 {
     if (line >= s->count) return false;
-    if (answered) { s->timeouts[line] = 0; return false; }
+    if (answered) {
+        s->timeouts[line] = 0;
+        s->woken[line / 32u] &= ~((uint32_t)1u << (line % 32u));
+        return false;
+    }
     if (s->timeouts[line] < 0xFFu) s->timeouts[line]++;
     return s->timeouts[line] == SCHED_SILENT_AFTER;
+}
+
+void sched_wake(PollSched *s, const DeviceConfig *cfg, uint8_t id, uint32_t now)
+{
+    for (uint8_t i = 0; i < s->count; i++) {
+        uint32_t bit = (uint32_t)1u << (i % 32u);
+        if (cfg->slaves[i].id != id || !sched_silent(s, i) || (s->woken[i / 32u] & bit)) continue;
+        s->woken[i / 32u] |= bit;
+        sched_poke(s, i, now);
+    }
 }
 
 void sched_poke(PollSched *s, uint8_t line, uint32_t now)

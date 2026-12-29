@@ -647,6 +647,48 @@ static void float32_deadband_zero_publishes_every_change(void)
     CHECK(!telem_has_pending());
 }
 
+/* values about to be written back (restore.h) do not reach MQTT */
+static void held_values_are_not_published(void)
+{
+    setup(1, 3);
+    telem_init(&cfg);
+    slots = 100;
+    published = 0;
+    uint16_t v[3] = {1, 1, 0}, lost[3] = {0, 0, 1};
+    telem_update(0, v, 3);
+    CHECK_EQ(telem_publish_pending(fake_publish, NULL), 3);
+    published = 0;
+    telem_update_hold(0, lost, 3, 0x03);
+    CHECK_EQ(telem_publish_pending(fake_publish, NULL), 1);
+    CHECK_EQ(log_[0].reg, 2);
+    telem_mark_all_dirty();                         /* reconnect: the state before the cut */
+    published = 0;
+    telem_publish_pending(fake_publish, NULL);
+    CHECK_STR(log_[0].payload, "1");
+    telem_confirm_after_read(0, 0);                 /* a confirmation waits for the real read */
+    telem_update_hold(0, lost, 3, 0x03);
+    CHECK_EQ(telem_publish_pending(fake_publish, NULL), 0);
+    v[2] = 1;
+    telem_update(0, v, 3);
+    CHECK_EQ(telem_publish_pending(fake_publish, NULL), 1);
+}
+
+static void value_held_on_the_first_read_is_published_later(void)
+{
+    setup(1, 2);
+    telem_init(&cfg);
+    slots = 100;
+    published = 0;
+    uint16_t on[2] = {1, 1}, off[2] = {0, 1};
+    telem_update_hold(0, on, 2, 0x01);              /* OFF was sent before the first read */
+    CHECK_EQ(telem_publish_pending(fake_publish, NULL), 1);
+    telem_update(0, off, 2);
+    published = 0;
+    CHECK_EQ(telem_publish_pending(fake_publish, NULL), 1);
+    CHECK_EQ(log_[0].reg, 0);
+    CHECK_STR(log_[0].payload, "0");
+}
+
 int main(void)
 {
     RUN(one_topic_per_register_with_plain_number);
@@ -680,5 +722,7 @@ int main(void)
     RUN(confirm_after_read_publishes_once);
     RUN(mixed_lines_do_not_overlap);
     RUN(short_update_changes_only_what_it_got);
+    RUN(held_values_are_not_published);
+    RUN(value_held_on_the_first_read_is_published_later);
     TEST_MAIN_END();
 }

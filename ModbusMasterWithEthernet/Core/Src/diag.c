@@ -254,9 +254,10 @@ int diag_format_stats(char *out, size_t size, const DiagStats *s)
         (unsigned long)s->interval, (unsigned long)s->uptime, (unsigned long)s->polls,
         (unsigned long)s->ok, (unsigned long)s->timeout, (unsigned long)s->uart_err,
         (unsigned long)s->bad, (unsigned long)s->noisy, (unsigned long)s->missed);
-    put(&o, "\"writes_ok\":%lu,\"writes_failed\":%lu,\"lines\":%u,\"silent\":%u,"
+    put(&o, "\"writes_ok\":%lu,\"writes_failed\":%lu,\"restored\":%lu,\"restore_held\":%u,\"lines\":%u,\"silent\":%u,"
             "\"stack_free\":%lu,\"heap_free\":%lu,\"heap_min\":%lu}",
-        (unsigned long)s->writes_ok, (unsigned long)s->writes_failed, (unsigned)s->lines,
+        (unsigned long)s->writes_ok, (unsigned long)s->writes_failed,
+        (unsigned long)s->restored, (unsigned)s->restore_held, (unsigned)s->lines,
         (unsigned)s->silent, (unsigned long)s->stack_free, (unsigned long)s->heap_free,
         (unsigned long)s->heap_min);
     return (int)o.pos;

@@ -34,7 +34,9 @@
  *   modbus_timeout_ms=<n>     reply deadline, 10-5000 (default 500), on top of
  *                             the time the frames themselves take on the wire
  *       out-of-range or malformed values are logged and the default is kept
- *   slave=<id>,<func>,<start_reg>,<reg_count>[,<deadband>[,<interval>[,<type>]]]
+ *   modbus_restore_delay_ms=<n>  at least this long between two writes that put
+ *                             outputs back (mode restore below), 50-10000 (default 250)
+ *   slave=<id>,<func>,<start_reg>,<reg_count>[,<deadband>[,<interval>[,<type>[,<mode>]]]]
  *       id 1-247, func 1-4 (read functions only), reg_count 1-MODBUS_MAX_REGS
  *       (FC3/FC4 registers) or 1-MODBUS_MAX_BITS (FC1/FC2 coils / inputs),
  *       start_reg + reg_count - 1 <= 65535; invalid lines are skipped.
@@ -52,6 +54,10 @@
  *       be even for 32-bit types; each value is published under its first
  *       register, e.g. slave=101,3,18,6,,30s,int32_swap -> .../holding/18, 20, 22.
  *       Lines with a 32-bit type cannot be written to.
+ *       mode: report (default) or restore: outputs that a module lost in a
+ *       power cut are written back (restore.h). restore:<hex> does so only for
+ *       the values in the mask, bit 0 = first. func 1, or 3 with a 16-bit type,
+ *       at most 32 values, e.g. slave=102,1,816,8,,2s,,restore
  *   At most MODBUS_MAX_SLAVES slave lines, and at most MODBUS_POOL_SLOTS
  *   registers, coils and inputs read by all of them together; more is an
  *   error (the config is refused), as is a file over CONFIG_FILE_MAX bytes.

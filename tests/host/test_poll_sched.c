@@ -265,6 +265,38 @@ static void silent_reported_once_and_any_reply_counts(void)
     CHECK(!sched_result(&s, 9, false));            /* bad line ignored */
 }
 
+/* a module is back: its other lines are read at once, not up to 10 s later */
+static void answer_wakes_the_silent_lines_of_the_slave(void)
+{
+    static DeviceConfig c;
+    static PollSched s;
+    uint32_t p[4] = {2000, 2000, 2000, 2000}, wait;
+    c.slave_count = 4;
+    c.slaves[0].id = c.slaves[1].id = c.slaves[2].id = 102;
+    c.slaves[3].id = 103;
+    sched_init(&s, p, 4, 0);
+    for (int k = 0; k < 3; k++)
+        for (uint8_t i = 0; i < 4; i++) { sched_result(&s, i, false); sched_done(&s, i, 100); }
+    CHECK_EQ(sched_pick(&s, 5000, &wait), -1);
+    sched_result(&s, 0, true);
+    sched_wake(&s, &c, 102, 5000);
+    CHECK_EQ(sched_pick(&s, 5000, &wait), 1);
+    sched_result(&s, 1, true);
+    sched_done(&s, 1, 5010);
+    CHECK_EQ(sched_pick(&s, 5010, &wait), 2);
+    /* line 2 never answers: woken once, then back to the slow rate */
+    sched_result(&s, 2, false);
+    sched_done(&s, 2, 5020);
+    sched_wake(&s, &c, 102, 5030);
+    CHECK_EQ(sched_pick(&s, 5030, &wait), -1);
+    /* after an answer the next silence counts anew; the other slave is untouched */
+    CHECK(sched_silent(&s, 3));
+    sched_result(&s, 2, true);
+    for (int k = 0; k < 3; k++) sched_result(&s, 2, false);
+    sched_wake(&s, &c, 102, 5040);
+    CHECK_EQ(sched_pick(&s, 5040, &wait), 2);
+}
+
 int main(void)
 {
     RUN(equal_periods_spread_over_the_period);
@@ -281,5 +313,6 @@ int main(void)
     RUN(dead_slaves_back_off_and_free_the_bus);
     RUN(answer_restores_the_period);
     RUN(silent_reported_once_and_any_reply_counts);
+    RUN(answer_wakes_the_silent_lines_of_the_slave);
     TEST_MAIN_END();
 }

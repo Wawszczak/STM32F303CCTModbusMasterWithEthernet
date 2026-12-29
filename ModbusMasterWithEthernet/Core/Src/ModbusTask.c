@@ -24,6 +24,10 @@
  * real state. After a failed write the current value is published again,
  * which takes back the state openHAB assumed for its command.
  *
+ * Lines with mode "restore" (restore.h): outputs a module lost in a power cut
+ * are written back, one corrective write at a time, after commands and before
+ * the next scheduled read.
+ *
  * Diagnostic reads (MQTT <prefix>/cmd/read, diag.h) of any register of any
  * slave go out after pending writes and before the next scheduled read; their
  * result goes back to the network task through the callback given with the
@@ -36,6 +40,7 @@
 #include "poll_sched.h"
 #include "mb_write.h"
 #include "mb_rx.h"
+#include "restore.h"
 #include "FreeRTOS.h"
 #include "task.h"
 #include "queue.h"
@@ -81,6 +86,7 @@ static volatile bool     s_paused;    /* the task has seen it and is idle */
 static volatile uint16_t s_rx_size;   /* bytes delivered by the last RX event */
 static volatile uint8_t  s_rx_error;  /* USART error that ends the reception (overrun, framing) */
 static volatile uint8_t  s_rx_noise;  /* noise flag seen in this reply; its CRC decides */
+static Restore           s_restore;   /* wanted state of the outputs (restore.h) */
 static uint32_t          s_noisy;     /* transactions with the noise flag since boot */
 static uint8_t          *s_rx_buf;    /* armed by the TX-complete interrupt */
 static uint16_t          s_rx_len;
@@ -291,36 +297,71 @@ static void wait_bus_quiet(uint32_t gap_us)
     }
 }
 
+/* How one FC5/FC6 write ended */
+typedef struct {
+    MbResult r;             /* of the exchange; MB_OK: some whole reply came */
+    uint8_t  got;           /* bytes of the reply */
+    uint8_t  code;          /* exception code when `exception` */
+    bool     done;          /* the slave confirmed it */
+    bool     exception;     /* the slave refused */
+} WriteResult;
+
+/* Send one FC5/FC6 request, one attempt */
+static WriteResult write_once(const DeviceConfig *cfg, uint8_t id, uint8_t function, uint16_t address,
+                              uint16_t value, uint8_t *tx, uint8_t *rx, uint32_t gap_us)
+{
+    WriteResult res = {0};
+    Packet pkt;
+    memset(&pkt, 0, sizeof(pkt));
+    modbus_constructPacket(&pkt, id, function, address, value);
+    uint16_t v = value;
+    uint8_t tx_len = modbus_constructRawFrame(tx, &pkt, &v);
+    uint32_t timeout_ms = cfg->modbus_timeout_ms +
+                          ((uint32_t)(tx_len + 8u) * s_char_us + 999u) / 1000u;
+    wait_bus_quiet(gap_us);
+    res.r = transact(tx, tx_len, rx, 8u, timeout_ms, &res.got);
+    if (res.r == MB_OK) {
+        modbus_processReply(rx, res.got, &pkt, NULL);
+        res.done = pkt.successful_requests > 0u;
+        res.exception = !res.done && pkt.exception_errors > 0u;
+        if (res.exception && res.got >= 3u) res.code = rx[2];
+    }
+    return res;
+}
+
+/* Did anything come back? Even a torn reply means the slave is there. */
+static bool write_answered(const WriteResult *w)
+{
+    return w->r == MB_OK || w->r == MB_UART_ERROR || w->got > 0u;
+}
+
+static RestoreWrite restore_result(const WriteResult *w)
+{
+    return w->done ? RSTW_OK : w->exception ? RSTW_REFUSED
+         : write_answered(w) ? RSTW_DAMAGED : RSTW_FAILED;
+}
+
 /* One diagnostic write (cmd/write): any slave, any address, FC5/FC6, one
  * attempt -- whoever sends it sees the answer and decides. */
 static void diag_write(const DeviceConfig *cfg, const DiagRead *rd, uint8_t *tx, uint8_t *rx,
                        uint32_t gap_us)
 {
-    Packet pkt;
-    memset(&pkt, 0, sizeof(pkt));
-    modbus_constructPacket(&pkt, rd->id, rd->function, rd->address, rd->value);
-    uint16_t v = rd->value;
-    uint8_t tx_len = modbus_constructRawFrame(tx, &pkt, &v);
-    uint32_t timeout_ms = cfg->modbus_timeout_ms +
-                          ((uint32_t)(tx_len + 8u) * s_char_us + 999u) / 1000u;
-    uint8_t got;
-    wait_bus_quiet(gap_us);
+    wait_bus_quiet(gap_us);                  /* before t0: not part of the reply time */
     TickType_t t0 = xTaskGetTickCount();
-    MbResult r = transact(tx, tx_len, rx, 8u, timeout_ms, &got);
+    WriteResult wr = write_once(cfg, rd->id, rd->function, rd->address, rd->value, tx, rx, gap_us);
     uint32_t ms = (uint32_t)(xTaskGetTickCount() - t0) * portTICK_PERIOD_MS;
+    rst_command(&s_restore, rd->id, rd->function, rd->address, rd->value, restore_result(&wr));
 
     const char *res;
-    uint16_t detail = got;
-    if (r == MB_OK) {
-        modbus_processReply(rx, got, &pkt, NULL);
-        if (pkt.successful_requests > 0u) {
-            res = "ok";
-        } else if (pkt.exception_errors > 0u) {
-            res = "exception";
-            detail = got >= 3u ? rx[2] : 0u;
-        } else {
-            res = "bad reply";
-        }
+    const MbResult r = wr.r;
+    uint16_t detail = wr.got;
+    if (wr.done) {
+        res = "ok";
+    } else if (wr.exception) {
+        res = "exception";
+        detail = wr.code;
+    } else if (r == MB_OK) {
+        res = "bad reply";
     } else {
         res = r == MB_TIMEOUT ? "timeout" : r == MB_TX_FAIL ? "TX failed" : "uart error";
     }
@@ -377,6 +418,32 @@ static void diag_read(const DeviceConfig *cfg, const DiagRead *rd, uint8_t *tx, 
     if (s_read_done) s_read_done(rd, res, detail, vals, n, ms);
 }
 
+/* Put one output back (restore.h). Returns true when the slave confirmed it. */
+static bool restore_write(const DeviceConfig *cfg, PollSched *sched, const MbWrite *w,
+                          uint8_t *tx, uint8_t *rx, uint32_t gap_us)
+{
+    WriteResult wr = write_once(cfg, w->id, w->function, w->address, w->value, tx, rx, gap_us);
+    TickType_t now = xTaskGetTickCount();
+    printf("[MB] Restore slave %u %s %u = %u: %s\n", w->id, w->function == 5u ? "coil" : "holding",
+           w->address, w->value ? 1u : 0u,
+           wr.done ? "OK" : wr.exception ? "refused" : write_answered(&wr) ? "bad reply" : "no reply");
+    if (rst_corrected(&s_restore, w, restore_result(&wr), now)) sched_poke(sched, w->line, now);
+    return wr.done;
+}
+
+static void log_restore(const ModbusSlaveConfig *sl, RestoreEvent ev)
+{
+    static const char *const text[] = {
+        [RST_STARTED]     = "outputs changed by themselves, restoring",
+        [RST_DONE]        = "outputs restored",
+        [RST_STOP_FAILED] = "ERROR: could not restore the outputs, giving up",
+        [RST_STOP_LOOP]   = "ERROR: restored too often (power supply?), giving up",
+        [RST_RESUMED]     = "quiet again, outputs are watched",
+    };
+    if (ev != RST_NONE)
+        printf("[MB] Slave %u fc%u reg %u: %s\n", sl->id, sl->function, sl->start_reg, text[ev]);
+}
+
 static void modbus_task(void *arg) {
     const DeviceConfig *cfg = (const DeviceConfig *)arg;
 
@@ -407,7 +474,7 @@ static void modbus_task(void *arg) {
     /* diagnostics: what preceded a failure, and 10-second totals */
     TickType_t prev_end = xTaskGetTickCount();
     uint8_t prev_id = 0;
-    uint32_t n_ok = 0, n_timeout = 0, n_uart = 0, n_bad = 0, n_wr_ok = 0, n_wr_fail = 0;
+    uint32_t n_ok = 0, n_timeout = 0, n_uart = 0, n_bad = 0, n_wr_ok = 0, n_wr_fail = 0, n_restored = 0;
 
     for (;;) {
         if (s_pause_req) {
@@ -439,33 +506,24 @@ static void modbus_task(void *arg) {
         DiagRead rd;
         if (xQueueReceive(s_wq, &w, 0) == pdTRUE) {
             /* ---- write: ahead of all reads ---- */
-            const ModbusSlaveConfig *sl = &cfg->slaves[w.line];
-            Packet pkt;
-            uint8_t got = 0, attempt;
-            MbResult r = MB_TIMEOUT;
-            bool done = false, exception = false;
-            for (attempt = 1; attempt <= MB_WRITE_ATTEMPTS && !done && !exception; attempt++) {
-                memset(&pkt, 0, sizeof(pkt));
-                modbus_constructPacket(&pkt, w.id, w.function, w.address, w.value);
-                uint16_t v = w.value;
-                uint8_t tx_len = modbus_constructRawFrame(tx_frame, &pkt, &v);
-                uint32_t timeout_ms = cfg->modbus_timeout_ms +
-                                      ((uint32_t)(tx_len + 8u) * s_char_us + 999u) / 1000u;
-                wait_bus_quiet(gap_us);
-                r = transact(tx_frame, tx_len, rx_frame, 8u, timeout_ms, &got);
-                prev_end = xTaskGetTickCount();
-                prev_id = w.id;
-                if (r == MB_OK) {
-                    modbus_processReply(rx_frame, got, &pkt, NULL);
-                    done = pkt.successful_requests > 0u;
-                    exception = pkt.exception_errors > 0u;
-                }
-            }
-            attempt--;
+            WriteResult wr;
+            uint8_t attempt = 0;
+            RestoreWrite rres = RSTW_FAILED;
+            do {
+                wr = write_once(cfg, w.id, w.function, w.address, w.value, tx_frame, rx_frame, gap_us);
+                /* one damaged answer among the attempts: the write may have worked */
+                RestoreWrite one = restore_result(&wr);
+                if (one != RSTW_FAILED) rres = one;
+                attempt++;
+            } while (attempt < MB_WRITE_ATTEMPTS && !wr.done && !wr.exception);
+            prev_end = xTaskGetTickCount();
+            prev_id = w.id;
+            rst_command(&s_restore, w.id, w.function, w.address, w.value, rres);
             const char *table = (w.function == 5u) ? "coil" : "holding";
             unsigned shown = (w.function == 5u) ? (w.value ? 1u : 0u) : w.value;
-            if (done) {
+            if (wr.done) {
                 n_wr_ok++;
+                sched_wake(&sched, cfg, w.id, prev_end);
                 telem_confirm_after_read(w.line, w.reg);
                 sched_poke(&sched, w.line, xTaskGetTickCount());
                 printf("[MB] Write slave %u %s %u = %u: OK%s\n", w.id, table, w.address, shown,
@@ -473,23 +531,30 @@ static void modbus_task(void *arg) {
             } else {
                 n_wr_fail++;
                 telem_mark_dirty(w.line, w.reg);   /* openHAB: back to the real state */
-                if (exception)
+                if (rres == RSTW_DAMAGED && cfg->slaves[w.line].restore_mask)
+                    sched_poke(&sched, w.line, prev_end);   /* did it work after all? */
+                if (wr.exception)
                     printf("[MB] Write slave %u %s %u = %u: exception %u (slave refused)\n",
-                           w.id, table, w.address, shown, got >= 3u ? rx_frame[2] : 0u);
+                           w.id, table, w.address, shown, wr.code);
                 else
                     printf("[MB] Write slave %u %s %u = %u: FAILED after %u attempts (%s)\n",
                            w.id, table, w.address, shown, (unsigned)attempt,
-                           r == MB_OK ? "bad reply" : r == MB_TIMEOUT ? "timeout" :
-                           r == MB_TX_FAIL ? "TX failed" : "UART error");
+                           wr.r == MB_OK ? "bad reply" : wr.r == MB_TIMEOUT ? "timeout" :
+                           wr.r == MB_TX_FAIL ? "TX failed" : "UART error");
             }
-            (void)sl;
         } else if (xQueueReceive(s_rq, &rd, 0) == pdTRUE) {
             /* ---- diagnostic read/write: after writes, ahead of scheduled reads ---- */
             if (rd.function >= 5u) diag_write(cfg, &rd, tx_frame, rx_frame, gap_us);
             else                   diag_read(cfg, &rd, tx_frame, rx_frame, gap_us);
             prev_end = xTaskGetTickCount();
             prev_id = rd.id;
+        } else if (rst_next(&s_restore, xTaskGetTickCount(), &w, NULL)) {
+            /* ---- put an output back: after commands, ahead of scheduled reads ---- */
+            if (restore_write(cfg, &sched, &w, tx_frame, rx_frame, gap_us)) n_restored++;
+            prev_end = xTaskGetTickCount();
+            prev_id = w.id;
         } else if ((pick = sched_pick(&sched, xTaskGetTickCount(), &wait)) < 0) {
+            (void)rst_next(&s_restore, xTaskGetTickCount(), &w, &wait);
             if (wait > pdMS_TO_TICKS(1000)) wait = pdMS_TO_TICKS(1000);   /* still report below */
             (void)xQueuePeek(s_wq, &w, (TickType_t)wait);   /* a write ends the wait early */
         } else {
@@ -519,7 +584,10 @@ static void modbus_task(void *arg) {
                 if (pkt.successful_requests > 0u) {
                     uint8_t n = mb_is_bits(sl->function) ? (uint8_t)((sl->reg_count + 15u) / 16u)
                                                          : sl->reg_count;
-                    telem_update(line, regs, n);   /* also publishes what was written */
+                    RestoreEvent ev;
+                    uint32_t hold = rst_read(&s_restore, line, regs, t_end, &ev);
+                    telem_update_hold(line, regs, n, hold);   /* also publishes what was written */
+                    log_restore(sl, ev);
                     n_ok++;
                     /* good data over a poor signal: name the slave, not every time */
                     if (s_rx_noise && noisy[line]++ % 1000u == 0u)
@@ -565,6 +633,8 @@ static void modbus_task(void *arg) {
                        sl->id, sl->function, sl->start_reg, SCHED_SILENT_AFTER,
                        (unsigned long)(SCHED_SILENT_RETRY / 1000u));
 
+            if (r == MB_OK) sched_wake(&sched, cfg, sl->id, t_end);
+
             prev_end = t_end;
             prev_id = sl->id;
             sched_done(&sched, line, xTaskGetTickCount());
@@ -582,14 +652,14 @@ static void modbus_task(void *arg) {
             /* lowest free stack since boot: room left for longer frames */
             const uint32_t stack_free = uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t);
             printf("[MB] Stats %lu s: %lu polls/s (ok %lu, timeout %lu, uart err %lu, bad %lu), noisy %lu, slots missed %lu, "
-                   "writes ok %lu failed %lu, silent lines %u, stack free %lu B\n",
+                   "writes ok %lu failed %lu, silent lines %u, stack free %lu B, restored %lu\n",
                    (unsigned long)report_s,
                    (unsigned long)((polls - polls_reported) / report_s), (unsigned long)n_ok,
                    (unsigned long)n_timeout, (unsigned long)n_uart, (unsigned long)n_bad,
                    (unsigned long)(s_noisy - noisy_reported),
                    (unsigned long)(sched.skipped - skipped_reported),
                    (unsigned long)n_wr_ok, (unsigned long)n_wr_fail, silent,
-                   (unsigned long)stack_free);
+                   (unsigned long)stack_free, (unsigned long)n_restored);
             if (s_stats_fn) {
                 const DiagStats st = {
                     .interval = report_s,
@@ -597,14 +667,15 @@ static void modbus_task(void *arg) {
                     .polls = polls - polls_reported, .ok = n_ok, .timeout = n_timeout,
                     .uart_err = n_uart, .bad = n_bad, .missed = sched.skipped - skipped_reported,
                     .noisy = s_noisy - noisy_reported,
-                    .writes_ok = n_wr_ok, .writes_failed = n_wr_fail,
+                    .writes_ok = n_wr_ok, .writes_failed = n_wr_fail, .restored = n_restored,
                     .stack_free = stack_free, .heap_free = xPortGetFreeHeapSize(),
                     .heap_min = xPortGetMinimumEverFreeHeapSize(),
                     .lines = sched.count, .silent = (uint16_t)silent,
+                    .restore_held = rst_stopped(&s_restore),
                 };
                 s_stats_fn(&st);
             }
-            n_ok = n_timeout = n_uart = n_bad = n_wr_ok = n_wr_fail = 0;
+            n_ok = n_timeout = n_uart = n_bad = n_wr_ok = n_wr_fail = n_restored = 0;
             noisy_reported = s_noisy;
             if (sched.skipped != skipped_reported) {
                 printf("[MB] Bus overloaded: %lu polls/s done, %lu slots missed in %lu s -- lower the "
@@ -630,6 +701,7 @@ void ModbusTask_Start(const DeviceConfig *cfg) {
     s_bus_end_cyc = DWT->CYCCNT;
     s_bus_end_tick = xTaskGetTickCount();
     bus_configure(cfg);
+    rst_init(&s_restore, cfg);
     s_wq = xQueueCreateStatic(MB_WRITE_QUEUE, sizeof(MbWrite), s_wq_buf, &s_wq_cb);
     s_rq = xQueueCreateStatic(1u, sizeof(DiagRead), s_rq_buf, &s_rq_cb);
     s_task = xTaskCreateStatic(modbus_task, "modbus", MODBUS_TASK_STACK, (void *)cfg,
@@ -642,8 +714,9 @@ void ModbusTask_Start(const DeviceConfig *cfg) {
            (unsigned long)cfg->modbus_baud, cfg->modbus_parity, (unsigned)cfg->modbus_stop_bits);
     for (uint8_t i = 0; i < cfg->slave_count; i++) {
         const ModbusSlaveConfig *sl = &cfg->slaves[i];
-        printf("[MB]   line %u: slave %u fc%u reg %u x%u every %lu ms\n", (unsigned)i,
-               sl->id, sl->function, sl->start_reg, sl->reg_count, (unsigned long)sl->interval_ms);
+        printf("[MB]   line %u: slave %u fc%u reg %u x%u every %lu ms%s\n", (unsigned)i,
+               sl->id, sl->function, sl->start_reg, sl->reg_count, (unsigned long)sl->interval_ms,
+               sl->restore_mask ? ", restore" : "");
     }
 }
 

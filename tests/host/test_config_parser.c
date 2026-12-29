@@ -277,7 +277,7 @@ static void bad_value_types_rejected(void)
         "slave=2,1,0,2,,,int16\n"        /* coils are bits */
         "slave=3,2,0,2,,,uint32\n"       /* discrete inputs too */
         "slave=4,3,0,4,,,float64\n"      /* unknown type */
-        "slave=5,3,0,2,,,int32,\n"       /* eighth field */
+        "slave=5,3,0,2,,,int32,,\n"      /* ninth field */
         "slave=6,3,0,2,,,uint16\n";
     CHECK_EQ(parse(s, &c), 0);
     CHECK_EQ(c.slave_count, 1);
@@ -656,6 +656,68 @@ static void stream_begin_resets(void)
     CHECK_EQ(c.slaves[0].id, 9);
 }
 
+/* parse one slave= line; its restore mask, or -1 if the line was refused */
+static long long mask_of(const char *line)
+{
+    char buf[200];
+    DeviceConfig c;
+    snprintf(buf, sizeof buf, "mqtt_broker=1.2.3.4\nslave=1,4,0,1\nslave=%s\n", line);
+    if (config_parse(buf, (uint16_t)strlen(buf), &c) != 0) return -2;
+    return c.slave_count == 2 ? (long long)c.slaves[1].restore_mask : -1;
+}
+
+static void restore_mode(void)
+{
+    CHECK_EQ(mask_of("102,1,816,8"), 0);
+    CHECK_EQ(mask_of("102,1,816,8,,2s,,"), 0);
+    CHECK_EQ(mask_of("102,1,816,8,,2s,,report"), 0);
+    CHECK_EQ(mask_of("102,1,816,8,,2s,,restore"), 0xFF);
+    CHECK_EQ(mask_of("102,1,816,8,,2s,, Restore "), 0xFF);
+    CHECK_EQ(mask_of("102,1,816,8,,2s,,restore:0f"), 0x0F);
+    CHECK_EQ(mask_of("102,1,816,8,,2s,,RESTORE:A0"), 0xA0);
+    CHECK_EQ(mask_of("102,1,816,32,,,,restore"), 0xFFFFFFFFLL);
+    CHECK_EQ(mask_of("102,1,816,32,,,,restore:80000001"), 0x80000001LL);
+    CHECK_EQ(mask_of("120,3,16,1,,2s,,restore"), 1);
+    CHECK_EQ(mask_of("120,3,16,4,,2s,int16,restore"), 0x0F);
+    /* the other modes stay possible everywhere */
+    CHECK_EQ(mask_of("120,4,16,40,,2s,int32,report"), 0);
+}
+
+static void bad_restore_modes_rejected(void)
+{
+    CHECK_EQ(mask_of("102,2,0,8,,,,restore"), -1);          /* inputs cannot be written */
+    CHECK_EQ(mask_of("102,4,0,8,,,,restore"), -1);
+    CHECK_EQ(mask_of("102,3,0,8,,,int32,restore"), -1);     /* halves of a 32-bit value */
+    CHECK_EQ(mask_of("102,3,0,33,,,,restore"), -1);
+    CHECK_EQ(mask_of("102,1,816,8,,,,restore:"), -1);
+    CHECK_EQ(mask_of("102,1,816,8,,,,restore:0"), -1);
+    CHECK_EQ(mask_of("102,1,816,8,,,,restore:100"), -1);    /* bit 8 of 8 values */
+    CHECK_EQ(mask_of("102,1,816,8,,,,restore:0x1"), -1);
+    CHECK_EQ(mask_of("102,1,816,8,,,,restore:000000001"), -1);
+    CHECK_EQ(mask_of("102,1,816,8,,,,restor"), -1);
+    CHECK_EQ(mask_of("102,1,816,8,,,,restored"), -1);
+    CHECK_EQ(mask_of("102,1,816,8,,,,restore,1"), -1);      /* nine fields */
+}
+
+static void restore_delay_key(void)
+{
+    DeviceConfig c;
+    const char *const f = "mqtt_broker=1.2.3.4\nslave=1,3,0,1\n%s";
+    static const struct { const char *line; unsigned ms; } t[] = {
+        {"", 250}, {"modbus_restore_delay_ms=50\n", 50}, {"modbus_restore_delay_ms=10000\n", 10000},
+        {"modbus_restore_delay_ms=49\n", 250}, {"modbus_restore_delay_ms=10001\n", 250},
+        {"modbus_restore_delay_ms=x\n", 250},
+    };
+    for (unsigned i = 0; i < sizeof t / sizeof t[0]; i++) {
+        char buf[200];
+        snprintf(buf, sizeof buf, f, t[i].line);
+        CHECK_EQ(config_parse(buf, (uint16_t)strlen(buf), &c), 0);
+        CHECK_EQ(c.modbus_restore_delay_ms, t[i].ms);
+        CHECK_EQ(c.modbus_timeout_ms, MODBUS_TIMEOUT_DEFAULT_MS);
+        CHECK_EQ(c.modbus_poll_delay_ms, MODBUS_POLL_DELAY_DEFAULT_MS);
+    }
+}
+
 int main(void)
 {
     RUN(full_config_lf);
@@ -693,5 +755,8 @@ int main(void)
     RUN(float32_types_and_decimal_deadband);
     RUN(long_register_lines_accepted);
     RUN(register_pool_limit);
+    RUN(restore_mode);
+    RUN(bad_restore_modes_rejected);
+    RUN(restore_delay_key);
     TEST_MAIN_END();
 }
