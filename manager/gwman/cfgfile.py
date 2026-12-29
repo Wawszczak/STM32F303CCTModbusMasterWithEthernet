@@ -26,7 +26,7 @@ DEFAULT_TIMEOUT_MS = 500    # MODBUS_TIMEOUT_DEFAULT_MS
 DEFAULT_RESTORE_DELAY_MS = 250    # MODBUS_RESTORE_DELAY_DEFAULT_MS
 RESTORE_DELAY_MIN_MS, RESTORE_DELAY_MAX_MS = 50, 10000
 RESTORE_MAX = 32            # a restore line has at most this many values (32-bit mask)
-RESTORE_SINCE = ""          # first firmware version with the 8th slave= field; "": none released yet
+RESTORE_SINCE = "26-12-29.21-03"  # first firmware version with the 8th slave= field (mode)
 WIDE_TYPES = ("int32", "uint32", "int32_swap", "uint32_swap", "float32", "float32_swap")
 FLOAT_TYPES = ("float32", "float32_swap")
 _DECIMAL_RE = re.compile(r"^(?=\.?\d)\d{0,9}(\.\d*)?$")   # parse_decimal(): "0.5", ".25", "100"

@@ -171,9 +171,9 @@ F2 29.4%) checked by hand outside the repo: the model gives exactly these number
   - Do not use it for gates, door strikes, blinds and other pulse outputs, nor for anything that must not start
     by itself when the power returns. The page says so.
   - Older firmware skips a line with the 8th field, so the panel does not write such a config to a gateway whose
-    firmware is older than `RESTORE_SINCE` in `gwman/cfgfile.py` (config text, bus of a plan, line of another
+    firmware is older than 26-12-29.21-03 (`RESTORE_SINCE` in `gwman/cfgfile.py`; config text, bus of a plan, line of another
     gateway), nor does it install an older firmware on a gateway that uses it. A plan may hold it: it is a draft.
-    With an unknown version it writes and warns. While `RESTORE_SINCE` is empty, every known version is refused.
+    With an unknown version it writes and warns.
   - The gateway page shows `restored` from `<prefix>/stats`; `restore_held` (lines whose restoring is on hold after
     too many tries) goes to "Needs attention". Firmware that does not send them: not shown.
   - The register form has the modules' own settings to read: MR-RO-4 state memory (518/534/550/566, 1 = on) and time

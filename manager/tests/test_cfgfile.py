@@ -179,7 +179,8 @@ def test_restore_needs_new_firmware(monkeypatch):
     c = parse("mqtt_broker=192.0.2.10\nmodbus_restore_delay_ms=500\nslave=10,1,0,4,,,,restore\n")
     assert "modbus_restore_delay_ms=500" in c.render() and c.errors() == []
     assert "50-10000" in errs("mqtt_broker=192.0.2.10\nmodbus_restore_delay_ms=49\n")
-    assert "not know" in c.restore_refusal("26-12-27.23-13")             # none released yet: all are too old
+    assert "not know" in c.restore_refusal("26-12-27.23-13")           
+    assert c.restore_refusal("26-12-29.21-02") and c.restore_refusal("26-12-29.21-03") == ""
     monkeypatch.setattr(cfgfile, "RESTORE_SINCE", "26-12-30.10-00")
     assert "not know" in c.restore_refusal("26-12-30.09-59") and "not know" in c.restore_refusal("ota-test-3")
     assert c.restore_refusal("26-12-30.10-00") == "" and c.warnings("26-12-30.10-00") == []
